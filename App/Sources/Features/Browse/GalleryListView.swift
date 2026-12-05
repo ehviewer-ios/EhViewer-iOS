@@ -22,7 +22,6 @@ struct GalleryListView: View {
     @State private var suggestTask: Task<Void, Never>?
 
     @State private var sheet: SheetKind?
-    @State private var confirmClearHistory = false
 
     private enum SheetKind: String, Identifiable {
         case filter, imageSearch, quickSearch, jump
@@ -35,23 +34,28 @@ struct GalleryListView: View {
         _vm = State(initialValue: GalleryListModel(builder: builder))
     }
 
+    init(viewModel: GalleryListModel, title: String? = nil) {
+        self.builder = viewModel.base
+        self.title = title
+        _vm = State(initialValue: viewModel)
+    }
+
     var body: some View {
         content
             .overlay {
                 if search.isPresented, BrowseSearchSuggestions.hasContent(text: search.text, tagSuggestions: tagSuggestions) {
                     BrowseSearchSuggestions(text: search.text, scope: scope, tagSuggestions: tagSuggestions,
-                                            onOpenRoute: { open($0) },
+                                            onOpenLink: { handleSuggestedLink($0) },
                                             onSearch: { searchHistory($0) },
-                                            onFillText: { search.text = $0 },
-                                            onRequestClearHistory: { confirmClearHistory = true })
+                                            onFillText: { search.text = $0 })
                 }
             }
             .navigationTitle(navigationTitle)
             .navigationBarTitleDisplayMode(.inline)
             .submittedSearch(search, committed: { vm.searchBarText },
-                             prompt: model.site == .ex ? "搜索 ExHentai" : "搜索 E-Hentai",
+                             prompt: searchPrompt,
                              onSubmit: { performSearch($0) },
-                             onClear: { if vm.isModified { vm.reset() } },
+                             onClear: { vm.clearKeywordOnly() },
                              onEdit: { updateTagSuggestions($0) },
                              onEndEditing: {
                                  suggestTask?.cancel()
@@ -65,20 +69,32 @@ struct GalleryListView: View {
                     Text(s.title).tag(s)
                 }
             }
-            .confirmationDialog("清除搜索历史？", isPresented: $confirmClearHistory, titleVisibility: .visible) {
-                Button("清除搜索历史", role: .destructive) { SearchHistoryStore.shared.clear() }
-            } message: {
-                Text("将删除全部 \(SearchHistoryStore.shared.items.count) 条搜索记录，此操作无法撤销。")
-            }
             .toolbar { toolbarContent }
             .sheet(item: $sheet) { kind in sheetView(kind) }
             .task { vm.start(model) }
-            .onChange(of: scope) { _, _ in
-                if search.isPresented { updateTagSuggestions(search.text) }
+            .onChange(of: scope) { _, newScope in
+                if search.isPresented {
+                    let cleaned = GalleryListModel.sanitizedText(search.text, for: newScope)
+                    if cleaned != search.text { search.text = cleaned }
+                    updateTagSuggestions(search.text)
+                }
             }
             .onChange(of: model.site) { _, _ in
                 vm.apply(vm.builder)
             }
+            .onChange(of: model.router.dismissSheetsTick) { _, _ in
+                sheet = nil
+            }
+    }
+
+    private var searchPrompt: String {
+        switch scope {
+        case .uploader: return "搜索上传者"
+        case .tag: return "搜索标签（如 female:…）"
+        case .keyword:
+            if vm.builder.mode == .subscription { return "搜索订阅" }
+            return model.site == .ex ? "搜索 ExHentai" : "搜索 E-Hentai"
+        }
     }
 
     // MARK: 内容
@@ -133,21 +149,32 @@ struct GalleryListView: View {
         let isSearch = vm.isModified && !keyword.isEmpty
             && (vm.builder.mode == .normal || vm.builder.mode == .subscription)
         ContentUnavailableView {
-            if isSearch {
+            if vm.hasMore {
+                Label("本页画廊已被过滤器隐藏", systemImage: "line.3.horizontal.decrease.circle")
+            } else if isSearch {
                 Label("没有“\(keyword)”的结果", systemImage: "magnifyingglass")
             } else {
                 Label(vm.emptyMessage, systemImage: "magnifyingglass")
             }
         } description: {
-            if isSearch { Text("请检查拼写，或调整筛选条件后重试。") }
+            if vm.hasMore {
+                Text("还有后续页面可继续加载，也可以调整筛选条件。")
+            } else if isSearch {
+                Text("请检查拼写，或调整筛选条件后重试。")
+            }
         } actions: {
             if vm.hasMore {
                 Button("继续加载") { vm.loadMore() }
                     .buttonStyle(.borderedProminent)
             }
             if vm.isModified {
-                Button("重置条件") { resetConditions() }
-                    .buttonStyle(.borderedProminent)
+                if vm.hasMore {
+                    Button("重置条件") { resetConditions() }
+                        .buttonStyle(.bordered)
+                } else {
+                    Button("重置条件") { resetConditions() }
+                        .buttonStyle(.borderedProminent)
+                }
             }
         }
     }
@@ -183,6 +210,7 @@ struct GalleryListView: View {
             LoadMoreFooter(state: vm.footer, onAppear: { vm.loadMore() }, retry: { vm.retryLoadMore() })
         }
         .listStyle(.plain)
+        .readableListWidth()
         .refreshable { await vm.refresh() }
         .accessibilityIdentifier("gallery-list")
     }
@@ -197,17 +225,7 @@ struct GalleryListView: View {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: minWidth), spacing: 10)], spacing: 14) {
                 ForEach(Array(vm.items.enumerated()), id: \.element.gid) { index, info in
                     NavigationLink(value: Route.gallery(info, origin: vm.listID)) {
-                        GalleryGridCell(info: info) {
-                            if let state = model.downloadState(gid: info.gid) {
-                                HStack {
-                                    GalleryDownloadBadge(state: state)
-                                        .padding(4)
-                                        .background(.ultraThinMaterial, in: Circle())
-                                    Spacer()
-                                }
-                                .padding(4)
-                            }
-                        }
+                        GalleryGridCell(info: info, downloadState: model.downloadState(gid: info.gid))
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("gallery-item")
@@ -233,18 +251,21 @@ struct GalleryListView: View {
                 Spacer()
                 if vm.isLoadingPrevious {
                     ProgressView()
+                        .frame(minHeight: 44)
                 } else {
                     Button {
                         vm.loadPrevious()
                     } label: {
                         Label("加载上一页", systemImage: "arrow.up.circle")
                             .font(.footnote)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
                 }
                 Spacer()
             }
-            .padding(.vertical, 6)
             .listRowSeparator(.hidden)
         }
     }
@@ -259,66 +280,60 @@ struct GalleryListView: View {
         if index >= vm.items.count - 6 { vm.loadMore() }
     }
 
-    // MARK: 顶部条件栏
+    // MARK: 顶部筛选芯片与轻量结果摘要（不再重复抄写顶部搜索栏的关键词）
+
+    private var categoryCount: Int? {
+        let b = vm.builder
+        guard b.category != EhUtils.NONE, b.category & EhUtils.ALL_CATEGORY != 0 else { return nil }
+        return EhCategory.ordered.filter { b.category & $0.rawValue != 0 }.count
+    }
+
+    private var hasNonTextConditions: Bool {
+        vm.builder.mode == .imageSearch || categoryCount != nil || vm.builder.advanceSearch != -1
+    }
 
     private var showsHeader: Bool {
-        vm.isModified || !(vm.resultCount ?? "").isEmpty
+        hasNonTextConditions || vm.isModified || !(vm.resultCount ?? "").isEmpty
     }
 
     @ViewBuilder
     private var headerBar: some View {
         if showsHeader {
-            HStack(spacing: 8) {
-                Image(systemName: vm.builder.mode == .imageSearch ? "photo" : "line.3.horizontal.decrease.circle")
-                    .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 1) {
-                    let summary = conditionSummary
-                    if !summary.isEmpty {
-                        Text(summary).font(.footnote).lineLimit(2)
-                    }
-                    if let count = vm.resultCount, !count.isEmpty {
-                        Text("约 \(count) 个结果").font(.caption).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 6) {
+                if hasNonTextConditions {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            if vm.builder.mode == .imageSearch {
+                                FilterChip(title: "以图搜图", systemImage: "photo") {
+                                    resetConditions()
+                                }
+                            }
+                            if let n = categoryCount {
+                                FilterChip(title: "\(n) 个分类", onTap: { sheet = .filter }) {
+                                    vm.clearCategories()
+                                }
+                            }
+                            if vm.builder.advanceSearch != -1 {
+                                let label = vm.builder.minRating > 0
+                                    ? "高级搜索 · ≥\(vm.builder.minRating) 星"
+                                    : "高级搜索"
+                                FilterChip(title: label, onTap: { sheet = .filter }) {
+                                    vm.clearAdvancedSearch()
+                                }
+                            }
+                        }
                     }
                 }
-                Spacer()
-                if vm.isModified {
-                    ConditionBarButton(title: "重置", action: resetConditions)
-                        .accessibilityLabel(Text("重置条件"))
+                let countText = vm.resultCount.flatMap { $0.isEmpty ? nil : "约 \($0) 个结果" }
+                if countText != nil || vm.isModified {
+                    ResultSummaryBar(
+                        text: countText,
+                        resetTitle: vm.isModified ? "重置" : nil,
+                        onReset: vm.isModified ? resetConditions : nil
+                    )
                 }
             }
-            .padding(.leading, 12)
-            .padding(.trailing, vm.isModified ? 4 : 12)
-            .padding(.vertical, vm.isModified ? 2 : 8)
-            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
-    }
-
-    /// 当前条件的简述，如 "上传者：xxx · 3 个分类 · 高级搜索"
-    private var conditionSummary: String {
-        let b = vm.builder
-        guard vm.isModified else { return "" }
-        var parts: [String] = []
-        switch b.mode {
-        case .uploader: parts.append("上传者：\(b.keyword ?? "")")
-        case .tag: parts.append("标签：\(displayTag(b.keyword ?? ""))")
-        case .imageSearch: parts.append("以图搜图")
-        case .whatsHot: parts.append("热门")
-        case .subscription:
-            parts.append("订阅")
-            if let k = b.keyword, !k.isEmpty { parts.append("“\(k)”") }
-        default:
-            if let k = b.keyword, !k.isEmpty { parts.append("“\(k)”") }
-        }
-        if b.category != EhUtils.NONE, b.category & EhUtils.ALL_CATEGORY != 0 {
-            let n = EhCategory.ordered.filter { b.category & $0.rawValue != 0 }.count
-            parts.append("\(n) 个分类")
-        }
-        if b.advanceSearch != -1 {
-            parts.append("高级搜索")
-            if b.minRating > 0 { parts.append("≥\(b.minRating) 星") }
-        }
-        return parts.joined(separator: " · ")
     }
 
     // MARK: 标题
@@ -356,39 +371,38 @@ struct GalleryListView: View {
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         ToolbarItemGroup(placement: .topBarTrailing) {
-            if vm.supportsFilter {
-                Button {
-                    sheet = .filter
-                } label: {
-                    Label("筛选", systemImage: filterActive
-                          ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-                }
-            }
             Button {
                 sheet = .quickSearch
             } label: {
                 Label("快速搜索", systemImage: "bookmark")
             }
+            ListSearchButton { search.present() }
             Menu {
                 Picker("布局", selection: model.binding(\.listMode)) {
                     Label("列表", systemImage: "list.bullet").tag(EhSettings.ListMode.detail)
                     Label("网格", systemImage: "square.grid.2x2").tag(EhSettings.ListMode.thumb)
                 }
                 Section {
-                    Button {
-                        sheet = .jump
-                    } label: {
-                        Label(vm.isNewStylePaging ? "按日期跳转" : "跳页",
-                              systemImage: vm.isNewStylePaging ? "calendar" : "arrow.right.to.line")
+                    if vm.supportsFilter {
+                        Button {
+                            sheet = .filter
+                        } label: {
+                            Label(filterMenuTitle, systemImage: FilterMenuIcon.systemName(active: filterActive))
+                        }
                     }
-                    .disabled(!vm.canJump)
                     Button {
                         sheet = .imageSearch
                     } label: {
                         Label("以图搜图", systemImage: "photo.badge.magnifyingglass")
                     }
                     Button {
-                        if let info = vm.items.randomElement() { navigate(.gallery(info)) }
+                        sheet = .jump
+                    } label: {
+                        Label("跳转", systemImage: vm.isNewStylePaging ? "calendar" : "arrow.right.to.line")
+                    }
+                    .disabled(!vm.canJump)
+                    Button {
+                        if let info = vm.items.randomElement() { navigate(.gallery(info, origin: vm.listID)) }
                     } label: {
                         Label("随机打开", systemImage: "shuffle")
                     }
@@ -400,15 +414,20 @@ struct GalleryListView: View {
                     }
                 }
             } label: {
-                Label("更多", systemImage: "ellipsis.circle")
+                Label("更多", systemImage: MoreMenuIcon.systemName)
             }
-            ListSearchButton { search.present() }
         }
     }
 
     private var filterActive: Bool {
-        let b = vm.builder
-        return (b.category != EhUtils.NONE && b.category & EhUtils.ALL_CATEGORY != 0) || b.advanceSearch != -1
+        categoryCount != nil || vm.builder.advanceSearch != -1
+    }
+
+    private var filterMenuTitle: String {
+        var parts: [String] = []
+        if let n = categoryCount { parts.append("\(n) 个分类") }
+        if vm.builder.advanceSearch != -1 { parts.append("高级搜索") }
+        return parts.isEmpty ? "筛选与高级搜索" : "筛选（\(parts.joined(separator: " · "))）"
     }
 
     @ViewBuilder
@@ -424,7 +443,7 @@ struct GalleryListView: View {
             ImageSearchSheet { b in
                 vm.apply(b)
             }
-            .presentationDetents([.medium, .large])
+            .presentationDetents([.large])
         case .quickSearch:
             QuickSearchView(current: vm.builder, suggestedName: quickSearchName) { b in
                 vm.apply(b)
@@ -447,7 +466,7 @@ struct GalleryListView: View {
     // MARK: 搜索
 
     /// 执行搜索（键盘搜索键、点搜索历史）。输入的是站内链接时直接打开
-    private func performSearch(_ query: String) {
+    private func performSearch(_ query: String, forcedScope: BrowseSearchScope? = nil) {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.hasPrefix("http"), let route = EhUrlRoute.parseEhUrl(text) {
             switch route {
@@ -457,19 +476,46 @@ struct GalleryListView: View {
             case let .galleryList(b):
                 open(.list(b, title: nil))
                 return
+            case let .galleryPage(gid, pToken, page):
+                resolveGalleryPage(gid: gid, pToken: pToken, page: page)
+                return
             default:
                 break
             }
         }
         SearchHistoryStore.shared.add(text)
-        vm.search(text, scope: scope)
+        let effectiveScope = forcedScope ?? scope
+        vm.search(GalleryListModel.sanitizedText(text, for: effectiveScope), scope: effectiveScope)
     }
 
-    /// 点按搜索历史：写入搜索框并搜索。对应 Android 搜索后回到 STATE_NORMAL（收起搜索框，导航栏按钮恢复显示）
+    /// 点按搜索历史：若历史记录带站点搜索语法（如 `f:"..."` / `uploader:`），在关键词范围下提交避免破坏路径
     private func searchHistory(_ query: String) {
         search.text = query
-        performSearch(query)
+        let isSyntax = query.contains("$") || query.contains("\"") || query.lowercased().hasPrefix("uploader:")
+        performSearch(query, forcedScope: isSyntax ? .keyword : scope)
         search.endEditingBySubmit()
+    }
+
+    private func handleSuggestedLink(_ link: BrowseSearchSuggestions.LinkTarget) {
+        switch link {
+        case let .route(route):
+            open(route)
+        case let .galleryPage(gid, pToken, page):
+            resolveGalleryPage(gid: gid, pToken: pToken, page: page)
+        }
+    }
+
+    private func resolveGalleryPage(gid: Int64, pToken: String, page: Int) {
+        search.endEditingBySubmit()
+        model.toast.show("正在解析画廊链接…", systemImage: "link")
+        Task {
+            do {
+                let token = try await model.api.getGalleryToken(gid: gid, gtoken: pToken, page: page)
+                navigate(.galleryToken(gid: gid, token: token))
+            } catch {
+                if !GalleryDetailModel.isCancellation(error) { model.toast.error(error) }
+            }
+        }
     }
 
     /// 从搜索框打开页面：先收起搜索框
@@ -498,22 +544,5 @@ struct GalleryListView: View {
             guard !Task.isCancelled else { return }
             tagSuggestions = result
         }
-    }
-}
-
-/// 条件栏（筛选 / 搜索摘要）右侧的文字按钮：视觉紧凑，触控区不小于 44pt
-struct ConditionBarButton: View {
-    let title: String
-    var action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Text(title)
-                .font(.footnote.weight(.semibold))
-                .padding(.horizontal, 8)
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.borderless)
     }
 }

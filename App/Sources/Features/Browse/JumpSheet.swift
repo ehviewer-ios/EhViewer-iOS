@@ -30,6 +30,8 @@ struct JumpSheet: View {
                     pageContent
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
+            .keyboardDoneButton { pageFocused = false }
             .navigationTitle("跳转")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -38,9 +40,17 @@ struct JumpSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("跳转") { go() }
+                        .disabled(!canSubmit)
                 }
             }
         }
+    }
+
+    private var canSubmit: Bool {
+        if vm.isNewStylePaging { return true }
+        let trimmed = pageText.trimmingCharacters(in: .whitespaces)
+        guard let n = Int(trimmed) else { return false }
+        return n >= 1 && n <= vm.pages
     }
 
     // MARK: 页码
@@ -48,13 +58,16 @@ struct JumpSheet: View {
     @ViewBuilder
     private var pageContent: some View {
         Section {
-            TextField("页码", text: $pageText)
+            TextField("1 - \(vm.pages == Int.max ? "…" : String(vm.pages))", text: $pageText)
                 .keyboardType(.numberPad)
                 .focused($pageFocused)
-                .onSubmit(go)
+                .onChange(of: pageText) { _, _ in pageError = nil }
                 .onAppear { pageFocused = true }
         } header: {
-            Text("当前第 \(vm.firstPage + 1) 页，共 \(vm.pages == Int.max ? "?" : String(vm.pages)) 页")
+            let range = vm.lastPage > vm.firstPage
+                ? "已加载第 \(vm.firstPage + 1)–\(vm.lastPage + 1) 页"
+                : "当前第 \(vm.firstPage + 1) 页"
+            Text("\(range)，共 \(vm.pages == Int.max ? "?" : String(vm.pages)) 页")
         } footer: {
             if let pageError { Text(pageError).foregroundStyle(.red) }
         }
@@ -64,10 +77,28 @@ struct JumpSheet: View {
 
     @ViewBuilder
     private var newStyleContent: some View {
-        if let count = vm.resultCount, !count.isEmpty {
-            Section {
-                LabeledContent("搜索结果", value: count)
+        Section("快速跳转") {
+            HStack(spacing: 10) {
+                Button {
+                    Task { await vm.refresh() }
+                    dismiss()
+                } label: {
+                    Label("回到最新", systemImage: "arrow.up.to.line")
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                }
+                .buttonStyle(.bordered)
+                if vm.canJumpToLast {
+                    Button {
+                        vm.jumpToLast()
+                        dismiss()
+                    } label: {
+                        Label("跳到最早", systemImage: "arrow.down.to.line")
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                    }
+                    .buttonStyle(.bordered)
+                }
             }
+            .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
         }
         Section {
             Picker("方式", selection: $mode) {
@@ -75,6 +106,10 @@ struct JumpSheet: View {
                 Text("向后跨越").tag(Mode.span)
             }
             .pickerStyle(.segmented)
+        } header: {
+            if let count = vm.resultCount, !count.isEmpty {
+                Text("约 \(count) 个结果")
+            }
         }
         switch mode {
         case .date:
@@ -95,18 +130,6 @@ struct JumpSheet: View {
                 .labelsHidden()
             } footer: {
                 Text("从当前位置向更早的时间跳过所选时长。")
-            }
-        }
-        Section {
-            Button("回到最新") {
-                Task { await vm.refresh() }
-                dismiss()
-            }
-            if vm.canJumpToLast {
-                Button("跳到最早") {
-                    vm.jumpToLast()
-                    dismiss()
-                }
             }
         }
     }

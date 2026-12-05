@@ -17,12 +17,14 @@ struct AdvancedSearchSheet: View {
     @State private var minRating: Int
     @State private var pageFrom: String
     @State private var pageTo: String
+    @State private var confirmDiscard = false
+    @FocusState private var pageFieldFocused: Bool
     @ScaledMetric(relativeTo: .body) private var pageFieldWidth: CGFloat = 72
     @ScaledMetric(relativeTo: .footnote) private var categoryMinWidth: CGFloat = 96
 
     /// 打开时的条件，用于判断是否有未应用的改动
     private let initial: ListUrlBuilder
-    /// 设置中的默认分类集合
+    /// 设置中的默认分类集合（点击“恢复默认”时套用）
     private let defaultCats: Set<Int>
 
     init(builder: ListUrlBuilder, defaultCategories: Int = EhCategory.all.rawValue,
@@ -37,9 +39,10 @@ struct AdvancedSearchSheet: View {
             configuredDefaults = Set(all.filter { defaultCategories & $0 != 0 })
         }
         defaultCats = configuredDefaults
+        // 与当前列表实际生效条件严格一致：未筛选（NONE）时显示全选，不再假装已按默认分类过滤
         let cats: Set<Int>
         if builder.category == EhUtils.NONE || builder.category & EhUtils.ALL_CATEGORY == 0 {
-            cats = configuredDefaults
+            cats = Set(all)
         } else {
             cats = Set(all.filter { builder.category & $0 != 0 })
         }
@@ -105,6 +108,7 @@ struct AdvancedSearchSheet: View {
                             Spacer()
                             TextField("最少", text: $pageFrom)
                                 .keyboardType(.numberPad)
+                                .focused($pageFieldFocused)
                                 .multilineTextAlignment(.center)
                                 .frame(width: pageFieldWidth)
                                 .textFieldStyle(.roundedBorder)
@@ -112,10 +116,16 @@ struct AdvancedSearchSheet: View {
                             Text("至")
                             TextField("最多", text: $pageTo)
                                 .keyboardType(.numberPad)
+                                .focused($pageFieldFocused)
                                 .multilineTextAlignment(.center)
                                 .frame(width: pageFieldWidth)
                                 .textFieldStyle(.roundedBorder)
                                 .accessibilityLabel(Text("最多页数"))
+                        }
+                        if let pageValidationError {
+                            Text(pageValidationError)
+                                .font(.footnote)
+                                .foregroundStyle(.red)
                         }
                     }
                     Section("禁用默认过滤") {
@@ -137,21 +147,50 @@ struct AdvancedSearchSheet: View {
                     .disabled(isDefault)
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
+            .keyboardDoneButton { pageFieldFocused = false }
             .interactiveDismissDisabled(hasChanges)
-            .navigationTitle("筛选")
+            .navigationTitle("筛选与高级搜索")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button("取消") {
+                        if hasChanges { confirmDiscard = true } else { dismiss() }
+                    }
+                    .confirmationDialog("放弃筛选改动？", isPresented: $confirmDiscard, titleVisibility: .visible) {
+                        Button("放弃改动", role: .destructive) { dismiss() }
+                        Button("继续编辑", role: .cancel) {}
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("应用") {
                         onApply(result)
                         dismiss()
                     }
+                    .disabled(pageValidationError != nil)
                 }
             }
         }
+    }
+
+    private var pageValidationError: String? {
+        guard advanced else { return nil }
+        let f = pageFrom.trimmingCharacters(in: .whitespaces)
+        let t = pageTo.trimmingCharacters(in: .whitespaces)
+        var fVal: Int?
+        var tVal: Int?
+        if !f.isEmpty {
+            guard let n = Int(f), n > 0 else { return "最少页数必须为正整数。" }
+            fVal = n
+        }
+        if !t.isEmpty {
+            guard let n = Int(t), n > 0 else { return "最多页数必须为正整数。" }
+            tVal = n
+        }
+        if let fVal, let tVal, fVal > tVal {
+            return "最少页数不能大于最多页数。"
+        }
+        return nil
     }
 
     /// 与打开时相比是否有改动（有改动时禁止下滑关闭，避免误丢）

@@ -120,6 +120,78 @@ final class GalleryListModel {
         apply(base)
     }
 
+    /// 仅清除文本搜索词（保留当前分类与高级筛选，避免清空搜索后取消连带重置筛选条件）
+    func clearKeywordOnly() {
+        switch builder.mode {
+        case .normal, .subscription:
+            guard !(builder.keyword ?? "").isEmpty else { return }
+            var b = builder
+            b.keyword = nil
+            b.pageIndex = 0
+            apply(b)
+        case .uploader, .tag:
+            if base.mode == builder.mode { return }
+            apply(base)
+        default:
+            break
+        }
+    }
+
+    /// 仅清除分类筛选
+    func clearCategories() {
+        guard builder.category != EhUtils.NONE else { return }
+        var b = builder
+        b.category = EhUtils.NONE
+        b.pageIndex = 0
+        apply(b)
+    }
+
+    /// 仅清除高级搜索选项
+    func clearAdvancedSearch() {
+        guard builder.advanceSearch != -1 else { return }
+        var b = builder
+        b.advanceSearch = -1
+        b.minRating = -1
+        b.pageFrom = -1
+        b.pageTo = -1
+        b.pageIndex = 0
+        apply(b)
+    }
+
+    /// 切换搜索范围时剥离不兼容的站点前缀/引号/`$`，避免拼出非法 `/uploader/` 或 `/tag/` URL
+    static func sanitizedText(_ text: String, for scope: BrowseSearchScope) -> String {
+        var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return "" }
+        switch scope {
+        case .keyword:
+            return text
+        case .uploader:
+            if s.lowercased().hasPrefix("uploader:") {
+                s = String(s.dropFirst("uploader:".count)).trimmingCharacters(in: .whitespaces)
+            }
+            if s.hasPrefix("\""), s.hasSuffix("\""), s.count >= 2 {
+                s = String(s.dropFirst().dropLast())
+            }
+            return s
+        case .tag:
+            // 例如 female:"big breasts$" -> female:big breasts
+            if let colon = s.firstIndex(of: ":") {
+                let ns = String(s[..<colon])
+                var body = String(s[s.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                if body.hasPrefix("\""), body.hasSuffix("\""), body.count >= 2 {
+                    body = String(body.dropFirst().dropLast())
+                }
+                if body.hasSuffix("$") { body.removeLast() }
+                return "\(ns):\(body)"
+            }
+            if s.hasPrefix("\""), s.hasSuffix("\""), s.count >= 2 {
+                s = String(s.dropFirst().dropLast())
+            }
+            if s.hasSuffix("$") { s.removeLast() }
+            return s
+        }
+    }
+
     /// 搜索栏提交
     func search(_ text: String, scope: BrowseSearchScope) {
         // 对应 Android onApplySearch：过滤换行，避免影响搜索语法
@@ -248,6 +320,7 @@ final class GalleryListModel {
     // MARK: 条目更新
 
     func updateFavorite(gid: Int64, slot: Int, name: String?) {
+        app?.recordFavoriteChange(gid: gid, slot: slot, name: name)
         guard let i = items.firstIndex(where: { $0.gid == gid }) else { return }
         items[i].favoriteSlot = slot
         items[i].favoriteName = name

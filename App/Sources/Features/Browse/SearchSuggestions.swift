@@ -111,98 +111,130 @@ enum TagSuggestionHelper {
 /// 搜索建议面板，编辑搜索框时盖在列表上：链接直达、搜索历史（点按直接搜索）、标签翻译建议（点按填入，可继续追加）。
 /// 不用系统的 `.searchSuggestions`：其中任何一行被点按都会直接提交搜索，标签建议就做不到只填入
 struct BrowseSearchSuggestions: View {
+    enum LinkTarget {
+        case route(Route)
+        case galleryPage(gid: Int64, pToken: String, page: Int)
+    }
+
     @Environment(AppModel.self) private var model
     let text: String
     let scope: BrowseSearchScope
     let tagSuggestions: [TagSuggestion]
-    var onOpenRoute: (Route) -> Void
+    var onOpenLink: (LinkTarget) -> Void
     /// 点按搜索历史：用这条记录搜索
     var onSearch: (String) -> Void
     /// 点按标签建议：补全搜索框，不提交
     var onFillText: (String) -> Void
-    /// 请求清除全部搜索历史（由宿主视图确认）
-    var onRequestClearHistory: () -> Void
+
+    @State private var confirmClearHistory = false
 
     private var history: SearchHistoryStore { .shared }
 
     /// 是否有建议可显示（没有时编辑中也显示列表本身）
     static func hasContent(text: String, tagSuggestions: [TagSuggestion]) -> Bool {
-        linkRoute(for: text) != nil || !tagSuggestions.isEmpty
+        linkTarget(for: text) != nil || !tagSuggestions.isEmpty
             || !SearchHistoryStore.shared.matching(text, limit: 1).isEmpty
     }
 
     var body: some View {
         List {
-            if let route = Self.linkRoute(for: text) {
-                Button {
-                    onOpenRoute(route)
-                } label: {
-                    Label("打开链接", systemImage: "link")
+            if let link = Self.linkTarget(for: text) {
+                Section {
+                    Button {
+                        onOpenLink(link)
+                    } label: {
+                        Label("打开链接", systemImage: "link")
+                    }
                 }
             }
 
             let hist = history.matching(text, limit: text.isEmpty ? 20 : 5)
-            ForEach(hist, id: \.self) { q in
-                Button {
-                    onSearch(q)
-                } label: {
-                    Label {
-                        Text(q).foregroundStyle(.primary)
-                    } icon: {
-                        Image(systemName: "clock.arrow.circlepath").foregroundStyle(.secondary)
+            if !hist.isEmpty {
+                Section {
+                    ForEach(hist, id: \.self) { q in
+                        Button {
+                            onSearch(q)
+                        } label: {
+                            Label {
+                                Text(q).foregroundStyle(.primary)
+                            } icon: {
+                                Image(systemName: "clock.arrow.circlepath").foregroundStyle(.secondary)
+                            }
+                        }
+                        .swipeActions {
+                            Button(role: .destructive) { history.remove(q) } label: { Label("删除", systemImage: "trash") }
+                        }
+                        .contextMenu {
+                            Button(role: .destructive) { history.remove(q) } label: { Label("删除此记录", systemImage: "trash") }
+                        }
                     }
-                }
-                .swipeActions {
-                    Button(role: .destructive) { history.remove(q) } label: { Label("删除", systemImage: "trash") }
-                }
-                .contextMenu {
-                    Button(role: .destructive) { history.remove(q) } label: { Label("删除此记录", systemImage: "trash") }
-                }
-            }
-            if text.isEmpty, !history.items.isEmpty {
-                Button(role: .destructive) {
-                    onRequestClearHistory()
-                } label: {
-                    Label("清除搜索历史", systemImage: "trash")
+                } header: {
+                    HStack {
+                        Text("最近搜索")
+                        Spacer()
+                        if !history.items.isEmpty {
+                            Button("清除", role: .destructive) { confirmClearHistory = true }
+                                .font(.caption)
+                                .textCase(nil)
+                                .confirmationDialog("清除搜索历史？", isPresented: $confirmClearHistory, titleVisibility: .visible) {
+                                    Button("清除搜索历史", role: .destructive) { SearchHistoryStore.shared.clear() }
+                                } message: {
+                                    Text("将删除全部 \(SearchHistoryStore.shared.items.count) 条搜索记录，此操作无法撤销。")
+                                }
+                        }
+                    }
                 }
             }
 
-            // 对应 Android TagSuggestion.onClick：只替换输入末尾的关键字（光标在末尾），便于连续组合多个标签
-            ForEach(tagSuggestions, id: \.english) { s in
-                let completion = scope == .keyword
-                    ? TagSuggestionHelper.completion(of: text, withTag: s.english)
-                    : TagSuggestionHelper.plainTag(s.english)
-                Button {
-                    onFillText(completion)
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        if model.setting(\.showTagTranslations), !s.chinese.isEmpty {
-                            Text(s.chinese).foregroundStyle(.primary)
-                            Text(s.english).font(.caption).foregroundStyle(.secondary)
-                        } else {
-                            Text(s.english).foregroundStyle(.primary)
+            if !tagSuggestions.isEmpty {
+                Section("标签建议（点按填入）") {
+                    // 对应 Android TagSuggestion.onClick：只替换输入末尾的关键字（光标在末尾），便于连续组合多个标签
+                    ForEach(tagSuggestions, id: \.english) { s in
+                        let completion = scope == .keyword
+                            ? TagSuggestionHelper.completion(of: text, withTag: s.english)
+                            : TagSuggestionHelper.plainTag(s.english)
+                        Button {
+                            onFillText(completion)
+                        } label: {
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    if model.setting(\.showTagTranslations), !s.chinese.isEmpty {
+                                        Text(s.chinese).foregroundStyle(.primary)
+                                        Text(s.english).font(.caption).foregroundStyle(.secondary)
+                                    } else {
+                                        Text(s.english).foregroundStyle(.primary)
+                                    }
+                                }
+                                Spacer(minLength: 8)
+                                Image(systemName: "arrow.up.backward")
+                                    .font(.caption)
+                                    .foregroundStyle(.tertiary)
+                                    .accessibilityHidden(true)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
+                        .accessibilityHint("填入搜索框")
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
                 }
-                .accessibilityHint("填入搜索框")
             }
         }
         .listStyle(.plain)
-        .scrollDismissesKeyboard(.immediately)
+        .scrollDismissesKeyboard(.interactively)
         .background(Color(.systemBackground))
     }
 
     /// 输入的是站内链接时直接打开
-    private static func linkRoute(for text: String) -> Route? {
+    private static func linkTarget(for text: String) -> LinkTarget? {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard t.hasPrefix("http") else { return nil }
         switch EhUrlRoute.parseEhUrl(t) {
         case let .galleryDetail(gid, token)?:
-            return .galleryToken(gid: gid, token: token)
+            return .route(.galleryToken(gid: gid, token: token))
         case let .galleryList(builder)?:
-            return .list(builder, title: nil)
+            return .route(.list(builder, title: nil))
+        case let .galleryPage(gid, pToken, page)?:
+            return .galleryPage(gid: gid, pToken: pToken, page: page)
         default:
             return nil
         }
