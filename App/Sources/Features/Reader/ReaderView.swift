@@ -53,7 +53,10 @@ struct ReaderView: View {
         .task { await vm.start(model: model) }
         .onDisappear { vm.close() }
         .onChange(of: config, initial: true) { _, new in vm.apply(new) }
-        .onChange(of: scenePhase) { _, phase in vm.scenePhaseChanged(active: phase == .active) }
+        .onChange(of: scenePhase) { _, phase in vm.scenePhaseChanged(phase) }
+        .onChange(of: showSettings) { _, shown in
+            if !shown { vm.controller?.becomeFirstResponder() }
+        }
         .sheet(isPresented: $showSettings) {
             ReaderSettingsSheet()
                 .environment(model)
@@ -186,6 +189,12 @@ private struct ReaderChrome: View {
             }
         }
         .animation(.easeInOut(duration: 0.15), value: dragPage == nil)
+        .onChange(of: vm.showChrome) { _, shown in
+            if !shown {
+                dragPage = nil
+                isDragging = false
+            }
+        }
     }
 
     private var topBar: some View {

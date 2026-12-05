@@ -35,12 +35,31 @@ final class ReaderImageDecoder {
 
     /// 单张位图像素上限（约 96MB RGBA），防止超大图撑爆内存
     nonisolated static let maxPixelArea: CGFloat = 24_000_000
+    /// Metal / GPU 2D 纹理单边上限，防止超长条漫解码出无法渲染的位图
+    nonisolated static let maxTextureDimension: CGFloat = 16_384
 
-    /// NSCache 本身线程安全
+    /// NSCache 本身线程安全；额外按路径索引缓存 key 以便单页刷新时失效
     private final class Cache: @unchecked Sendable {
         let storage = NSCache<NSString, ReaderDecodedImage>()
+        private let lock = NSLock()
+        private var keysByPath: [String: Set<String>] = [:]
+
         func get(_ key: String) -> ReaderDecodedImage? { storage.object(forKey: key as NSString) }
-        func set(_ value: ReaderDecodedImage, _ key: String) { storage.setObject(value, forKey: key as NSString, cost: value.cost) }
+
+        func set(_ value: ReaderDecodedImage, _ key: String, path: String) {
+            storage.setObject(value, forKey: key as NSString, cost: value.cost)
+            _ = lock.withLock { keysByPath[path, default: []].insert(key) }
+        }
+
+        func remove(path: String) {
+            let keys = lock.withLock { keysByPath.removeValue(forKey: path) } ?? []
+            for key in keys { storage.removeObject(forKey: key as NSString) }
+        }
+
+        func removeAll() {
+            storage.removeAllObjects()
+            lock.withLock { keysByPath.removeAll() }
+        }
     }
 
     private let cache = Cache()
@@ -51,7 +70,7 @@ final class ReaderImageDecoder {
         q.qualityOfService = .userInitiated
         return q
     }()
-    private var prefetching: Set<String> = []
+    private var prefetchOps: [String: Operation] = [:]
     private var memoryObserver: NSObjectProtocol?
 
     init() {
@@ -71,8 +90,20 @@ final class ReaderImageDecoder {
 
     /// 清空缓存（屏幕上的 cell 自己持有图片，不受影响）
     func purge() {
-        cache.storage.removeAllObjects()
-        prefetching.removeAll()
+        for op in prefetchOps.values { op.cancel() }
+        prefetchOps.removeAll()
+        cache.removeAll()
+    }
+
+    /// 清除单个路径的所有策略缓存及在途预解码（单页重新下载写入同路径前调用）
+    func invalidate(_ url: URL) {
+        let path = url.path
+        let prefix = path + "|"
+        for (key, op) in prefetchOps where key.hasPrefix(prefix) {
+            op.cancel()
+            prefetchOps.removeValue(forKey: key)
+        }
+        cache.remove(path: path)
     }
 
     private static func key(_ url: URL, _ policy: Policy) -> String {
@@ -86,11 +117,12 @@ final class ReaderImageDecoder {
         cache.get(Self.key(url, policy))
     }
 
-    /// 后台解码。返回的 Operation 可取消；被取消（未开始执行）时不回调
+    /// 后台解码。返回的 Operation 可取消；被取消时不写入缓存也不回调
     @discardableResult
     func decode(_ url: URL, policy: Policy, priority: Operation.QueuePriority = .normal,
                 completion: @escaping @MainActor (ReaderDecodedImage?) -> Void) -> Operation {
         let key = Self.key(url, policy)
+        let path = url.path
         let cache = self.cache
         let op = BlockOperation()
         op.queuePriority = priority
@@ -101,9 +133,14 @@ final class ReaderImageDecoder {
                 result = hit
             } else {
                 result = Self.decodeImage(at: url, policy: policy)
-                if let result { cache.set(result, key) }
+                guard !op.isCancelled else { return }
+                if let result { cache.set(result, key, path: path) }
             }
-            Task { @MainActor in completion(result) }
+            guard !op.isCancelled else { return }
+            Task { @MainActor in
+                guard !op.isCancelled else { return }
+                completion(result)
+            }
         }
         queue.addOperation(op)
         return op
@@ -112,11 +149,20 @@ final class ReaderImageDecoder {
     /// 预解码到缓存（低优先级）
     func prefetch(_ url: URL, policy: Policy) {
         let key = Self.key(url, policy)
-        guard cache.get(key) == nil, !prefetching.contains(key) else { return }
-        prefetching.insert(key)
-        decode(url, policy: policy, priority: .low) { [weak self] _ in
-            self?.prefetching.remove(key)
+        guard cache.get(key) == nil, prefetchOps[key] == nil else { return }
+        var token: Operation?
+        let op = decode(url, policy: policy, priority: .low) { [weak self] _ in
+            guard let self, let token, self.prefetchOps[key] === token else { return }
+            self.prefetchOps.removeValue(forKey: key)
         }
+        token = op
+        prefetchOps[key] = op
+    }
+
+    /// 取消对应条目的预解码
+    func cancelPrefetch(_ url: URL, policy: Policy) {
+        let key = Self.key(url, policy)
+        prefetchOps.removeValue(forKey: key)?.cancel()
     }
 
     // MARK: - ImageIO
@@ -153,7 +199,7 @@ final class ReaderImageDecoder {
             }
             let area = size.width * size.height * scale * scale
             if area > maxPixelArea { scale = sqrt(maxPixelArea / (size.width * size.height)) }
-            maxPixel = max(1, (longSide * scale).rounded(.up))
+            maxPixel = min(max(1, (longSide * scale).rounded(.up)), maxTextureDimension)
         }
 
         let thumbOpts: [CFString: Any] = [
@@ -162,17 +208,40 @@ final class ReaderImageDecoder {
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixel,
         ]
-        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary)
-            ?? CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
-        else { return nil }
+        let image: UIImage
+        let cg: CGImage
+        if let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) {
+            cg = thumb
+            image = UIImage(cgImage: thumb)
+        } else if let full = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) {
+            cg = full
+            let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+            let exif = (props?[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+            image = UIImage(cgImage: full, scale: 1, orientation: Self.uiOrientation(fromEXIF: exif))
+        } else {
+            return nil
+        }
         let pixel = size ?? CGSize(width: cg.width, height: cg.height)
         // 调试：-EHDisableImages YES 时以同尺寸的占位图代替真实内容（用于截图/自动化测试）
         if UserDefaults.standard.bool(forKey: "EHDisableImages") {
             return ReaderDecodedImage(image: placeholder(width: cg.width, height: cg.height, url: url), pixelSize: pixel,
                                       isAnimated: false, cost: cg.bytesPerRow * cg.height)
         }
-        return ReaderDecodedImage(image: UIImage(cgImage: cg), pixelSize: pixel,
+        return ReaderDecodedImage(image: image, pixelSize: pixel,
                                   isAnimated: frameCount > 1, cost: cg.bytesPerRow * cg.height)
+    }
+
+    nonisolated private static func uiOrientation(fromEXIF exif: Int) -> UIImage.Orientation {
+        switch exif {
+        case 2: .upMirrored
+        case 3: .down
+        case 4: .downMirrored
+        case 5: .leftMirrored
+        case 6: .right
+        case 7: .rightMirrored
+        case 8: .left
+        default: .up
+        }
     }
 
     nonisolated private static func placeholder(width: Int, height: Int, url: URL) -> UIImage {
@@ -218,6 +287,7 @@ final class ReaderImageSlot {
     private(set) var url: URL?
     private(set) var decoded: ReaderDecodedImage?
     private var operation: Operation?
+    private var requestToken = 0
     private var animationToken = 0
     private(set) var isAnimating = false
 
@@ -231,13 +301,14 @@ final class ReaderImageSlot {
         if self.url == url, decoded != nil || operation != nil { return }
         cancel()
         self.url = url
+        let token = requestToken
         if let hit = decoder.cached(url, policy: policy) {
             decoded = hit
             onImage(hit)
             return
         }
         operation = decoder.decode(url, policy: policy) { [weak self] result in
-            guard let self, self.url == url else { return }
+            guard let self, self.requestToken == token, self.url == url else { return }
             self.operation = nil
             if let result {
                 self.decoded = result
@@ -250,6 +321,7 @@ final class ReaderImageSlot {
 
     /// 取消解码并释放图片
     func cancel() {
+        requestToken &+= 1
         operation?.cancel()
         operation = nil
         stopAnimation()

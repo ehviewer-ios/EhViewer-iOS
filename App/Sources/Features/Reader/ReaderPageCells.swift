@@ -23,6 +23,8 @@ protocol ReaderPageCell: UICollectionViewCell {
     /// 当前图片是否为动图且未在播放（“自动播放动态图像”关闭时可手动播放）
     var canPlayAnimation: Bool { get }
     func playAnimation()
+    /// 场景进出后台时暂停 / 恢复动图播放
+    func setAnimationPaused(_ paused: Bool)
 }
 
 /// cell 读屏信息：作为一个图片元素，标签为“第 n / N 页”，加载中 / 失败时附带状态
@@ -250,6 +252,8 @@ final class ReaderPagerCell: UICollectionViewCell, ReaderPageCell, UIScrollViewD
     private var fitZoom: CGFloat = 1
     private var lastAreaSize: CGSize = .zero
     private var isDisplayed = false
+    private var isProgrammaticZoom = false
+    private var manualAnimation = false
 
     var onRetry: ((Int) -> Void)?
     /// 用户缩放结束（用于“固定比例”记忆）
@@ -260,7 +264,18 @@ final class ReaderPagerCell: UICollectionViewCell, ReaderPageCell, UIScrollViewD
     var displayedImage: UIImage? { imageView.image }
     var canPlayAnimation: Bool { slot.isAnimatedImage && !slot.isAnimating }
 
-    func playAnimation() { slot.startAnimation(in: imageView, force: true) }
+    func playAnimation() {
+        manualAnimation = true
+        slot.startAnimation(in: imageView, force: true)
+    }
+
+    func setAnimationPaused(_ paused: Bool) {
+        if paused {
+            slot.stopAnimation()
+        } else if isDisplayed, slot.hasImage {
+            slot.startAnimation(in: imageView, force: manualAnimation)
+        }
+    }
 
     override func accessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
         accessibilityScrollHandler?(direction) ?? super.accessibilityScroll(direction)
@@ -358,6 +373,8 @@ final class ReaderPagerCell: UICollectionViewCell, ReaderPageCell, UIScrollViewD
 
     private func releaseImage() {
         slot.cancel()
+        manualAnimation = false
+        isProgrammaticZoom = false
         imageView.image = nil
         baseSize = .zero
         zoomView.minimumZoomScale = 1
@@ -417,7 +434,7 @@ final class ReaderPagerCell: UICollectionViewCell, ReaderPageCell, UIScrollViewD
         case .fit: zoom = fitZoom
         case .fixed: zoom = options.fixedZoom
         }
-        zoom = min(max(zoom, 0.1), 10)
+        zoom = min(max(zoom, min(0.1, fitZoom)), max(10, fitZoom))
         initialZoom = zoom
 
         zoomView.minimumZoomScale = 1
@@ -429,7 +446,11 @@ final class ReaderPagerCell: UICollectionViewCell, ReaderPageCell, UIScrollViewD
         zoomView.maximumZoomScale = max(max(zoom, fitZoom) * 4, 1)
         zoomView.zoomScale = zoom
         updateInsets()
+        zoomView.contentOffset = initialContentOffset()
+    }
 
+    private func initialContentOffset() -> CGPoint {
+        let bounds = zoomView.bounds.size
         let content = zoomView.contentSize
         let maxX = max(0, content.width - bounds.width)
         let maxY = max(0, content.height - bounds.height)
@@ -442,7 +463,7 @@ final class ReaderPagerCell: UICollectionViewCell, ReaderPageCell, UIScrollViewD
         case .center: factor = (0.5, 0.5)
         }
         let inset = zoomView.contentInset
-        zoomView.contentOffset = CGPoint(x: -inset.left + factor.0 * maxX, y: -inset.top + factor.1 * maxY)
+        return CGPoint(x: -inset.left + factor.0 * maxX, y: -inset.top + factor.1 * maxY)
     }
 
     /// 图片小于视口时居中
@@ -459,7 +480,14 @@ final class ReaderPagerCell: UICollectionViewCell, ReaderPageCell, UIScrollViewD
         guard slot.hasImage else { return }
         let current = zoomView.zoomScale
         if abs(current - initialZoom) > initialZoom * 0.01 {
-            UIView.animate(withDuration: 0.25) { self.applyInitialZoom() }
+            isProgrammaticZoom = true
+            UIView.animate(withDuration: 0.25) {
+                self.zoomView.zoomScale = self.initialZoom
+                self.updateInsets()
+                self.zoomView.contentOffset = self.initialContentOffset()
+            } completion: { [weak self] _ in
+                self?.isProgrammaticZoom = false
+            }
             return
         }
         let target = min(max(initialZoom * 2.5, fitZoom * 2), zoomView.maximumZoomScale)
@@ -467,6 +495,7 @@ final class ReaderPagerCell: UICollectionViewCell, ReaderPageCell, UIScrollViewD
         let p = imageView.convert(point, from: self)
         let w = zoomView.bounds.width / target
         let h = zoomView.bounds.height / target
+        isProgrammaticZoom = true
         zoomView.zoom(to: CGRect(x: p.x - w / 2, y: p.y - h / 2, width: w, height: h), animated: true)
     }
 
@@ -485,11 +514,22 @@ final class ReaderPagerCell: UICollectionViewCell, ReaderPageCell, UIScrollViewD
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? { slot.hasImage ? imageView : nil }
 
+    func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
+        if let pinch = scrollView.pinchGestureRecognizer,
+           pinch.state == .began || pinch.state == .changed {
+            isProgrammaticZoom = false
+        }
+    }
+
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         updateInsets()
     }
 
     func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+        if isProgrammaticZoom {
+            isProgrammaticZoom = false
+            return
+        }
         onUserZoom?(scale)
     }
 }
@@ -508,6 +548,7 @@ final class ReaderStripCell: UICollectionViewCell, ReaderPageCell {
     private var state: PageState = .none
     private var policy: ReaderImageDecoder.Policy = .strip(width: 2048)
     private var isDisplayed = false
+    private var manualAnimation = false
 
     var onRetry: ((Int) -> Void)?
     var totalPages = 0 { didSet { if totalPages != oldValue { refreshAccessibility() } } }
@@ -516,7 +557,18 @@ final class ReaderStripCell: UICollectionViewCell, ReaderPageCell {
     var displayedImage: UIImage? { imageView.image }
     var canPlayAnimation: Bool { slot.isAnimatedImage && !slot.isAnimating }
 
-    func playAnimation() { slot.startAnimation(in: imageView, force: true) }
+    func playAnimation() {
+        manualAnimation = true
+        slot.startAnimation(in: imageView, force: true)
+    }
+
+    func setAnimationPaused(_ paused: Bool) {
+        if paused {
+            slot.stopAnimation()
+        } else if isDisplayed, slot.hasImage {
+            slot.startAnimation(in: imageView, force: manualAnimation)
+        }
+    }
 
     override func accessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
         accessibilityScrollHandler?(direction) ?? super.accessibilityScroll(direction)
@@ -559,7 +611,7 @@ final class ReaderStripCell: UICollectionViewCell, ReaderPageCell {
     }
 
     func configure(page: Int, state: PageState, policy: ReaderImageDecoder.Policy, decoder: ReaderImageDecoder) {
-        if policy != self.policy { slot.cancel() }
+        if policy != self.policy || page != self.page { slot.cancel() }
         self.page = page
         self.policy = policy
         self.decoder = decoder
@@ -591,6 +643,7 @@ final class ReaderStripCell: UICollectionViewCell, ReaderPageCell {
 
     private func releaseImage() {
         slot.cancel()
+        manualAnimation = false
         imageView.image = nil
         statusView.isHidden = false
     }

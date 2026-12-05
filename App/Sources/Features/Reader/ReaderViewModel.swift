@@ -86,6 +86,8 @@ final class ReaderViewModel {
     @ObservationIgnored private var securityScopedURL: URL?
     @ObservationIgnored private var notified509 = false
     @ObservationIgnored private var isActive = true
+    @ObservationIgnored private var pageRequestTokens: [Int: UInt64] = [:]
+    @ObservationIgnored private var terminateObserver: NSObjectProtocol?
     /// 关闭阅读器（由 ReaderView 提供：保存进度并 dismiss）
     @ObservationIgnored var closeAction: (() -> Void)?
     /// 工具栏“更多”按钮在窗口中的位置（iPad 分享弹出框锚点）
@@ -113,7 +115,14 @@ final class ReaderViewModel {
         self.model = model
         originalIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
         originalBatteryMonitoring = UIDevice.current.isBatteryMonitoringEnabled
-        UIDevice.current.isBatteryMonitoringEnabled = true
+        if config?.showBattery == true {
+            UIDevice.current.isBatteryMonitoringEnabled = true
+        }
+        terminateObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.restoreBrightness() }
+        }
         if let config { applySystem(config) }
 
         let src: any ReaderPageSource
@@ -157,8 +166,10 @@ final class ReaderViewModel {
             }
         }
         if let n = await src.pageCount {
+            guard !closed else { return }
             setPageCount(n)
         } else if let error = await src.loadError {
+            guard !closed else { return }
             loadError = error
             isPreparing = false
         }
@@ -168,10 +179,15 @@ final class ReaderViewModel {
     func close() {
         guard !closed else { return }
         closed = true
+        closeAction = nil
         eventTask?.cancel()
         autoTask?.cancel()
         progressTask?.cancel()
         isAutoPaging = false
+        if let obs = terminateObserver {
+            NotificationCenter.default.removeObserver(obs)
+            terminateObserver = nil
+        }
         restoreSystem()
         let src = source
         let loader = galleryLoader
@@ -181,6 +197,7 @@ final class ReaderViewModel {
         let scoped = securityScopedURL
         source = nil
         galleryLoader = nil
+        model = nil
         Task {
             if let src, hasPages { await src.putStartPage(page) }
             if let loader, let registry {
@@ -199,6 +216,7 @@ final class ReaderViewModel {
         isPreparing = true
         Task {
             await loader.retry()
+            guard !closed else { return }
             if let n = await loader.pageCount { setPageCount(n) }
         }
     }
@@ -270,13 +288,17 @@ final class ReaderViewModel {
 
     func request(_ page: Int, force: Bool) {
         guard let source, page >= 0, page < pageCount else { return }
+        let token = (pageRequestTokens[page] ?? 0) &+ 1
+        pageRequestTokens[page] = token
         if force {
+            let oldURL = states[page].fileURL
+            controller?.invalidatePageCache(page, url: oldURL)
             states[page] = .none
             controller?.pageStateChanged(page)
         }
         Task {
             let result = await source.request(page, force: force)
-            guard !closed else { return }
+            guard !closed, pageRequestTokens[page] == token else { return }
             mergeRequestResult(page, result)
         }
     }
@@ -387,6 +409,11 @@ final class ReaderViewModel {
 
     private func applySystem(_ config: ReaderConfig, old: ReaderConfig? = nil) {
         updateIdleTimer()
+        if config.showBattery {
+            UIDevice.current.isBatteryMonitoringEnabled = true
+        } else if old?.showBattery == true {
+            UIDevice.current.isBatteryMonitoringEnabled = originalBatteryMonitoring
+        }
         if isActive { applyBrightness(config) }
         if old == nil || old?.rotation != config.rotation { applyRotation(config.rotation) }
     }
@@ -438,12 +465,12 @@ final class ReaderViewModel {
         dimming = 0
         if let b = originalBrightness, let screen {
             screen.brightness = b
+            originalBrightness = nil
         }
-        originalBrightness = nil
     }
 
     /// 对应 `setRequestedOrientation`。iOS 只能请求一次几何更新，无法像 Android 那样锁定
-    private func applyRotation(_ rotation: EhSettings.ScreenRotation) {
+    func applyRotation(_ rotation: EhSettings.ScreenRotation) {
         guard let scene = windowScene else { return }
         let mask: UIInterfaceOrientationMask
         switch rotation {
@@ -458,6 +485,7 @@ final class ReaderViewModel {
             forcedRotation = true
             mask = .landscape
         case .sensor:
+            forcedRotation = false
             mask = .all
         }
         AppDelegate.orientationMask = mask
@@ -467,9 +495,12 @@ final class ReaderViewModel {
 
     private func restoreSystem() {
         restoreBrightness()
-        UIApplication.shared.isIdleTimerDisabled = originalIdleTimerDisabled
-        UIDevice.current.isBatteryMonitoringEnabled = originalBatteryMonitoring
+        if started {
+            UIApplication.shared.isIdleTimerDisabled = originalIdleTimerDisabled
+            UIDevice.current.isBatteryMonitoringEnabled = originalBatteryMonitoring
+        }
         AppDelegate.orientationMask = .all
+        controller?.setNeedsUpdateOfSupportedInterfaceOrientations()
         if forcedRotation, config?.rotation == .landscape, UIDevice.current.userInterfaceIdiom == .phone,
            let scene = windowScene {
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
@@ -477,15 +508,30 @@ final class ReaderViewModel {
         forcedRotation = false
     }
 
-    /// 进入后台时恢复系统亮度，回到前台再应用
-    func scenePhaseChanged(active: Bool) {
-        guard started, !closed, active != isActive else { return }
-        isActive = active
-        if active {
+    /// 进入后台时恢复系统亮度并落盘阅读进度；拉下控制中心/权限框（.inactive）不撤暗色遮罩，避免夜间爆亮
+    func scenePhaseChanged(_ phase: ScenePhase) {
+        guard started, !closed else { return }
+        switch phase {
+        case .active:
+            guard !isActive else { return }
+            isActive = true
             if let config { applyBrightness(config) }
-        } else {
+            controller?.setSceneActive(true)
+        case .background:
+            isActive = false
             restoreBrightness()
             stopAutoPaging()
+            controller?.setSceneActive(false)
+            // 立即落盘防抖中的阅读进度
+            if let source, pageCount > 0 {
+                progressTask?.cancel()
+                let page = currentPage
+                Task { await source.putStartPage(page) }
+            }
+        case .inactive:
+            break
+        @unknown default:
+            break
         }
     }
 
@@ -510,7 +556,7 @@ final class ReaderViewModel {
         request(page, force: true)
     }
 
-    /// 保存到相册（仅请求「添加照片」权限）
+    /// 保存到相册（仅请求「添加照片」权限，流式写入避免主线程阻塞与内存翻倍）
     func saveToPhotos(_ page: Int) {
         guard let url = loadedURL(page) else { return }
         Task {
@@ -522,12 +568,12 @@ final class ReaderViewModel {
             }
             let name = await filename(for: page, url: url)
             do {
-                let data = try Data(contentsOf: url)
                 try await PHPhotoLibrary.shared().performChanges {
                     let req = PHAssetCreationRequest.forAsset()
                     let options = PHAssetResourceCreationOptions()
                     options.originalFilename = name
-                    req.addResource(with: .photo, data: data, options: options)
+                    options.shouldMoveFile = false
+                    req.addResource(with: .photo, fileURL: url, options: options)
                 }
                 Haptics.success()
                 model?.toast.show("已保存到相册", systemImage: "checkmark.circle")
@@ -538,7 +584,7 @@ final class ReaderViewModel {
         }
     }
 
-    /// 分享图片（复制到临时目录并以画廊文件名命名，对应 `shareImage`）。
+    /// 分享图片（在后台复制到临时目录并以画廊文件名命名，每次清理旧临时文件）。
     /// sourceRect：触发位置（窗口坐标），iPad 弹出框以此为锚点
     func share(_ page: Int, sourceRect: CGRect? = nil) {
         guard let url = loadedURL(page) else { return }
@@ -547,9 +593,13 @@ final class ReaderViewModel {
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent("reader-share", isDirectory: true)
             let dst = dir.appendingPathComponent(name)
             do {
-                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                try? FileManager.default.removeItem(at: dst)
-                try FileManager.default.copyItem(at: url, to: dst)
+                try await Task.detached {
+                    let fm = FileManager.default
+                    try? fm.removeItem(at: dir)
+                    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                    try fm.copyItem(at: url, to: dst)
+                }.value
+                guard !closed else { return }
                 controller?.presentShareSheet(for: dst, sourceRect: sourceRect)
             } catch {
                 model?.toast.show("无法分享图片", systemImage: "xmark.circle")
@@ -557,16 +607,23 @@ final class ReaderViewModel {
         }
     }
 
-    /// 复制图片到剪贴板（保留原格式，GIF 仍为动图）
+    /// 复制图片到剪贴板（后台读盘，保留原格式，GIF 仍为动图）
     func copyImage(_ page: Int) {
         guard let url = loadedURL(page) else { return }
-        guard let data = try? Data(contentsOf: url) else {
-            model?.toast.show("读取图片失败", systemImage: "xmark.circle")
-            return
+        Task {
+            let loaded: (Data, UTType)? = await Task.detached {
+                guard let data = try? Data(contentsOf: url) else { return nil }
+                let type = ReaderImageDecoder.imageType(of: url) ?? .jpeg
+                return (data, type)
+            }.value
+            guard !closed else { return }
+            guard let (data, type) = loaded else {
+                model?.toast.show("读取图片失败", systemImage: "xmark.circle")
+                return
+            }
+            UIPasteboard.general.setData(data, forPasteboardType: type.identifier)
+            model?.toast.show("已复制图片", systemImage: "doc.on.doc")
         }
-        let type = ReaderImageDecoder.imageType(of: url) ?? .jpeg
-        UIPasteboard.general.setData(data, forPasteboardType: type.identifier)
-        model?.toast.show("已复制图片", systemImage: "doc.on.doc")
     }
 
     /// 滑块气泡缩略图
