@@ -90,6 +90,10 @@ import Testing
             == "https://e-hentai.org/?next=1&jump=1y")
         #expect(b.jumpHrefBuild("https://e-hentai.org/?next=1&jump=3d", appendParam: "seek=2020-05-06")
             == "https://e-hentai.org/?next=1&seek=2020-05-06")
+        #expect(b.jumpHrefBuild("https://e-hentai.org/?next=1&jump=12w", appendParam: "jump=3m")
+            == "https://e-hentai.org/?next=1&jump=3m")
+        #expect(b.jumpHrefBuild("https://e-hentai.org/", appendParam: "seek=2024-01-02")
+            == "https://e-hentai.org/?seek=2024-01-02")
     }
 
     @Test func setQueryRoundTrip() {

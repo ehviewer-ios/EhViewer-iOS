@@ -28,7 +28,7 @@ public enum ListPageAction: Int, Codable, Sendable {
 /// 新版游标分页的公共逻辑（ListUrlBuilder / FavListUrlBuilder 共用）
 enum ListPageHrefSupport {
     static let patternSeekDate = Regex2(#"seek=(\d+)-(\d+)-(\d+)"#)
-    static let patternJumpNode = Regex2(#"jump=(\d)[ymwd]"#)
+    static let patternJumpNode = Regex2(#"jump=(\d+)[ymwd]"#)
 
     static func build(_ pageAction: ListPageAction, _ hrefs: ListPageHrefs) -> String? {
         switch pageAction {
@@ -39,14 +39,15 @@ enum ListPageHrefSupport {
         }
     }
 
-    /// 把 url 中已有的 `seek=yyyy-mm-dd` 或 `jump=Nx` 替换为 appendParam；都没有则追加 `&appendParam`
+    /// 把 url 中已有的 `seek=yyyy-mm-dd` 或 `jump=Nx` 替换为 appendParam；都没有则追加
     static func jumpHrefBuild(_ urlOld: String, _ appendParam: String) -> String {
         if let m = patternSeekDate.firstMatch(in: urlOld), let g = m[0] {
             return urlOld.replacingOccurrences(of: g, with: appendParam)
         } else if let m = patternJumpNode.firstMatch(in: urlOld), let g = m[0] {
             return urlOld.replacingOccurrences(of: g, with: appendParam)
         }
-        return urlOld + "&" + appendParam
+        let sep = urlOld.contains("?") ? "&" : "?"
+        return urlOld + sep + appendParam
     }
 }
 
@@ -185,6 +186,7 @@ public struct ListUrlBuilder: Codable, Sendable, Hashable {
         guard let query, !query.isEmpty else { return }
 
         var category = 0
+        var hasCategory = false
         var keyword: String?
         var enableAdvanceSearch = false
         var advanceSearch = 0
@@ -201,18 +203,19 @@ public struct ListUrlBuilder: Codable, Sendable, Hashable {
             let on = value == "on"
             switch key {
             case "f_cats":
+                hasCategory = true
                 let cats = GallerySoup.parseInt(value, EhUtils.ALL_CATEGORY)
                 category |= (~cats) & EhUtils.ALL_CATEGORY
-            case "f_doujinshi": if value == "1" { category |= EhCategory.doujinshi.rawValue }
-            case "f_manga": if value == "1" { category |= EhCategory.manga.rawValue }
-            case "f_artistcg": if value == "1" { category |= EhCategory.artistCG.rawValue }
-            case "f_gamecg": if value == "1" { category |= EhCategory.gameCG.rawValue }
-            case "f_western": if value == "1" { category |= EhCategory.western.rawValue }
-            case "f_non-h": if value == "1" { category |= EhCategory.nonH.rawValue }
-            case "f_imageset": if value == "1" { category |= EhCategory.imageSet.rawValue }
-            case "f_cosplay": if value == "1" { category |= EhCategory.cosplay.rawValue }
-            case "f_asianporn": if value == "1" { category |= EhCategory.asianPorn.rawValue }
-            case "f_misc": if value == "1" { category |= EhCategory.misc.rawValue }
+            case "f_doujinshi": hasCategory = true; if value == "1" { category |= EhCategory.doujinshi.rawValue }
+            case "f_manga": hasCategory = true; if value == "1" { category |= EhCategory.manga.rawValue }
+            case "f_artistcg": hasCategory = true; if value == "1" { category |= EhCategory.artistCG.rawValue }
+            case "f_gamecg": hasCategory = true; if value == "1" { category |= EhCategory.gameCG.rawValue }
+            case "f_western": hasCategory = true; if value == "1" { category |= EhCategory.western.rawValue }
+            case "f_non-h": hasCategory = true; if value == "1" { category |= EhCategory.nonH.rawValue }
+            case "f_imageset": hasCategory = true; if value == "1" { category |= EhCategory.imageSet.rawValue }
+            case "f_cosplay": hasCategory = true; if value == "1" { category |= EhCategory.cosplay.rawValue }
+            case "f_asianporn": hasCategory = true; if value == "1" { category |= EhCategory.asianPorn.rawValue }
+            case "f_misc": hasCategory = true; if value == "1" { category |= EhCategory.misc.rawValue }
             case "f_search":
                 if let k = EhUtils.urlDecode(value) { keyword = k }
             case "advsearch": if value == "1" { enableAdvanceSearch = true }
@@ -236,7 +239,7 @@ public struct ListUrlBuilder: Codable, Sendable, Hashable {
             }
         }
 
-        self.category = category
+        if hasCategory { self.category = category }
         self.keyword = keyword
         if enableAdvanceSearch {
             self.advanceSearch = advanceSearch

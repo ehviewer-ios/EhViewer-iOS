@@ -17,11 +17,11 @@ public enum ArchiveParser {
     /// Java 原式中属性间为单个空格；这里放宽为 `\\s+`，以兼容格式化过的页面
     static let patternForm = Regex2("<form\\s+id=\"hathdl_form\"\\s+action=\"[^\"]*?or=([^=\"]*?)\"\\s+method=\"post\">")
     static let patternArchive = Regex2("<a href=\"[^\"]*\" onclick=\"return do_hathdl\\('([0-9]+|org)'\\)\">([^<]+)</a>")
-    static let patternArchiverDownloadUrl = Regex2("href=\"(.*)\">Click Here To Start Downloading")
+    static let patternArchiverDownloadUrl = Regex2("href=\"([^\"]*)\">Click Here To Start Downloading")
     /// `EhEngine.PATTERN_NEED_HATH_CLIENT`
     static let patternNeedHathClient = Regex2("(You must have a H@H client assigned to your account to use this feature\\.)")
     /// `EhEngine.downloadArchiver` 中的跳转脚本
-    static let patternDocumentLocation = Regex2("document.location = \"(.*)\"")
+    static let patternDocumentLocation = Regex2("document.location = \"([^\"]*)\"")
 
     /// H@H 下载选项与 or 参数。对应 `parse(String)`
     public static func parse(_ body: String) -> Result {
@@ -74,22 +74,23 @@ public enum ArchiveParser {
 
     /// 归档准备完成页中的下载路径（相对路径）。对应 `parseArchiverDownloadUrl(String)`
     public static func parseArchiverDownloadUrl(_ body: String) -> String? {
-        patternArchiverDownloadUrl.firstMatch(in: body)?[1] ?? nil
+        patternArchiverDownloadUrl.firstMatch(in: body)?[1].map { ParserUtils.trim($0) }
     }
 
     /// POST 归档表单（dltype/dlcheck）后的响应中提取跳转地址。对应 `EhEngine.downloadArchiver` 内联逻辑；
     /// 返回 nil 时 Java 直接返回 null（无下载地址）
     public static func parseArchiverContinueUrl(_ body: String) -> String? {
-        patternDocumentLocation.firstMatch(in: body)?[1] ?? nil
+        patternDocumentLocation.firstMatch(in: body)?[1].map { ParserUtils.trim($0) }
     }
 
     /// 对应 `EhEngine.downloadArchiver` 末尾的 `"https://" + host + downloadPath`。
     /// - Parameters:
-    ///   - host: 跳转页最终响应 URL 的 host
+    ///   - host: 跳转页最终响应 URL 的 host（含非默认端口时为 host:port）
     ///   - body: 跳转页响应
     public static func archiverDownloadUrl(host: String, body: String) -> String? {
         // Java 中 downloadPath 为 null 时会拼出 ".../null"，这里返回 nil
-        guard let path = parseArchiverDownloadUrl(body) else { return nil }
+        guard let path = parseArchiverDownloadUrl(body), !path.isEmpty else { return nil }
+        if path.hasPrefix("https://") || path.hasPrefix("http://") { return path }
         return "https://" + host + path
     }
 

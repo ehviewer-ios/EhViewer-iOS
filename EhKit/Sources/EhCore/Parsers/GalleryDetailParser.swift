@@ -244,7 +244,7 @@ public enum GalleryDetailParser {
             gd.size = value
         } else if key.hasPrefix("Length") {
             if let sp = value.firstIndex(of: " ") {
-                gd.info.pages = GallerySoup.parseInt(String(value[..<sp]), 1)
+                gd.info.pages = ParserUtils.parseInt(String(value[..<sp]), 1)
             } else {
                 gd.info.pages = 1
             }
@@ -254,7 +254,7 @@ public enum GalleryDetailParser {
             case "Once": gd.favoriteCount = 1
             default:
                 if let sp = value.firstIndex(of: " ") {
-                    gd.favoriteCount = GallerySoup.parseInt(String(value[..<sp]), 0)
+                    gd.favoriteCount = ParserUtils.parseInt(String(value[..<sp]), 0)
                 } else {
                     gd.favoriteCount = 0
                 }
@@ -442,7 +442,7 @@ public enum GalleryDetailParser {
             previewClass = (try? d.getElementsByClass("gt100").html()) ?? ""
         }
         let source = previewClass.isEmpty ? body : previewClass
-        var set = parseNormalPreviewSet(source)
+        var set = parseNormalPreviewSet(source, fixThumbUrl: fixThumbUrl)
         if set.isEmpty {
             set = parseLargePreviewSet(source, fixThumbUrl: fixThumbUrl)
         }
@@ -479,17 +479,18 @@ public enum GalleryDetailParser {
         }
     }
 
-    private static func parseNormalPreviewSet(_ body: String) -> PreviewSet {
+    private static func parseNormalPreviewSet(_ body: String, fixThumbUrl: Bool) -> PreviewSet {
         var set = PreviewSet(isLarge: false)
         for regex in [patternSmallPreview, patternNormalPreviewNew, patternSmallPreviewWithLabel, patternNormalPreviewNewWithLabel] {
-            parseNewPreview(regex, body, &set)
+            parseNewPreview(regex, body, &set, fixThumbUrl: fixThumbUrl)
             if !set.isEmpty { return set }
         }
 
         for m in patternNormalPreview.allMatches(in: body) {
             let position = ParserUtils.parseInt(m[6], 0) - 1
             if position < 0 { continue }
-            let imageUrl = ParserUtils.trim(m[3])
+            var imageUrl = ParserUtils.trim(m[3])
+            if fixThumbUrl { imageUrl = EhURL.fixedPreviewThumbUrl(imageUrl) }
             let xOffset = ParserUtils.parseInt(m[4], 0)
             let width = ParserUtils.parseInt(m[1], 0)
             if width <= 0 { continue }
@@ -502,11 +503,12 @@ public enum GalleryDetailParser {
         return set
     }
 
-    private static func parseNewPreview(_ regex: Regex2, _ body: String, _ set: inout PreviewSet) {
+    private static func parseNewPreview(_ regex: Regex2, _ body: String, _ set: inout PreviewSet, fixThumbUrl: Bool) {
         for m in regex.allMatches(in: body) {
             let position = ParserUtils.parseInt(m[2], 0) - 1
             if position < 0 { continue }
-            let imageUrl = ParserUtils.trim(m[5])
+            var imageUrl = ParserUtils.trim(m[5])
+            if fixThumbUrl { imageUrl = EhURL.fixedPreviewThumbUrl(imageUrl) }
             // 无偏移分组（groupCount < 6）时 x 偏移为 0
             let xOffset = m.count > 6 ? ParserUtils.parseInt(m[6], 0) : 0
             let width = ParserUtils.parseInt(m[3], 0)

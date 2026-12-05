@@ -40,9 +40,12 @@ enum MiscJSON {
     static func int64(_ v: Any?) -> Int64? {
         switch v {
         case let i as Int: return Int64(i)
-        case let d as Double: return Int64(d)
+        case let d as Double: return d.isFinite ? Int64(exactly: d.rounded(.towardZero)) : nil
         case let n as NSNumber: return n.int64Value
-        case let s as String: return Int64(s) ?? Double(s).map { Int64($0) }
+        case let s as String:
+            if let i = Int64(s) { return i }
+            if let d = Double(s), d.isFinite { return Int64(exactly: d.rounded(.towardZero)) }
+            return nil
         default: return nil
         }
     }

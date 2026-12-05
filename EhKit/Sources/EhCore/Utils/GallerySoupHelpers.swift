@@ -91,7 +91,10 @@ enum GalleryJSON {
     static func long(_ o: [String: Any], _ key: String) -> Int64? {
         switch o[key] {
         case let n as NSNumber: return n.int64Value
-        case let s as String: return Int64(s) ?? Double(s).map { Int64($0) }
+        case let s as String:
+            if let v = Int64(s) { return v }
+            if let d = Double(s), d.isFinite { return Int64(exactly: d.rounded(.towardZero)) }
+            return nil
         default: return nil
         }
     }
