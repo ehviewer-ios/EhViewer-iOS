@@ -6,7 +6,7 @@ struct LockScreenView: View {
     @ScaledMetric(relativeTo: .largeTitle) private var iconSize: CGFloat = 52
 
     var body: some View {
-        let biometry = AppLockModel.biometry
+        let biometry = lock.biometry
         ZStack {
             Color(.systemBackground).ignoresSafeArea()
             VStack(spacing: 20) {

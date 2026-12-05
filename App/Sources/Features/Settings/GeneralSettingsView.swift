@@ -31,12 +31,12 @@ struct GeneralSettingsView: View {
                 LabeledContent("默认分类") { Text(categoriesSummary) }
             }
             if model.isSignedIn {
-                NavigationLink("站点偏好（排除语言 / 标签）") { UConfigView() }
+                NavigationLink("站点设置") { UConfigView() }
             }
         } header: {
             Text("浏览")
         } footer: {
-            Text("默认分类用于高级搜索初始选项。排除语言、命名空间与图片分辨率由站点账号管理，可在“站点设置”中修改。")
+            Text("“启动页”修改后下次启动生效。“默认分类”用于高级搜索的默认选项。排除语言、命名空间与图片分辨率由站点账号管理，可在“站点设置”中修改。")
         }
     }
 
@@ -113,7 +113,7 @@ struct GeneralSettingsView: View {
             if ok {
                 model.toast.show("翻译库已更新", systemImage: "checkmark.circle")
             } else {
-                model.toast.show("翻译库更新失败", systemImage: "exclamationmark.circle")
+                model.toast.showError("翻译库更新失败")
             }
         }
     }

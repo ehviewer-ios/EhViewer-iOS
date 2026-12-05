@@ -13,40 +13,68 @@ struct HistoryTab: View {
     @State private var favOverrides: [Int64: (slot: Int, name: String?)] = [:]
     @State private var loaded = false
     @State private var loadError: Error?
-    @State private var searchText = ""
-    @State private var searchPresented = false
-    @State private var confirmClear = false
+    @State private var search = SubmittedSearchState()
+    @State private var committedQuery = ""
+    @State private var confirmClearScope: ClearScope?
     @State private var clearedTick = 0
     /// 用于跨天时刷新分组
     @State private var today = Calendar.current.startOfDay(for: Date())
+
+    private enum ClearScope { case today, all }
 
     var body: some View {
         NavigationStack(path: $path) {
             content
                 .navigationTitle("历史")
                 .navigationBarTitleDisplayMode(.inline)
-                .listSearchable(text: $searchText, isPresented: $searchPresented, prompt: "搜索历史")
+                .submittedSearch(
+                    search,
+                    committed: { committedQuery },
+                    prompt: "搜索历史",
+                    onSubmit: { committedQuery = $0.trimmingCharacters(in: .whitespacesAndNewlines) },
+                    onClear: { committedQuery = "" }
+                )
                 .toolbar {
                     ToolbarItemGroup(placement: .topBarTrailing) {
-                        Button(role: .destructive) {
-                            confirmClear = true
+                        Menu {
+                            Button(role: .destructive) {
+                                confirmClearScope = .today
+                            } label: {
+                                Label("清除今天的历史", systemImage: "clock.badge.xmark")
+                            }
+                            .disabled(todayItems.isEmpty)
+                            Button(role: .destructive) {
+                                confirmClearScope = .all
+                            } label: {
+                                Label("清空全部历史", systemImage: "trash")
+                            }
+                            .disabled(history.isEmpty)
                         } label: {
-                            Label("清空历史", systemImage: "trash")
+                            Label("更多", systemImage: MoreMenuIcon.systemName)
                         }
                         .disabled(history.isEmpty)
-                        ListSearchButton { searchPresented = true }
+                        ListSearchButton { search.present() }
+                            .disabled(history.isEmpty)
                     }
                 }
                 .sensoryFeedback(.success, trigger: clearedTick)
-                .confirmationDialog("清空 \(history.count) 条浏览历史？", isPresented: $confirmClear,
-                                    titleVisibility: .visible) {
-                    Button("清空历史", role: .destructive) { clear() }
+                .confirmationDialog(
+                    clearDialogTitle,
+                    isPresented: Binding(get: { confirmClearScope != nil }, set: { if !$0 { confirmClearScope = nil } }),
+                    titleVisibility: .visible
+                ) {
+                    if let scope = confirmClearScope {
+                        Button(scope == .today ? "清除今天" : "清空全部", role: .destructive) {
+                            clear(scope)
+                        }
+                    }
                 } message: {
                     Text("此操作无法撤销。")
                 }
                 .withAppRoutes()
         }
         .navigate(appendingTo: $path)
+        .popToRoot(for: .history, path: $path)
         .task { await observe() }
         .task { await observeLocalFavorites() }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
@@ -80,8 +108,24 @@ struct HistoryTab: View {
         }
     }
 
+    private var activeQuery: String {
+        (search.isPresented ? search.text : committedQuery).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var todayItems: [HistoryInfo] {
+        history.filter { bucket($0) == .today }
+    }
+
+    private var clearDialogTitle: String {
+        switch confirmClearScope {
+        case .today: return "清除今天 \(todayItems.count) 条浏览历史？"
+        case .all: return "清空全部 \(history.count) 条浏览历史？"
+        case nil: return ""
+        }
+    }
+
     private var filtered: [HistoryInfo] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let q = activeQuery
         guard !q.isEmpty else { return history }
         return history.filter { h in
             [h.title, h.titleJpn, h.uploader].contains { $0?.localizedCaseInsensitiveContains(q) ?? false }
@@ -126,9 +170,22 @@ struct HistoryTab: View {
         } else if history.isEmpty {
             EmptyStateView(title: "没有浏览历史", systemImage: "clock", message: "打开过的画廊会显示在这里。")
         } else if filtered.isEmpty {
-            ContentUnavailableView.search(text: searchText)
+            ContentUnavailableView {
+                Label("没有“\(activeQuery)”的历史记录", systemImage: "magnifyingglass")
+            } actions: {
+                if !committedQuery.isEmpty, !search.isPresented {
+                    Button("清除搜索") { committedQuery = "" }
+                }
+            }
         } else {
             List {
+                if !committedQuery.isEmpty, !search.isPresented {
+                    ResultSummaryBar(text: "\(filtered.count) 条结果", resetTitle: "清除搜索") {
+                        committedQuery = ""
+                    }
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 16))
+                }
                 ForEach(groups, id: \.0) { bucket, items in
                     Section(bucket.title) {
                         ForEach(items) { h in
@@ -138,6 +195,7 @@ struct HistoryTab: View {
                 }
             }
             .listStyle(.plain)
+            .readableListWidth()
         }
     }
 
@@ -205,14 +263,22 @@ struct HistoryTab: View {
     private func delete(_ h: HistoryInfo) {
         do {
             try model.database.deleteHistoryInfo(h)
+            Haptics.success()
         } catch {
             model.toast.error(error)
         }
     }
 
-    private func clear() {
+    private func clear(_ scope: ClearScope) {
         do {
-            try model.database.clearHistoryInfo()
+            switch scope {
+            case .today:
+                for h in todayItems {
+                    try model.database.deleteHistoryInfo(h)
+                }
+            case .all:
+                try model.database.clearHistoryInfo()
+            }
             clearedTick += 1
         } catch {
             model.toast.error(error)

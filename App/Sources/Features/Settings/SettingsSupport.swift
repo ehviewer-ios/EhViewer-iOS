@@ -96,7 +96,7 @@ extension EhSettings.ListMode {
 }
 
 extension EhSettings.DetailSize {
-    var title: String { self == .long ? "长" : "短" }
+    var title: String { self == .long ? "大" : "小" }
 }
 
 extension EhSettings.ThumbSize {
@@ -120,12 +120,12 @@ extension EhSettings.ThumbResolution {
 }
 
 extension EhSettings.ScreenRotation {
-    /// iOS 只提供 自动 / 竖屏 / 横屏（Android 的“跟随传感器”并入自动）
+    /// iOS 只提供 跟随系统 / 竖屏 / 横屏（Android 的“跟随传感器”并入跟随系统）
     static var iosOptions: [EhSettings.ScreenRotation] { [.default, .portrait, .landscape] }
 
     var title: String {
         switch self {
-        case .default, .sensor: return "自动"
+        case .default, .sensor: return "跟随系统"
         case .portrait: return "竖屏"
         case .landscape: return "横屏"
         }
@@ -145,7 +145,7 @@ extension EhSettings.ReadingDirection {
 extension EhSettings.PageScaling {
     var title: String {
         switch self {
-        case .origin: return "原始尺寸"
+        case .origin: return "原始大小"
         case .fitWidth: return "适应宽度"
         case .fitHeight: return "适应高度"
         case .fit: return "适应屏幕"
@@ -209,6 +209,58 @@ extension EhFilter.Mode {
 }
 
 // MARK: - 通用视图
+
+/// 阅读亮度调节区块（供阅读器设置表与全局“阅读”设置复用）
+struct ReadingLightnessSection: View {
+    @Environment(AppModel.self) private var model
+
+    private var lightnessValue: Int {
+        min(max(model.setting(\.screenLightness), 0), 200)
+    }
+
+    private var lightnessDescription: String {
+        let v = lightnessValue
+        if v == 100 { return "系统亮度" }
+        if v < 100 { return "调暗 \(100 - v)%" }
+        return "调亮 \(v - 100)%"
+    }
+
+    private var lightnessBinding: Binding<Double> {
+        let b = model.binding(\.screenLightness)
+        return Binding(
+            get: { Double(min(max(b.wrappedValue, 0), 200)) },
+            set: { b.wrappedValue = Int($0.rounded()) }
+        )
+    }
+
+    var body: some View {
+        Section {
+            Toggle("自定义亮度", isOn: model.binding(\.customScreenLightness))
+            if model.setting(\.customScreenLightness) {
+                LabeledContent("当前亮度", value: lightnessDescription)
+                HStack {
+                    Image(systemName: "sun.min").accessibilityHidden(true)
+                    Slider(value: lightnessBinding, in: 0...200, step: 1) {
+                        Text("亮度")
+                    }
+                    .accessibilityValue(lightnessDescription)
+                    Image(systemName: "sun.max").accessibilityHidden(true)
+                }
+                .foregroundStyle(.secondary)
+                if lightnessValue != 100 {
+                    Button("恢复系统亮度") {
+                        model.settings.screenLightness = 100
+                        model.settingsDidChange()
+                    }
+                }
+            }
+        } header: {
+            Text("亮度")
+        } footer: {
+            Text("滑块中点为系统亮度：向左叠加暗色遮罩（不改变系统亮度），向右提高屏幕亮度。")
+        }
+    }
+}
 
 /// 设置页里的“说明”脚注
 struct SettingsFooter: View {

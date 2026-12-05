@@ -12,11 +12,14 @@ struct WebSignInView: View {
     /// 账号密码登录被 Cloudflare 拦截时转到这里：页面加载后自动填入并提交（只提交一次）
     var credentials: (username: String, password: String)?
     let onSuccess: (String?) -> Void
+    var onSwitchToCookie: (() -> Void)? = nil
     @State private var submitted = false
     @State private var progress: Double = 0
     @State private var done = false
     @State private var webView: WKWebView?
     @State private var canGoBack = false
+    @State private var canGoForward = false
+    @State private var loadError: Error?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -33,20 +36,53 @@ struct WebSignInView: View {
             if progress < 1 {
                 ProgressView(value: progress).progressViewStyle(.linear)
             }
-            // 使用持久数据存储：通过人机验证得到的 cf_clearance 可供之后读取个人资料复用；先等待可能正在进行的登出清理
-            EhWebView(url: WebViewSignIn.signInURL, persistent: true, beforeLoad: { await model.webSignOutTask?.value },
-                      progress: $progress, onCreate: { webView = $0 }) { webView in
-                canGoBack = webView.canGoBack
-                webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
-                    Task { @MainActor in
-                        guard !done else { return }
-                        if model.cookieStore.importWebViewLoginCookies(httpCookies: cookies) {
-                            done = true
-                            onSuccess(nil)
-                        } else {
-                            autofill(webView)
+            ZStack {
+                // 使用持久数据存储：通过人机验证得到的 cf_clearance 可供之后读取个人资料复用；先等待可能正在进行的登出清理
+                EhWebView(
+                    url: WebViewSignIn.signInURL,
+                    persistent: true,
+                    beforeLoad: { await model.webSignOutTask?.value },
+                    progress: $progress,
+                    onCreate: { webView = $0 },
+                    onStart: { loadError = nil },
+                    onError: { err in loadError = err }
+                ) { webView in
+                    loadError = nil
+                    canGoBack = webView.canGoBack
+                    canGoForward = webView.canGoForward
+                    webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
+                        Task { @MainActor in
+                            guard !done else { return }
+                            if model.cookieStore.importWebViewLoginCookies(httpCookies: cookies) {
+                                done = true
+                                onSuccess(nil)
+                            } else {
+                                autofill(webView)
+                            }
                         }
                     }
+                }
+                if let loadError {
+                    ContentUnavailableView {
+                        Label("页面加载失败", systemImage: "wifi.exclamationmark")
+                    } description: {
+                        Text(loadError.localizedDescription)
+                    } actions: {
+                        Button("重试") {
+                            self.loadError = nil
+                            if webView?.url != nil {
+                                webView?.reload()
+                            } else {
+                                webView?.load(URLRequest(url: WebViewSignIn.signInURL))
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        if let onSwitchToCookie {
+                            Button("改用 Cookie 登录", action: onSwitchToCookie)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(.systemBackground))
                 }
             }
         }
@@ -58,9 +94,16 @@ struct WebSignInView: View {
                     Label("后退", systemImage: "chevron.backward")
                 }
                 .disabled(!canGoBack)
+                Button {
+                    webView?.goForward()
+                } label: {
+                    Label("前进", systemImage: "chevron.forward")
+                }
+                .disabled(!canGoForward)
                 Spacer()
                 Button {
-                    webView?.reload()
+                    loadError = nil
+                    if webView?.url != nil { webView?.reload() } else { webView?.load(URLRequest(url: WebViewSignIn.signInURL)) }
                 } label: {
                     Label("刷新", systemImage: "arrow.clockwise")
                 }
@@ -98,14 +141,6 @@ extension WebSignInView {
     }
 }
 
-/// “更多”菜单图标：iOS 26 起导航栏按钮自带圆形背景，使用不带圆圈的 ellipsis
-enum MoreMenuIcon {
-    static var systemName: String {
-        if #available(iOS 26, *) { return "ellipsis" }
-        return "ellipsis.circle"
-    }
-}
-
 // MARK: - 站点页面（uconfig / mytags）
 
 /// 带登录 Cookie 的站点网页。关闭时把站点 cookie（uconfig 等）同步回 `cookieStore`。
@@ -114,30 +149,79 @@ struct SiteWebPage: View {
     @Environment(AppModel.self) private var model
     let title: String
     let url: URL
+    var onClose: (() -> Void)? = nil
     @State private var progress: Double = 0
     @State private var webView: WKWebView?
+    @State private var canGoBack = false
+    @State private var canGoForward = false
+    @State private var loadError: Error?
 
     var body: some View {
         VStack(spacing: 0) {
             if progress < 1 {
                 ProgressView(value: progress).progressViewStyle(.linear)
             }
-            EhWebView(url: url, persistent: false, cookies: model.cookieStore.exportHTTPCookies(),
-                      progress: $progress, onCreate: { webView = $0 }, onFinish: { _ in })
+            ZStack {
+                EhWebView(
+                    url: url,
+                    persistent: false,
+                    cookies: model.cookieStore.exportHTTPCookies(),
+                    progress: $progress,
+                    onCreate: { webView = $0 },
+                    onStart: { loadError = nil },
+                    onError: { loadError = $0 },
+                    onFinish: { wv in
+                        loadError = nil
+                        canGoBack = wv.canGoBack
+                        canGoForward = wv.canGoForward
+                    }
+                )
+                if let loadError {
+                    ErrorStateView(error: loadError) {
+                        self.loadError = nil
+                        if webView?.url != nil {
+                            webView?.reload()
+                        } else {
+                            webView?.load(URLRequest(url: url))
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(.systemBackground))
+                }
+            }
         }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Menu {
-                    Button("刷新", systemImage: "arrow.clockwise") { webView?.reload() }
+                    Button("刷新", systemImage: "arrow.clockwise") {
+                        loadError = nil
+                        if webView?.url != nil { webView?.reload() } else { webView?.load(URLRequest(url: url)) }
+                    }
                     Link(destination: url) { Label("在 Safari 中打开", systemImage: "safari") }
                 } label: {
                     Label("更多", systemImage: MoreMenuIcon.systemName)
                 }
             }
+            ToolbarItemGroup(placement: .bottomBar) {
+                Button { webView?.goBack() } label: { Label("后退", systemImage: "chevron.backward") }
+                    .disabled(!canGoBack)
+                Button { webView?.goForward() } label: { Label("前进", systemImage: "chevron.forward") }
+                    .disabled(!canGoForward)
+                Spacer()
+                Button {
+                    loadError = nil
+                    if webView?.url != nil { webView?.reload() } else { webView?.load(URLRequest(url: url)) }
+                } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                }
+            }
         }
-        .onDisappear(perform: syncCookies)
+        .onDisappear {
+            syncCookies()
+            onClose?()
+        }
     }
 
     /// 对应 `UConfigActivity.onDestroy`：表里站共享页面上的 cookie
@@ -180,17 +264,24 @@ struct EhWebView: UIViewRepresentable {
     var beforeLoad: (@MainActor () async -> Void)?
     @Binding var progress: Double
     var onCreate: (WKWebView) -> Void = { _ in }
+    var onStart: () -> Void = {}
+    var onError: (Error) -> Void = { _ in }
     var onFinish: (WKWebView) -> Void
 
     init(url: URL, persistent: Bool = false, cookies: [HTTPCookie] = [],
          beforeLoad: (@MainActor () async -> Void)? = nil, progress: Binding<Double>,
-         onCreate: @escaping (WKWebView) -> Void = { _ in }, onFinish: @escaping (WKWebView) -> Void) {
+         onCreate: @escaping (WKWebView) -> Void = { _ in },
+         onStart: @escaping () -> Void = {},
+         onError: @escaping (Error) -> Void = { _ in },
+         onFinish: @escaping (WKWebView) -> Void) {
         self.url = url
         self.persistent = persistent
         self.cookies = cookies
         self.beforeLoad = beforeLoad
         _progress = progress
         self.onCreate = onCreate
+        self.onStart = onStart
+        self.onError = onError
         self.onFinish = onFinish
     }
 
@@ -240,6 +331,10 @@ struct EhWebView: UIViewRepresentable {
             }
         }
 
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            parent.onStart()
+        }
+
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             parent.progress = 1
             parent.onFinish(webView)
@@ -247,10 +342,19 @@ struct EhWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
             parent.progress = 1
+            reportIfNeeded(error)
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
             parent.progress = 1
+            reportIfNeeded(error)
+        }
+
+        private func reportIfNeeded(_ error: Error) {
+            let ns = error as NSError
+            if ns.domain == NSURLErrorDomain, ns.code == NSURLErrorCancelled { return }
+            if ns.domain == "WebKitErrorDomain", ns.code == 102 { return }
+            parent.onError(error)
         }
     }
 }

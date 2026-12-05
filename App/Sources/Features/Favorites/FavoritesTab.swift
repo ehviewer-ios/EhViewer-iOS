@@ -15,15 +15,18 @@ struct FavoritesTab: View {
     @State private var search = SubmittedSearchState()
     @State private var committedLocalQuery = ""
     @State private var confirmDelete = false
+    @State private var pendingSingleDelete: GalleryInfo?
     @State private var showJump = false
     @State private var showSignIn = false
 
     var body: some View {
         NavigationStack(path: $path) {
             content
-                .navigationTitle(vm.name(of: vm.favCat))
+                .navigationTitle(navigationTitleText)
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbarTitleMenu { folderPicker }
+                .toolbarTitleMenu {
+                    if !isEditing { folderPicker }
+                }
                 .toolbar { toolbarContent }
                 .toolbar(isEditing ? .hidden : .automatic, for: .tabBar)
                 .submittedSearch(search,
@@ -38,12 +41,7 @@ struct FavoritesTab: View {
                                      }
                                  },
                                  onClear: {
-                                     if vm.isLocal {
-                                         committedLocalQuery = ""
-                                         vm.localFilter = ""
-                                     } else {
-                                         vm.search(nil)
-                                     }
+                                     clearSearch()
                                  },
                                  onEdit: { text in
                                      if vm.isLocal { vm.localFilter = text }
@@ -58,15 +56,40 @@ struct FavoritesTab: View {
                 } message: {
                     Text("选中的画廊将从\(vm.name(of: vm.favCat))中移除。")
                 }
+                .confirmationDialog(
+                    "取消收藏此画廊？",
+                    isPresented: Binding(get: { pendingSingleDelete != nil }, set: { if !$0 { pendingSingleDelete = nil } }),
+                    titleVisibility: .visible
+                ) {
+                    Button("取消收藏", role: .destructive) {
+                        if let target = pendingSingleDelete {
+                            pendingSingleDelete = nil
+                            Task { await vm.removeSingle(target) }
+                        }
+                    }
+                } message: {
+                    if let target = pendingSingleDelete {
+                        Text("“\(model.title(of: target))”将从\(vm.name(of: vm.favCat))中移除。")
+                    }
+                }
                 .sheet(isPresented: $showJump) {
-                    FavoritesDateJumpSheet { vm.jump(to: $0) }
-                        .presentationDetents([.medium, .large])
+                    FavoritesDateJumpSheet(
+                        favOrder: vm.favOrder,
+                        onJump: { vm.jump(to: $0) },
+                        onJumpLatest: { vm.jumpToLatest() }
+                    )
+                    .presentationDetents([.large])
                 }
                 .sheet(isPresented: $showSignIn) { SignInSheet() }
                 .sensoryFeedback(.selection, trigger: selection)
                 .withAppRoutes()
         }
         .navigate(appendingTo: $path)
+        .popToRoot(for: .favorites, path: $path)
+        .onChange(of: model.router.dismissSheetsTick) { _, _ in
+            showJump = false
+            showSignIn = false
+        }
         .task { vm.start(model) }
         .onChange(of: model.isSignedIn) { _, _ in
             vm.syncAccountState()
@@ -83,6 +106,29 @@ struct FavoritesTab: View {
 
     private var isEditing: Bool { editMode.isEditing }
 
+    private var navigationTitleText: String {
+        if isEditing {
+            return selection.isEmpty ? "选择项目" : "已选择 \(selection.count) 项"
+        }
+        return vm.name(of: vm.favCat)
+    }
+
+    private var canMove: Bool { !vm.isLocal || model.isSignedIn }
+
+    private var isSearchDisabled: Bool {
+        if vm.isLocal { return vm.localItems.isEmpty }
+        return !model.isSignedIn
+    }
+
+    private func clearSearch() {
+        if vm.isLocal {
+            committedLocalQuery = ""
+            vm.localFilter = ""
+        } else {
+            vm.search(nil)
+        }
+    }
+
     // MARK: 收藏夹选择
 
     private var favCatBinding: Binding<Int> {
@@ -92,6 +138,12 @@ struct FavoritesTab: View {
     @ViewBuilder
     private var folderPicker: some View {
         Picker("收藏夹", selection: favCatBinding) {
+            if !model.isSignedIn {
+                Section {
+                    Label("本地收藏（\(vm.localCount)）", systemImage: "iphone")
+                        .tag(FavoritesModel.local)
+                }
+            }
             Section {
                 Label("全部收藏（\(vm.count(of: FavoritesModel.all))）", systemImage: "heart.text.square")
                     .tag(FavoritesModel.all)
@@ -102,9 +154,11 @@ struct FavoritesTab: View {
                         .tag(i)
                 }
             }
-            Section {
-                Label("本地收藏（\(vm.localCount)）", systemImage: "iphone")
-                    .tag(FavoritesModel.local)
+            if model.isSignedIn {
+                Section {
+                    Label("本地收藏（\(vm.localCount)）", systemImage: "iphone")
+                        .tag(FavoritesModel.local)
+                }
             }
         }
     }
@@ -117,9 +171,19 @@ struct FavoritesTab: View {
             if !vm.localLoaded {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if vm.visibleItems.isEmpty {
-                EmptyStateView(title: vm.localFilter.isEmpty ? "还没有本地收藏" : "没有匹配的收藏",
-                               systemImage: vm.localFilter.isEmpty ? "heart" : "magnifyingglass",
-                               message: vm.localFilter.isEmpty ? "在画廊长按菜单或详情页中可加入本地收藏。" : nil)
+                let searching = !vm.localFilter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ContentUnavailableView {
+                    Label(searching ? "没有匹配的收藏" : "还没有本地收藏",
+                          systemImage: searching ? "magnifyingglass" : "heart")
+                } description: {
+                    if !searching {
+                        Text("在画廊长按菜单或详情页中可加入本地收藏。")
+                    }
+                } actions: {
+                    if searching, !search.isPresented {
+                        Button("清除搜索") { clearSearch() }
+                    }
+                }
             } else {
                 galleryList
             }
@@ -134,6 +198,7 @@ struct FavoritesTab: View {
                     ErrorStateView(error: vm.lastError ?? EhError.other("未知错误")) {
                         Task { await vm.refresh() }
                     }
+                    .frame(maxWidth: .infinity)
                     .padding(.top, 60)
                 }
                 .refreshable { await vm.refresh() }
@@ -141,9 +206,16 @@ struct FavoritesTab: View {
                 ScrollView {
                     VStack {
                         previousButton
-                        EmptyStateView(title: vm.keyword == nil ? "收藏夹是空的" : "没有找到收藏",
-                                       systemImage: vm.keyword == nil ? "heart" : "magnifyingglass")
-                            .padding(.top, 60)
+                        ContentUnavailableView {
+                            Label(vm.keyword == nil ? "收藏夹是空的" : "没有找到收藏",
+                                  systemImage: vm.keyword == nil ? "heart" : "magnifyingglass")
+                        } actions: {
+                            if vm.keyword != nil {
+                                Button("清除搜索") { clearSearch() }
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 60)
                     }
                 }
                 .refreshable { await vm.refresh() }
@@ -201,7 +273,7 @@ struct FavoritesTab: View {
                 }
                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                     Button(role: .destructive) {
-                        Task { await vm.modify([info], to: .delete) }
+                        pendingSingleDelete = info
                     } label: {
                         Label("取消收藏", systemImage: "heart.slash")
                     }
@@ -213,7 +285,8 @@ struct FavoritesTab: View {
             }
         }
         .listStyle(.plain)
-        .refreshable { await vm.refresh() }
+        .readableListWidth()
+        .modifier(ConditionalRefreshable(enabled: !vm.isLocal) { await vm.refresh() })
     }
 
     private var gridView: some View {
@@ -233,28 +306,18 @@ struct FavoritesTab: View {
                 LoadMoreFooter(state: vm.footer, onAppear: { vm.loadMore() }, retry: { vm.retryLoadMore() })
             }
         }
-        .refreshable { await vm.refresh() }
+        .modifier(ConditionalRefreshable(enabled: !vm.isLocal) { await vm.refresh() })
     }
 
     @ViewBuilder
     private func gridCell(_ info: GalleryInfo) -> some View {
-        let cell = GalleryGridCell(info: info) {
-            if let state = model.downloadState(gid: info.gid) {
-                HStack {
-                    GalleryDownloadBadge(state: state)
-                        .padding(4)
-                        .background(.ultraThinMaterial, in: Circle())
-                    Spacer()
-                }
-                .padding(4)
-            }
-        }
+        let selected = selection.contains(info.gid)
+        let cell = GalleryGridCell(info: info, downloadState: model.downloadState(gid: info.gid),
+                                   isEditing: isEditing, isSelected: selected)
         if isEditing {
-            Button { toggle(info.gid) } label: {
-                cell.gridSelectionOverlay(isEditing: true, selected: selection.contains(info.gid))
-            }
-            .buttonStyle(.plain)
-            .accessibilityAddTraits(selection.contains(info.gid) ? .isSelected : [])
+            Button { toggle(info.gid) } label: { cell }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
         } else {
             NavigationLink(value: Route.gallery(info)) { cell }
                 .buttonStyle(.plain)
@@ -266,27 +329,22 @@ struct FavoritesTab: View {
 
     @ViewBuilder
     private var header: some View {
-        if !vm.isLocal, let kw = vm.keyword {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("“\(kw)”").font(.footnote).lineLimit(1)
-                    if let c = vm.resultCount, !c.isEmpty {
-                        Text("约 \(c) 个结果").font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                Spacer()
-                ConditionBarButton(title: "清除") {
-                    vm.search(nil)
-                }
-                .accessibilityLabel(Text("清除搜索"))
-            }
-            .padding(.leading, 12)
-            .padding(.trailing, 4)
-            .padding(.vertical, 2)
-            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        if !vm.isLocal, vm.keyword != nil {
+            ResultSummaryBar(
+                text: vm.resultCount.flatMap { $0.isEmpty ? nil : "约 \($0) 个结果" } ?? "已加载 \(vm.visibleItems.count) 项",
+                resetTitle: "清除搜索",
+                onReset: clearSearch
+            )
             .listRowSeparator(.hidden)
-            .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+            .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 16))
+        } else if vm.isLocal, !committedLocalQuery.isEmpty, !search.isPresented {
+            ResultSummaryBar(
+                text: "\(vm.visibleItems.count) 项",
+                resetTitle: "清除搜索",
+                onReset: clearSearch
+            )
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 16))
         }
     }
 
@@ -301,21 +359,48 @@ struct FavoritesTab: View {
                     Button {
                         vm.loadPrevious()
                     } label: {
-                        Label("加载上一页", systemImage: "arrow.up.circle").font(.footnote)
+                        Label("加载上一页", systemImage: "arrow.up.circle")
+                            .font(.footnote)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
                 }
                 Spacer()
             }
-            .padding(.vertical, 6)
             .listRowSeparator(.hidden)
         }
     }
 
+    @ViewBuilder
     private func contextMenu(_ info: GalleryInfo) -> some View {
         GalleryContextMenu(info: info, onFavoriteChanged: { slot, name in
             vm.favoriteChanged(gid: info.gid, slot: slot, name: name)
         })
+        if canMove {
+            Section {
+                Menu {
+                    if !vm.isLocal {
+                        Button {
+                            Task { await vm.modify([info], to: .local) }
+                        } label: {
+                            Label("本地收藏", systemImage: "iphone")
+                        }
+                    }
+                    if model.isSignedIn {
+                        ForEach(0..<10, id: \.self) { i in
+                            if i != vm.favCat {
+                                Button(vm.name(of: i)) {
+                                    Task { await vm.modify([info], to: .cloud(i)) }
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Label("移动到其他收藏夹", systemImage: "folder")
+                }
+            }
+        }
     }
 
     // MARK: 工具栏
@@ -323,35 +408,38 @@ struct FavoritesTab: View {
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         ToolbarItem(placement: .topBarLeading) {
-            if isEditing || canSelect {
-                Button(isEditing ? "完成" : "选择") {
-                    withAnimation {
-                        if isEditing { exitEditing() } else { editMode = .active }
-                    }
-                }
-                .fontWeight(isEditing ? .semibold : .regular)
-            }
-        }
-        ToolbarItemGroup(placement: .topBarTrailing) {
-            if vm.isModifying {
-                ProgressView()
-                    .accessibilityLabel(Text("正在处理"))
-            }
-            moreMenu
-            if !isEditing {
-                ListSearchButton { search.present() }
-            }
-        }
-        if isEditing {
-            ToolbarItemGroup(placement: .bottomBar) {
+            if isEditing {
                 let visible = vm.visibleItems
-                let selected = selectedItems
-                let allSelected = !visible.isEmpty && selected.count == visible.count
+                let allSelected = !visible.isEmpty && visible.allSatisfy { selection.contains($0.gid) }
                 Button(allSelected ? "取消全选" : "全选") {
                     selection = allSelected ? [] : Set(visible.map(\.gid))
                 }
                 .disabled(visible.isEmpty)
-                Spacer()
+            } else if canSelect {
+                Button("选择") {
+                    withAnimation { editMode = .active }
+                }
+            }
+        }
+        ToolbarItemGroup(placement: .topBarTrailing) {
+            if isEditing {
+                Button("完成") {
+                    withAnimation { exitEditing() }
+                }
+                .fontWeight(.semibold)
+            } else {
+                if vm.isModifying {
+                    ProgressView()
+                        .accessibilityLabel(Text("正在处理"))
+                }
+                moreMenu
+                ListSearchButton { search.present() }
+                    .disabled(isSearchDisabled)
+            }
+        }
+        if isEditing {
+            ToolbarItemGroup(placement: .bottomBar) {
+                let selected = selectedItems
                 Button {
                     downloadSelected()
                 } label: {
@@ -359,9 +447,11 @@ struct FavoritesTab: View {
                 }
                 .disabled(selected.isEmpty)
                 Spacer()
-                moveMenu
-                    .disabled(selected.isEmpty || vm.isModifying)
-                Spacer()
+                if canMove {
+                    moveMenu
+                        .disabled(selected.isEmpty || vm.isModifying)
+                    Spacer()
+                }
                 Button(role: .destructive) {
                     confirmDelete = true
                 } label: {
@@ -433,7 +523,7 @@ struct FavoritesTab: View {
             }
             .disabled(vm.visibleItems.isEmpty)
         } label: {
-            Label("更多", systemImage: "ellipsis.circle")
+            Label("更多", systemImage: MoreMenuIcon.systemName)
         }
     }
 
@@ -457,6 +547,8 @@ struct FavoritesTab: View {
         let targets = selectedItems
         exitEditing()
         guard !targets.isEmpty else { return }
+        DownloadNotifier.shared.requestAuthorizationIfNeeded()
+        model.warnCellularIfNeeded()
         let s = model.settings
         let label = s.hasDefaultDownloadLabel ? s.defaultDownloadLabel : s.recentDownloadLabel
         for info in targets { model.downloads.startDownload(info, label: label) }
@@ -469,5 +561,20 @@ struct FavoritesTab: View {
         let targets = selectedItems
         exitEditing()
         Task { await vm.modify(targets, to: dst) }
+    }
+}
+
+/// 仅在启用下拉刷新时挂载 `.refreshable`（本地收藏实时订阅数据库，无需无效下拉刷新）
+private struct ConditionalRefreshable: ViewModifier {
+    let enabled: Bool
+    let action: @MainActor @Sendable () async -> Void
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content.refreshable { await action() }
+        } else {
+            content
+        }
     }
 }
