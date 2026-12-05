@@ -82,26 +82,37 @@ public final class TransferServer: @unchecked Sendable {
     /// 对应 `DEVICE_CONNECTING`：关闭旧连接，启动新连接
     private func accept(_ conn: NWConnection) {
         let connection = TransferConnection(conn)
-        let old: (TransferConnection?, Task<Void, Never>?) = lock.withLock {
-            defer { current = connection }
-            return (current, connectionTask)
-        }
-        old.0?.cancel()
-        old.1?.cancel()
         let session = session
         let cont = continuation
-        let task = Task {
-            do {
-                try await connection.start()
-            } catch {
-                cont.yield(.disconnected(reason: String(describing: error)))
-                return
+        var oldConn: TransferConnection?
+        var oldTask: Task<Void, Never>?
+        let accepted: Bool = lock.withLock {
+            guard listener != nil else { return false }
+            oldConn = current
+            oldTask = connectionTask
+            current = connection
+            connectionTask = Task {
+                do {
+                    try await connection.start()
+                } catch {
+                    if !Task.isCancelled {
+                        cont.yield(.disconnected(reason: String(describing: error)))
+                    }
+                    return
+                }
+                guard !Task.isCancelled else {
+                    connection.cancel()
+                    return
+                }
+                let generation = await TransferConnectionDriver.attach(connection, session: session,
+                                                                       emit: { cont.yield($0) })
+                await TransferConnectionDriver.run(connection, generation: generation, session: session)
             }
-            let generation = await TransferConnectionDriver.attach(connection, session: session,
-                                                                   emit: { cont.yield($0) })
-            await TransferConnectionDriver.run(connection, generation: generation, session: session)
+            return true
         }
-        lock.withLock { connectionTask = task }
+        oldConn?.cancel()
+        oldTask?.cancel()
+        if !accepted { connection.cancel() }
     }
 
     /// 是否有已连接的对端

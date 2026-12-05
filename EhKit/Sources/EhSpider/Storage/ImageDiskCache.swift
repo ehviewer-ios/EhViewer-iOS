@@ -14,17 +14,23 @@ public final class ImageDiskCache: @unchecked Sendable {
     private var totalBytes: Int64 = 0
     private let fileManager = FileManager()
 
-    /// - Parameter maxBytes: 对应 `clamp(readCacheSize, 40, 640) MB`
-    public init(directory: URL, maxBytes: Int64) {
+    /// - Parameters:
+    ///   - maxBytes: 对应 `clamp(readCacheSize, 40, 640) MB`
+    ///   - deferScan: 为 true 时不立即扫盘（由调用方在后台线程调用 `scan()`，避免冷启动阻塞主线程）
+    public init(directory: URL, maxBytes: Int64, deferScan: Bool = false) {
         self.directory = directory
         self.maxBytes = max(maxBytes, 1)
         try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-        scan()
+        if !deferScan { scan() }
     }
 
     /// 以设置中的 MB 数构造（clamp 到 40...640）
-    public convenience init(directory: URL, readCacheSizeMB: Int) {
-        self.init(directory: directory, maxBytes: Int64(min(max(readCacheSizeMB, 40), 640)) * 1024 * 1024)
+    public convenience init(directory: URL, readCacheSizeMB: Int, deferScan: Bool = false) {
+        self.init(directory: directory, maxBytes: Self.bytes(forMB: readCacheSizeMB), deferScan: deferScan)
+    }
+
+    public static func bytes(forMB mb: Int) -> Int64 {
+        Int64(min(max(mb, 40), 640)) * 1024 * 1024
     }
 
     public var size: Int64 { lock.withLock { totalBytes } }
@@ -60,14 +66,12 @@ public final class ImageDiskCache: @unchecked Sendable {
     public func get(_ key: String) -> URL? {
         let name = Self.filename(forKey: key)
         let url = directory.appendingPathComponent(name)
-        guard fileManager.fileExists(atPath: url.path) else {
-            lock.withLock {
-                if let e = entries.removeValue(forKey: name) { totalBytes -= e.size }
-            }
-            return nil
-        }
         let now = Date()
-        lock.withLock {
+        let exists: Bool = lock.withLock {
+            guard fileManager.fileExists(atPath: url.path) else {
+                if let e = entries.removeValue(forKey: name) { totalBytes -= e.size }
+                return false
+            }
             if entries[name] == nil {
                 let sz = ImageFiles.fileSize(url, fileManager: fileManager)
                 entries[name] = (sz, now)
@@ -75,7 +79,9 @@ public final class ImageDiskCache: @unchecked Sendable {
             } else {
                 entries[name]?.access = now
             }
+            return true
         }
+        guard exists else { return nil }
         try? fileManager.setAttributes([.modificationDate: now], ofItemAtPath: url.path)
         return url
     }
@@ -86,10 +92,10 @@ public final class ImageDiskCache: @unchecked Sendable {
         let name = Self.filename(forKey: key)
         let dst = directory.appendingPathComponent(name)
         try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-        if fileManager.fileExists(atPath: dst.path) { try? fileManager.removeItem(at: dst) }
-        try fileManager.moveItem(at: source, to: dst)
-        let sz = ImageFiles.fileSize(dst, fileManager: fileManager)
-        lock.withLock {
+        try lock.withLock {
+            if fileManager.fileExists(atPath: dst.path) { try? fileManager.removeItem(at: dst) }
+            try fileManager.moveItem(at: source, to: dst)
+            let sz = ImageFiles.fileSize(dst, fileManager: fileManager)
             if let old = entries[name] { totalBytes -= old.size }
             entries[name] = (sz, Date())
             totalBytes += sz
@@ -102,21 +108,23 @@ public final class ImageDiskCache: @unchecked Sendable {
     public func remove(_ key: String) -> Bool {
         let name = Self.filename(forKey: key)
         let url = directory.appendingPathComponent(name)
-        lock.withLock {
+        return lock.withLock {
             if let e = entries.removeValue(forKey: name) { totalBytes -= e.size }
+            return (try? fileManager.removeItem(at: url)) != nil
         }
-        return (try? fileManager.removeItem(at: url)) != nil
     }
 
     public func clear() {
-        let names = lock.withLock { () -> [String] in
-            defer { entries.removeAll(); totalBytes = 0 }
-            return Array(entries.keys)
+        lock.withLock {
+            let names = (try? fileManager.contentsOfDirectory(atPath: directory.path)) ?? Array(entries.keys)
+            entries.removeAll()
+            totalBytes = 0
+            for n in names { try? fileManager.removeItem(at: directory.appendingPathComponent(n)) }
         }
-        for n in names { try? fileManager.removeItem(at: directory.appendingPathComponent(n)) }
     }
 
-    private func scan() {
+    /// 扫描缓存目录重建索引并裁剪超额文件（可在后台线程调用）
+    public func scan() {
         guard let names = try? fileManager.contentsOfDirectory(atPath: directory.path) else { return }
         var map: [String: (Int64, Date)] = [:]
         var total: Int64 = 0
@@ -130,6 +138,11 @@ public final class ImageDiskCache: @unchecked Sendable {
             total += sz
         }
         lock.withLock {
+            // 保留扫盘期间并发 put 写入的新项
+            for (k, v) in entries where map[k] == nil {
+                map[k] = (v.size, v.access)
+                total += v.size
+            }
             entries = map.mapValues { (size: $0.0, access: $0.1) }
             totalBytes = total
         }
@@ -138,19 +151,16 @@ public final class ImageDiskCache: @unchecked Sendable {
 
     /// 超限时按访问时间从旧到新删除（不删除 keeping）
     private func trim(keeping: String? = nil) {
-        let victims: [String] = lock.withLock {
-            guard totalBytes > maxBytes else { return [] }
-            var out: [String] = []
+        lock.withLock {
+            guard totalBytes > maxBytes else { return }
             for (name, e) in entries.sorted(by: { $0.value.access < $1.value.access }) {
                 if totalBytes <= maxBytes { break }
                 if name == keeping { continue }
                 entries.removeValue(forKey: name)
                 totalBytes -= e.size
-                out.append(name)
+                try? fileManager.removeItem(at: directory.appendingPathComponent(name))
             }
-            return out
         }
-        for n in victims { try? fileManager.removeItem(at: directory.appendingPathComponent(n)) }
     }
 }
 

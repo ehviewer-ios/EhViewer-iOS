@@ -6,7 +6,15 @@ import Foundation
 /// - 下载：`obtainWithEvents(info, mode: .download)`（先订阅事件再切换模式，避免漏掉事件），结束时 `release(loader, mode: .download)`
 /// - 读、下载引用都归零时停止并移除
 public actor GalleryLoaderRegistry {
-    private var loaders: [Int64: GalleryLoader] = [:]
+    private struct Entry {
+        let loader: GalleryLoader
+        var read = 0
+        var download = 0
+
+        var isEmpty: Bool { read == 0 && download == 0 }
+    }
+
+    private var entries: [Int64: Entry] = [:]
     public private(set) var environment: SpiderEnvironment
     /// 自定义构造（测试用）
     private let factory: (@Sendable (GalleryInfo, SpiderEnvironment, GalleryLoaderRegistry) -> GalleryLoader)?
@@ -27,16 +35,29 @@ public actor GalleryLoaderRegistry {
         transform(&environment)
     }
 
-    private func loaderForObtain(_ info: GalleryInfo) -> (GalleryLoader, isNew: Bool) {
-        if let l = loaders[info.gid] { return (l, false) }
-        let l = factory?(info, environment, self) ?? GalleryLoader(galleryInfo: info, environment: environment, registry: self)
-        loaders[info.gid] = l
-        return (l, true)
+    /// 在 actor 隔离内同步完成登记与引用计数递增，避免跨 await 重入导致返回已被 stop 的加载器
+    private func obtainEntry(_ info: GalleryInfo, mode: LoaderMode) -> (GalleryLoader, isNew: Bool) {
+        var entry: Entry
+        let isNew: Bool
+        if let existing = entries[info.gid] {
+            entry = existing
+            isNew = false
+        } else {
+            let l = factory?(info, environment, self) ?? GalleryLoader(galleryInfo: info, environment: environment, registry: self)
+            entry = Entry(loader: l)
+            isNew = true
+        }
+        switch mode {
+        case .read: entry.read += 1
+        case .download: entry.download = min(entry.download + 1, 1)
+        }
+        entries[info.gid] = entry
+        return (entry.loader, isNew)
     }
 
     /// 获取（必要时创建并启动）加载器，并增加 mode 引用
     public func obtain(_ info: GalleryInfo, mode: LoaderMode) async -> GalleryLoader {
-        let (loader, isNew) = loaderForObtain(info)
+        let (loader, isNew) = obtainEntry(info, mode: mode)
         await loader.retain(mode)
         if isNew { await loader.start() }
         return loader
@@ -44,35 +65,41 @@ public actor GalleryLoaderRegistry {
 
     /// 同 `obtain`，但在切换模式之前订阅事件
     public func obtainWithEvents(_ info: GalleryInfo, mode: LoaderMode) async -> (GalleryLoader, AsyncStream<LoaderEvent>) {
-        let (loader, isNew) = loaderForObtain(info)
+        let (loader, isNew) = obtainEntry(info, mode: mode)
         let stream = loader.events
         await loader.retain(mode)
         if isNew { await loader.start() }
         return (loader, stream)
     }
 
-    /// 释放 mode 引用；无引用时停止并移除
+    /// 释放 mode 引用；无引用时同步移出表并停止
     public func release(_ loader: GalleryLoader, mode: LoaderMode) async {
-        guard loaders[loader.gid] === loader else {
+        guard var entry = entries[loader.gid], entry.loader === loader else {
             // 已被移除（重复释放）
             return
         }
-        if await loader.release(mode) {
-            // release 期间可能有新的 obtain，再确认一次
-            let refs = await loader.referenceCount
-            if refs.read == 0, refs.download == 0, loaders[loader.gid] === loader {
-                loaders.removeValue(forKey: loader.gid)
-                await loader.stop()
-            }
+        switch mode {
+        case .read: entry.read = max(entry.read - 1, 0)
+        case .download: entry.download = max(entry.download - 1, 0)
+        }
+        let shouldStop = entry.isEmpty
+        if shouldStop {
+            entries.removeValue(forKey: loader.gid)
+        } else {
+            entries[loader.gid] = entry
+        }
+        _ = await loader.release(mode)
+        if shouldStop {
+            await loader.stop()
         }
     }
 
-    public func loader(gid: Int64) -> GalleryLoader? { loaders[gid] }
+    public func loader(gid: Int64) -> GalleryLoader? { entries[gid]?.loader }
 
-    public var activeCount: Int { loaders.count }
+    public var activeCount: Int { entries.count }
 
     /// 对应 `SpiderQueen.resetReadingProgress`
     public func resetReadingProgress(gid: Int64) async {
-        await loaders[gid]?.resetReadingProgress()
+        await entries[gid]?.loader.resetReadingProgress()
     }
 }

@@ -114,7 +114,15 @@ public actor ArchiverDownloader {
     public func start(_ info: GalleryInfo, url: String, fileName: String? = nil) -> Int64 {
         cancel(gid: info.gid)
         nextTaskId += 1
-        let name = fileName ?? ArchiveExtractor.createFileName(info.title, gid: info.gid)
+        var name = fileName.map { SpiderNaming.sanitizeFilename($0) } ?? ArchiveExtractor.createFileName(info.title, gid: info.gid)
+        if name.isEmpty || name == "." || name == ".." {
+            name = ArchiveExtractor.createFileName(nil, gid: info.gid)
+        }
+        // 与其他活动任务重名时拼入 gid，避免互相覆写 .zip / .part
+        if active.values.contains(where: { $0.record.fileName == name }) {
+            let suffix = "_\(info.gid)"
+            name = ArchiveExtractor.truncateUTF8(name, maxBytes: max(1, ArchiveExtractor.maxArchiverBasenameUTF8Bytes - suffix.utf8.count)) + suffix
+        }
         let record = TaskRecord(taskId: nextTaskId, galleryInfo: info, url: url, fileName: name, paused: false, total: 0)
         let t = ActiveTask(record: record)
         active[info.gid] = t
@@ -153,30 +161,41 @@ public actor ArchiverDownloader {
 
     /// 对应 `resumePending`：App 启动后恢复未完成任务（暂停的保持暂停）
     public func resumePending() async {
-        for record in loadRecords() where active[record.galleryInfo.gid] == nil {
+        let records = loadRecords()
+        var readyToImport: [(ActiveTask, URL)] = []
+        var toRun: [ActiveTask] = []
+        var toFail: [TaskRecord] = []
+        // 先全部登记进 active，避免处理首条已完成任务时把其余未处理记录从 pending.json 抹掉
+        for record in records where active[record.galleryInfo.gid] == nil {
             let t = ActiveTask(record: record)
             let zip = zipURL(fileName: record.fileName)
             let size = ImageFiles.fileSize(zip)
-            active[record.galleryInfo.gid] = t
             if FileManager.default.fileExists(atPath: zip.path), record.total > 0, size >= record.total {
-                active.removeValue(forKey: record.galleryInfo.gid)
-                saveRecords()
-                await complete(record, zip: zip)
-                continue
-            }
-            if record.url.isEmpty {
-                active.removeValue(forKey: record.galleryInfo.gid)
-                broadcaster.yield(.failure(gid: record.galleryInfo.gid, taskId: record.taskId, error: SpiderMessages.unknown))
-                continue
-            }
-            if record.paused {
                 t.downloaded = size
-                publish(t, force: true)
-                continue
+                active[record.galleryInfo.gid] = t
+                readyToImport.append((t, zip))
+            } else if record.url.isEmpty {
+                toFail.append(record)
+            } else {
+                active[record.galleryInfo.gid] = t
+                if record.paused {
+                    t.downloaded = size
+                    publish(t, force: true)
+                } else {
+                    toRun.append(t)
+                }
             }
-            run(t, resume: true)
         }
         saveRecords()
+        for r in toFail {
+            broadcaster.yield(.failure(gid: r.galleryInfo.gid, taskId: r.taskId, error: SpiderMessages.unknown))
+        }
+        for t in toRun {
+            run(t, resume: true)
+        }
+        for (t, zip) in readyToImport {
+            await succeed(t, zip: zip)
+        }
     }
 
     // MARK: - 下载
@@ -203,10 +222,16 @@ public actor ArchiverDownloader {
         broadcaster.yield(.progress(makeProgress(t)))
     }
 
-    private func onBytes(_ gid: Int64, taskId: Int64, downloaded: Int64) {
-        guard let t = active[gid], t.record.taskId == taskId, downloaded > t.downloaded else { return }
-        t.bytesSinceSpeed += downloaded - t.downloaded
-        t.downloaded = downloaded
+    private func onBytes(_ gid: Int64, taskId: Int64, downloaded: Int64, expectedTotal: Int64? = nil) {
+        guard let t = active[gid], t.record.taskId == taskId else { return }
+        if let expectedTotal, expectedTotal > 0, t.record.total != expectedTotal {
+            t.record.total = expectedTotal
+            saveRecords()
+        }
+        if downloaded > t.downloaded {
+            t.bytesSinceSpeed += downloaded - t.downloaded
+            t.downloaded = downloaded
+        }
         publish(t, force: false)
     }
 
@@ -253,21 +278,47 @@ public actor ArchiverDownloader {
         let keep = directory.appendingPathComponent(record.fileName + ".zip.keep")
         try? fm.removeItem(at: chunk)
         try? fm.removeItem(at: keep)
-        let linked = LockedBox(false)
+        let linked = LockedBox<UInt64?>(nil)
         let chunkTotal = LockedBox<Int64?>(nil)
+        let lastDispatch = LockedBox<ContinuousClock.Instant>(.now - .seconds(1))
 
         var response: ArchiveDownloadResponse?
         var failure: Error?
         do {
             response = try await provider.downloadArchive(url: record.url, to: chunk, offset: offset) { received, total in
-                let needLink = linked.withLock { done -> Bool in
-                    if done { return false }
-                    done = true
+                // 302 跳转后会重建 chunk（inode 变化），检测 inode 变化时更新硬链接，避免 keep 指向重定向正文
+                let currentInode = (try? FileManager.default.attributesOfItem(atPath: chunk.path)[.systemFileNumber] as? NSNumber)?.uint64Value
+                let shouldLink = linked.withLock { prev -> Bool in
+                    guard let currentInode, prev != currentInode else { return false }
+                    prev = currentInode
                     return true
                 }
-                if needLink { try? FileManager.default.linkItem(at: chunk, to: keep) }
-                chunkTotal.withLock { $0 = total }
-                Task { await self.onBytes(gid, taskId: taskId, downloaded: offset + received) }
+                if shouldLink {
+                    try? FileManager.default.removeItem(at: keep)
+                    try? FileManager.default.linkItem(at: chunk, to: keep)
+                }
+                let totalChanged = chunkTotal.withLock { prev -> Bool in
+                    let changed = prev != total && total != nil
+                    prev = total
+                    return changed
+                }
+                let shouldReport = lastDispatch.withLock { prev -> Bool in
+                    let now = ContinuousClock.now
+                    if totalChanged || now - prev >= .milliseconds(150) {
+                        prev = now
+                        return true
+                    }
+                    return false
+                }
+                if shouldReport {
+                    let expectedTotal: Int64?
+                    if let total, total > 0 {
+                        expectedTotal = offset == 0 ? total : offset + total
+                    } else {
+                        expectedTotal = nil
+                    }
+                    Task { await self.onBytes(gid, taskId: taskId, downloaded: offset + received, expectedTotal: expectedTotal) }
+                }
             }
         } catch {
             failure = error
@@ -278,17 +329,21 @@ public actor ArchiverDownloader {
             try? fm.removeItem(at: keep)
             return
         }
-        // 暂停 / 取消：保留已下载部分
+        // 暂停 / 取消：保留已下载部分（排除 HTML 错误页）
         if failure != nil || Task.isCancelled {
             let partial = fm.fileExists(atPath: keep.path) ? keep : (fm.fileExists(atPath: chunk.path) ? chunk : nil)
-            if let partial {
+            if let partial, Self.looksLikeZipOrContinuation(partial, offset: offset) {
                 let total = chunkTotal.get
+                if offset == 0, let total, total > 0, t.record.total == 0 {
+                    t.record.total = total
+                    saveRecords()
+                }
                 let known = t.record.total
                 if offset == 0 || (known > 0 && total.map({ $0 + offset == known }) ?? false) {
-                    Self.append(partial, to: zip, replace: offset == 0)
+                    Self.append(partial, to: zip, replace: offset == 0, moveOnReplace: true)
                 } else if known > 0, total == known {
                     // 服务器忽略了 Range，返回了完整文件
-                    Self.append(partial, to: zip, replace: true)
+                    Self.append(partial, to: zip, replace: true, moveOnReplace: true)
                 }
             }
             try? fm.removeItem(at: chunk)
@@ -327,7 +382,11 @@ public actor ArchiverDownloader {
         let total = Self.resolveTotal(contentRange: response.contentRange, offset: writeOffset,
                                       contentLength: response.contentLength)
         if total > 0 { t.record.total = total }
-        Self.append(chunk, to: zip, replace: writeOffset == 0)
+        guard Self.append(chunk, to: zip, replace: writeOffset == 0, moveOnReplace: true) else {
+            try? fm.removeItem(at: chunk)
+            fail(t, SpiderMessages.writeFailed)
+            return
+        }
         try? fm.removeItem(at: chunk)
         t.downloaded = ImageFiles.fileSize(zip)
         if t.record.total > 0, t.downloaded < t.record.total {
@@ -337,22 +396,49 @@ public actor ArchiverDownloader {
         await succeed(t, zip: zip)
     }
 
-    /// 把 src 追加到 dst（replace 时直接替换）
-    static func append(_ src: URL, to dst: URL, replace: Bool) {
+    /// 粗检首段内容：从头下载时如果内容以 `<` 开头（HTML 错误/重定向页），不写入 .zip 避免损坏续传
+    private static func looksLikeZipOrContinuation(_ file: URL, offset: Int64) -> Bool {
+        guard offset == 0 else { return true }
+        guard let h = try? FileHandle(forReadingFrom: file),
+              let head = try? h.read(upToCount: 16), !head.isEmpty else { return false }
+        try? h.close()
+        // 跳过前导空白后若是 '<' 极可能是 HTML 错误页
+        if let first = head.first(where: { $0 != 0x20 && $0 != 0x09 && $0 != 0x0A && $0 != 0x0D }), first == 0x3C {
+            return false
+        }
+        return true
+    }
+
+    /// 把 src 追加到 dst（replace 时优先直接移动，避免大归档 2× 磁盘占用）
+    @discardableResult
+    static func append(_ src: URL, to dst: URL, replace: Bool, moveOnReplace: Bool = false) -> Bool {
         let fm = FileManager.default
         if replace || !fm.fileExists(atPath: dst.path) {
             try? fm.removeItem(at: dst)
-            try? fm.copyItem(at: src, to: dst)
-            return
+            do {
+                if moveOnReplace {
+                    try fm.moveItem(at: src, to: dst)
+                } else {
+                    try fm.copyItem(at: src, to: dst)
+                }
+                return true
+            } catch {
+                return false
+            }
         }
-        guard let out = try? FileHandle(forWritingTo: dst), let input = try? FileHandle(forReadingFrom: src) else { return }
+        guard let out = try? FileHandle(forWritingTo: dst), let input = try? FileHandle(forReadingFrom: src) else { return false }
         defer {
             try? out.close()
             try? input.close()
         }
-        _ = try? out.seekToEnd()
-        while let data = try? input.read(upToCount: 1 << 20), !data.isEmpty {
-            try? out.write(contentsOf: data)
+        do {
+            _ = try out.seekToEnd()
+            while let data = try input.read(upToCount: 1 << 20), !data.isEmpty {
+                try out.write(contentsOf: data)
+            }
+            return true
+        } catch {
+            return false
         }
     }
 
@@ -365,9 +451,7 @@ public actor ArchiverDownloader {
     }
 
     private func succeed(_ t: ActiveTask, zip: URL) async {
-        let gid = t.record.galleryInfo.gid
-        active.removeValue(forKey: gid)
-        saveRecords()
+        // 解压导入期间保持在 active 中，便于下载页与后台任务可见；导入结束后再移除并落盘
         publish(t, force: true)
         await complete(t.record, zip: zip)
     }
@@ -375,11 +459,20 @@ public actor ArchiverDownloader {
     private func complete(_ record: TaskRecord, zip: URL) async {
         let gid = record.galleryInfo.gid
         broadcaster.yield(.success(gid: gid, taskId: record.taskId, zip: zip))
-        guard let completion else { return }
+        guard let completion else {
+            active.removeValue(forKey: gid)
+            saveRecords()
+            return
+        }
         do {
             try await completion(zip, record.galleryInfo, record.taskId)
+            active.removeValue(forKey: gid)
+            saveRecords()
             broadcaster.yield(.imported(gid: gid, taskId: record.taskId))
         } catch {
+            active.removeValue(forKey: gid)
+            try? FileManager.default.removeItem(at: zip)
+            saveRecords()
             broadcaster.yield(.failure(gid: gid, taskId: record.taskId, error: SpiderMessages.readable(error)))
         }
     }

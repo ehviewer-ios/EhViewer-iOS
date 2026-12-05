@@ -53,15 +53,28 @@ public final class TransferClient: @unchecked Sendable {
         let cont = continuation
         await session.engine.setEventHandler { cont.yield($0) }
         let connection = TransferConnection(NWConnection(to: endpoint, using: .tcp))
-        try await connection.start()
+        // 握手前即登记，保证期间调用 disconnect() 可以取消正在建连的握手
+        lock.withLock { current = connection }
+        do {
+            try await connection.start()
+        } catch {
+            lock.withLock {
+                if current === connection { current = nil }
+            }
+            throw error
+        }
         let session = session
         let generation = await TransferConnectionDriver.attach(connection, session: session, emit: { cont.yield($0) })
         let task = Task {
             await TransferConnectionDriver.run(connection, generation: generation, session: session)
         }
         lock.withLock {
-            current = connection
-            connectionTask = task
+            if current === connection {
+                connectionTask = task
+            } else {
+                task.cancel()
+                connection.cancel()
+            }
         }
     }
 
