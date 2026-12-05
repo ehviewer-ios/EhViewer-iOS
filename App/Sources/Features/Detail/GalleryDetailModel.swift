@@ -27,6 +27,7 @@ final class GalleryDetailModel {
 
     /// 阅读进度（从 0 开始的页码）；0 或 nil 表示没有进度
     private(set) var readProgress: Int?
+    private var isSearchingCover = false
 
     private var historyWritten = false
     private var didSetup = false
@@ -77,6 +78,7 @@ final class GalleryDetailModel {
     }
 
     func load(_ app: AppModel) async {
+        guard !isLoading else { return }
         isLoading = true
         defer { isLoading = false }
         var url = galleryURL(site: app.site)
@@ -85,7 +87,8 @@ final class GalleryDetailModel {
             var d = try await app.api.getGalleryDetail(url: url)
             merge(&d)
             applyFavorite(from: d, favCat: app.settings.favCat)
-            d.info.favoriteSlot = cloudFavorited ? (cloudSlot ?? -2) : -1
+            isLocalFavorite = (try? app.database.containLocalFavorites(gid: gid)) ?? false
+            d.info.favoriteSlot = cloudFavorited ? (cloudSlot ?? -2) : (isLocalFavorite ? -1 : -2)
             detail = d
             token = d.token.isEmpty ? token : d.token
             error = nil
@@ -172,25 +175,39 @@ final class GalleryDetailModel {
     /// 返回失败原因。showErrorToast 为 false 时由调用方（收藏 sheet）就地呈现错误
     @discardableResult
     func addFavorite(slot: Int, note: String?, _ app: AppModel, showErrorToast: Bool = true) async -> Error? {
-        guard let gi = info, !isModifyingFavorite else { return nil }
+        guard let gi = info, !isModifyingFavorite else { return CancellationError() }
         isModifyingFavorite = true
         defer { isModifyingFavorite = false }
         if slot == -1 {
             do {
+                if cloudFavorited {
+                    try await app.api.addFavorites(gid: gid, token: token, dstCat: -1)
+                    cloudFavorited = false
+                    cloudSlot = nil
+                    cloudFavName = nil
+                    detail?.isFavorited = false
+                    detail?.info.favoriteName = nil
+                }
                 try app.database.putLocalFavorite(gi)
                 isLocalFavorite = true
+                detail?.info.favoriteSlot = -1
                 Haptics.success()
                 return nil
             } catch {
+                if Self.isCancellation(error) { return error }
                 Haptics.error()
                 if showErrorToast { app.toast.error(error) }
                 return error
             }
         }
-        guard (0...9).contains(slot) else { return nil }
+        guard (0...9).contains(slot) else { return CancellationError() }
         do {
             let trimmed = note.map { String($0.prefix(250)) }
             try await app.api.addFavorites(gid: gid, token: token, dstCat: slot, note: trimmed)
+            if isLocalFavorite {
+                try? app.database.removeLocalFavorites(gid: gid)
+                isLocalFavorite = false
+            }
             let name = app.settings.favCat[slot]
             cloudFavorited = true
             cloudSlot = slot
@@ -201,7 +218,7 @@ final class GalleryDetailModel {
             Haptics.success()
             return nil
         } catch {
-            if Self.isCancellation(error) { return nil }
+            if Self.isCancellation(error) { return error }
             Haptics.error()
             if showErrorToast {
                 app.toast.show("收藏失败：\(error.localizedDescription)", systemImage: "exclamationmark.circle")
@@ -217,6 +234,7 @@ final class GalleryDetailModel {
         if isLocalFavorite {
             try? app.database.removeLocalFavorites(gid: gid)
             isLocalFavorite = false
+            if !cloudFavorited { detail?.info.favoriteSlot = -2 }
         }
         if cloudFavorited {
             do {
@@ -225,7 +243,7 @@ final class GalleryDetailModel {
                 cloudSlot = nil
                 cloudFavName = nil
                 detail?.isFavorited = false
-                detail?.info.favoriteSlot = -1
+                detail?.info.favoriteSlot = -2
                 detail?.info.favoriteName = nil
             } catch {
                 if !Self.isCancellation(error) {
@@ -284,13 +302,21 @@ final class GalleryDetailModel {
 
     /// 对应 `showCoverGalleryList`：下载封面到临时文件后以图搜图
     func coverSearchBuilder(_ app: AppModel) async -> ListUrlBuilder? {
-        guard let thumb = info?.thumb, !thumb.isEmpty else { return nil }
+        guard !isSearchingCover, let thumb = info?.thumb, !thumb.isEmpty else { return nil }
+        isSearchingCover = true
+        defer { isSearchingCover = false }
         do {
             let data = try await app.api.client.fetchData(thumb, referer: app.site.referer)
-            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cover-search", isDirectory: true)
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let file = dir.appendingPathComponent("\(gid).jpg")
-            try data.write(to: file)
+            let gid = gid
+            let file = try await Task.detached(priority: .userInitiated) { () throws -> URL in
+                // 站点缩略图可能是 WebP，以图搜图接口要求常见格式，统一转为 JPEG
+                let payload = UIImage(data: data)?.jpegData(compressionQuality: 0.9) ?? data
+                let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cover-search", isDirectory: true)
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let file = dir.appendingPathComponent("\(gid).jpg")
+                try payload.write(to: file, options: .atomic)
+                return file
+            }.value
             var b = ListUrlBuilder(mode: .imageSearch)
             b.imagePath = file.path
             b.useSimilarityScan = true

@@ -77,7 +77,7 @@ struct QuickSearchView: View {
             .environment(\.editMode, $editMode)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    if !list.isEmpty {
+                    if isEditing || !list.isEmpty {
                         Button(isEditing ? "完成" : "编辑") {
                             withAnimation { editMode = isEditing ? .inactive : .active }
                         }
@@ -169,6 +169,7 @@ struct QuickSearchView: View {
     /// 当前条件不能保存为快速搜索的原因（nil 表示可以保存）
     private var addBlockedReason: String? {
         if current.mode == .imageSearch { return "以图搜图的结果不能保存为快速搜索。" }
+        if current.mode == .topList { return "排行榜不能保存为快速搜索。" }
         if let dup = list.first(where: { current.equals(quickSearch: $0) }) {
             return "当前搜索条件已保存为“\(dup.name ?? "")”。"
         }

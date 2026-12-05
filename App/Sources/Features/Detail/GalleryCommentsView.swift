@@ -39,6 +39,9 @@ struct GalleryCommentsView: View {
             }
             .refreshable { await vm.load(model) }
             .task { await vm.loadIfNeeded(model) }
+            .onChange(of: model.isSignedIn) { _, signedIn in
+                if signedIn { Task { await vm.load(model) } }
+            }
             .environment(\.openURL, OpenURLAction { url in
                 DetailLinkRouter.handle(url, app: model) { navigate($0) }
             })
@@ -181,6 +184,7 @@ final class GalleryCommentsModel {
 
     /// 对应 `RefreshCommentListener`：带 hc=1 重新请求详情页
     func load(_ app: AppModel) async {
+        guard !isLoading else { return }
         isLoading = true
         defer { isLoading = false }
         do {
@@ -229,7 +233,7 @@ final class GalleryCommentsModel {
 
     /// 发表（editId 为 nil）或编辑评论。成功后评论列表即结果，只给触感；失败抛出，由编辑器就地呈现
     func post(_ text: String, editId: Int64?, _ app: AppModel) async throws {
-        let url = EhURL.galleryDetail(app.site, gid: detail.gid, token: detail.token)
+        let url = EhURL.galleryDetail(app.site, gid: detail.gid, token: detail.token, allComments: !hasMore)
         let list = try await app.api.commentGallery(url: url, comment: text, editId: editId.map { String($0) })
         comments = list.comments
         hasMore = list.hasMore
