@@ -573,6 +573,50 @@ import Testing
         await reader.close()
         #expect(await registry.activeCount == 0)
     }
+
+    @Test func registryConcurrentObtainAndRelease() async throws {
+        let dirs = TestDirs()
+        defer { dirs.cleanup() }
+        let db = try EhDatabase.inMemory()
+        let provider = FakeProvider(pages: 2)
+        let registry = GalleryLoaderRegistry(environment: dirs.environment(
+            provider, database: db, settings: LoaderSettings(workerCount: 1, preloadCount: 0)))
+        let info = galleryInfo(provider.gid)
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                let loader = await registry.obtain(info, mode: .download)
+                await Task.yield()
+                await registry.release(loader, mode: .download)
+            }
+            for _ in 0 ..< 10 {
+                group.addTask {
+                    let loader = await registry.obtain(info, mode: .read)
+                    await Task.yield()
+                    await registry.release(loader, mode: .read)
+                }
+            }
+        }
+        #expect(await registry.activeCount == 0)
+    }
+
+    @Test func findDownloadDirnameRejectsTraversal() throws {
+        let dirs = TestDirs()
+        defer { dirs.cleanup() }
+        let db = try EhDatabase.inMemory()
+        let loc = DownloadLocation(root: dirs.download, database: db)
+        // 带路径分隔符的名字会被 sanitize 去掉分隔符，确保落在下载根目录内
+        try db.putDownloadDirname(gid: 100, dirname: "../escape")
+        let sanitized = loc.findDownloadDirname(gid: 100)
+        #expect(sanitized?.contains("/") != true)
+        #expect(sanitized != "..")
+        // "." / ".." / 空字符串直接拒绝
+        try db.putDownloadDirname(gid: 101, dirname: ".")
+        #expect(loc.findDownloadDirname(gid: 101) == nil)
+        try db.putDownloadDirname(gid: 102, dirname: "..")
+        #expect(loc.findDownloadDirname(gid: 102) == nil)
+        try db.putDownloadDirname(gid: 103, dirname: "")
+        #expect(loc.findDownloadDirname(gid: 103) == nil)
+    }
 }
 
 @Suite struct ImageDiskCacheTests {

@@ -61,10 +61,11 @@ public enum ArchiveExtractor {
                 throw SpiderImportError.invalidArchive(SpiderMessages.readable(error))
             }
             for entry in archive {
-                let name = entry.path
-                if entry.type != .file || name.contains("..") { continue }
-                let baseName = entryBaseName(name)
-                if baseName.isEmpty || !ImageFiles.isSupportedImageName(baseName) { continue }
+                guard entry.type == .file else { continue }
+                let components = entry.path.split { $0 == "/" || $0 == "\\" }
+                if components.contains("..") || components.contains("__MACOSX") { continue }
+                let baseName = entryBaseName(entry.path)
+                if baseName.isEmpty || baseName.hasPrefix("._") || !ImageFiles.isSupportedImageName(baseName) { continue }
                 let ext = ImageFiles.imageExtension(ofFilename: baseName)
                 let outFile = destDir.appendingPathComponent(SpiderNaming.imageFilename(index: imageIndex, extension: ext))
                 do {

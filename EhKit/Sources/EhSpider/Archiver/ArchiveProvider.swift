@@ -50,11 +50,17 @@ public extension ArchiveProvider {
 /// 基于 `EhHTTPClient` + `ArchiveParser` 的默认实现
 public struct DefaultArchiveProvider: ArchiveProvider {
     public let client: EhHTTPClient
-    public let site: EhSite
+    private let siteProvider: @Sendable () -> EhSite
+    public var site: EhSite { siteProvider() }
 
     public init(client: EhHTTPClient, site: EhSite) {
         self.client = client
-        self.site = site
+        siteProvider = { site }
+    }
+
+    public init(client: EhHTTPClient, siteProvider: @escaping @Sendable () -> EhSite) {
+        self.client = client
+        self.siteProvider = siteProvider
     }
 
     /// Referer = 详情页
@@ -88,7 +94,8 @@ public struct DefaultArchiveProvider: ArchiveProvider {
         guard let continueURL = ArchiveParser.parseArchiverContinueUrl(resp.text) else { return nil }
         let next = try await client.get(continueURL, referer: site.origin)
         guard let host = next.url.host else { return nil }
-        return ArchiveParser.archiverDownloadUrl(host: host, body: next.text)
+        let hostWithPort = next.url.port.map { "\(host):\($0)" } ?? host
+        return ArchiveParser.archiverDownloadUrl(host: hostWithPort, body: next.text)
     }
 
     public func downloadArchive(url: String, to fileURL: URL, offset: Int64,

@@ -41,6 +41,10 @@ extension DownloadManager {
         try SpiderImportError.checkArchiveFormat(url)
         let uriString = url.absoluteString
         if infos.values.contains(where: { $0.archiveUri == uriString }) { throw SpiderImportError.alreadyImported }
+        let existingArchiveURLs: [URL] = infos.values.compactMap { info in
+            guard Self.isLocalArchive(info), let s = info.archiveUri, let u = URL(string: s), u.isFileURL else { return nil }
+            return u
+        }
 
         let finalURL: URL = try await Task.detached {
             // 校验能打开且有图片
@@ -48,12 +52,24 @@ extension DownloadManager {
             if ArchiveSource.imageEntryPaths(of: archive).isEmpty { throw SpiderImportError.noImages }
             guard let dir = copyInto else { return url }
             let fm = FileManager.default
+            let srcSize = ImageFiles.fileSize(url, fileManager: fm)
+            let srcStem = url.deletingPathExtension().lastPathComponent
+            let srcExt = url.pathExtension.lowercased()
+            // 已复制到沙盒的同一压缩包（文件名或去重编号后缀一致且文件大小与首尾字节相同）判为重复导入
+            for existing in existingArchiveURLs where existing.pathExtension.lowercased() == srcExt {
+                let existingStem = existing.deletingPathExtension().lastPathComponent
+                let nameMatches = existingStem == srcStem || existingStem.hasPrefix(srcStem + " (")
+                guard nameMatches, ImageFiles.fileSize(existing, fileManager: fm) == srcSize, srcSize > 0 else { continue }
+                if Self.filesLikelyIdentical(url, existing) {
+                    throw SpiderImportError.alreadyImported
+                }
+            }
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
             var dst = dir.appendingPathComponent(url.lastPathComponent)
             if dst.standardizedFileURL == url.standardizedFileURL { return url }
             var n = 1
             while fm.fileExists(atPath: dst.path) {
-                dst = dir.appendingPathComponent("\(url.deletingPathExtension().lastPathComponent) (\(n)).\(url.pathExtension)")
+                dst = dir.appendingPathComponent("\(srcStem) (\(n)).\(url.pathExtension)")
                 n += 1
             }
             do { try fm.copyItem(at: url, to: dst) } catch { throw SpiderImportError.copyFailed(SpiderMessages.readable(error)) }
@@ -152,16 +168,20 @@ extension DownloadManager {
             let names = (try? fm.contentsOfDirectory(atPath: dst.path)) ?? []
             let indices = Set(names.compactMap { SpiderNaming.imageIndex(fromFilename: $0) })
             let ts = SpiderNaming.galleryDirectoryTimestamp(dst, fallbackTime: fallbackTime, fileManager: fm)
-            return (dst, indices.filter { $0 < spiderInfo.pages }.count, ts)
+            let matchedCount = spiderInfo.pages > 0 ? indices.filter { $0 < spiderInfo.pages }.count : indices.count
+            return (dst, matchedCount, ts)
         }.value
 
         try? database.putDownloadDirname(gid: gid, dirname: dirname)
-        spiderInfoCache?.write(spiderInfo)
-        let complete = imageCount >= spiderInfo.pages
+        let totalPages = spiderInfo.pages > 0 ? spiderInfo.pages : max(imageCount, 0)
+        var savedSpider = spiderInfo
+        if savedSpider.pages <= 0, totalPages > 0 { savedSpider.pages = totalPages }
+        if savedSpider.pages > 0 { spiderInfoCache?.write(savedSpider) }
+        let complete = totalPages > 0 && imageCount >= totalPages
         var info = DownloadInfo(gid: gid, token: token, title: title, category: EhCategory.unknown.rawValue,
                                 state: complete ? DownloadInfo.stateFinish : DownloadInfo.stateNone,
-                                legacy: max(spiderInfo.pages - imageCount, 0), time: timestamp, label: label)
-        info.total = spiderInfo.pages
+                                legacy: max(totalPages - imageCount, 0), time: timestamp, label: label)
+        info.total = totalPages
         info.finished = imageCount
         info.downloaded = imageCount
         _ = dst
@@ -178,8 +198,12 @@ extension DownloadManager {
 
         let images: [URL] = await Task.detached {
             guard let root = ArchiveExtractor.resolveImportRoot(source) else { return [] }
-            return ArchiveExtractor.collectImageFiles(root)
-                .sorted { NaturalComparator.compare($0.lastPathComponent, $1.lastPathComponent) < 0 }
+            let prefix = root.standardizedFileURL.path
+            return ArchiveExtractor.collectImageFiles(root).sorted { a, b in
+                let pa = a.standardizedFileURL.path.dropFirst(prefix.count)
+                let pb = b.standardizedFileURL.path.dropFirst(prefix.count)
+                return NaturalComparator.compare(String(pa), String(pb)) < 0
+            }
         }.value
         if images.isEmpty { throw SpiderImportError.noImages }
 
@@ -238,6 +262,8 @@ extension DownloadManager {
         }
         let gid = galleryInfo.gid
         let token = galleryInfo.token
+        // 若该画廊正在分页下载，先停止再写入目录，避免与下载 worker 并发覆盖
+        if currentGid == gid { stopCurrentDownload() }
         let spiderInfoCache = spiderInfoCache
         let temp = tempDirectory.appendingPathComponent("archiver_\(gid)", isDirectory: true)
         let pages: Int = try await Task.detached {
@@ -255,6 +281,14 @@ extension DownloadManager {
             }
             let n = ArchiveExtractor.copyImages(pictures, to: dir, move: true, fileManager: fm)
             if n == 0 { throw SpiderImportError.copyFailed("没有图片被复制") }
+            // 清理原目录中超出新页数的旧图片
+            if let existing = try? fm.contentsOfDirectory(atPath: dir.path) {
+                for name in existing {
+                    if let idx = SpiderNaming.imageIndex(fromFilename: name), idx >= n {
+                        try? fm.removeItem(at: dir.appendingPathComponent(name))
+                    }
+                }
+            }
             let si = SpiderInfo(startPage: 0, gid: gid, token: token, pages: n)
             try? si.write(to: dir.appendingPathComponent(SpiderNaming.spiderInfoFilename))
             spiderInfoCache?.write(si)
@@ -264,12 +298,32 @@ extension DownloadManager {
 
         addLabel(label)
         if infos[gid] != nil {
-            if currentGid == gid { stopCurrentDownload() }
             markFinished(gid, pages: pages)
         } else {
             addDownload(galleryInfo, label: label, state: DownloadInfo.stateFinish)
             markFinished(gid, pages: pages)
         }
         return infos[gid]!
+    }
+
+    /// 比较两份同大小压缩包的首尾各 4 KiB，判断是否为同一文件（避免全量读大文件）
+    private nonisolated static func filesLikelyIdentical(_ a: URL, _ b: URL) -> Bool {
+        guard let ha = try? FileHandle(forReadingFrom: a),
+              let hb = try? FileHandle(forReadingFrom: b) else { return false }
+        defer { try? ha.close(); try? hb.close() }
+        let sample = 4096
+        guard let headA = try? ha.read(upToCount: sample),
+              let headB = try? hb.read(upToCount: sample),
+              headA == headB else { return false }
+        let sizeA = ImageFiles.fileSize(a)
+        if sizeA <= Int64(sample) { return true }
+        let tailOffset = UInt64(max(sizeA - Int64(sample), 0))
+        do {
+            try ha.seek(toOffset: tailOffset)
+            try hb.seek(toOffset: tailOffset)
+            return (try ha.read(upToCount: sample)) == (try hb.read(upToCount: sample))
+        } catch {
+            return false
+        }
     }
 }

@@ -25,13 +25,23 @@ public struct DownloadLocation: Sendable {
     public func findDownloadDirname(gid: Int64) -> String? {
         if let stored = try? database?.downloadDirname(gid: gid) {
             let dirname = SpiderNaming.sanitizeFilename(stored)
-            if dirname != stored { try? database?.putDownloadDirname(gid: gid, dirname: dirname) }
-            return dirname
+            if Self.isSafeDirname(dirname) {
+                if dirname != stored { try? database?.putDownloadDirname(gid: gid, dirname: dirname) }
+                return dirname
+            }
         }
         guard let root else { return nil }
         let found = SpiderNaming.findExistingDirname(gid: gid, in: root)
-        if let found { try? database?.putDownloadDirname(gid: gid, dirname: found) }
-        return found
+        if let found, Self.isSafeDirname(found) {
+            try? database?.putDownloadDirname(gid: gid, dirname: found)
+            return found
+        }
+        return nil
+    }
+
+    private static func isSafeDirname(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".."
+            && !name.contains("/") && !name.contains("\\") && !name.contains("\0")
     }
 
     /// 对应 `getExistingGalleryDownloadDir`：已知（数据库或已存在）的目录；不创建、不登记新名字

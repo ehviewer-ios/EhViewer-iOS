@@ -78,10 +78,13 @@ public final class DownloadManager {
         reloadFromDatabase(restorePending: restorePending)
     }
 
-    /// 从数据库重新加载（对应构造函数逻辑）
+    /// 从数据库重新加载（保留正在进行与排队的下载运行时状态，避免运行期刷新清空队列）
     public func reloadFromDatabase(restorePending: Bool = false) {
         var labels = (try? database.allDownloadLabels()) ?? []
         let all = (try? database.allDownloadInfo()) ?? []
+        let activeGid = currentGid
+        let existingInfos = infos
+        let existingWait = waitList
         var map: [Int64: DownloadInfo] = [:]
         var ids: [Int64] = []
         var pending: [Int64] = []
@@ -89,19 +92,33 @@ public final class DownloadManager {
             if let label = info.label, !labels.contains(where: { $0.label == label }) {
                 if let added = try? database.addDownloadLabel(label) { labels.append(added) }
             }
-            if restorePending, let raw = try? database.downloadInfo(gid: info.gid),
-               raw.state == DownloadInfo.stateWait || raw.state == DownloadInfo.stateDownload {
+            if info.gid == activeGid, let running = existingInfos[info.gid] {
+                info.state = running.state
+                info.finished = running.finished
+                info.downloaded = running.downloaded
+                info.total = running.total
+                info.legacy = running.legacy
+                info.speed = running.speed
+                info.remaining = running.remaining
+            } else if existingWait.contains(info.gid) {
+                info.state = DownloadInfo.stateWait
+            } else if restorePending, let raw = try? database.downloadInfo(gid: info.gid),
+                      raw.state == DownloadInfo.stateWait || raw.state == DownloadInfo.stateDownload {
                 info.state = DownloadInfo.stateWait
                 pending.append(info.gid)
             }
             if map[info.gid] == nil { ids.append(info.gid) }
             map[info.gid] = info
         }
+        var mergedWait = existingWait.filter { $0 != activeGid && map[$0] != nil }
+        for gid in pending where gid != activeGid && !mergedWait.contains(gid) {
+            mergedWait.append(gid)
+        }
         labelList = labels
         infos = map
         order = ids
-        waitList = pending
-        if !pending.isEmpty { ensureDownload() }
+        waitList = mergedWait
+        if !mergedWait.isEmpty { ensureDownload() }
     }
 
     /// 订阅下载事件（每次访问一个新订阅）
@@ -226,6 +243,21 @@ public final class DownloadManager {
             for await event in events {
                 guard self.currentGeneration == generation else { break }
                 self.handle(event, gid: gid)
+            }
+            // 若事件流在未发 .finished 的情况下提前结束，兜底清理并推进队列，避免死锁
+            if self.currentGeneration == generation, self.currentGid == gid {
+                self.stopSpeedReminder()
+                self.releaseCurrentLoader()
+                self.currentGid = nil
+                if self.infos[gid]?.state == DownloadInfo.stateDownload {
+                    self.update(gid, persist: true) {
+                        $0.state = DownloadInfo.stateFailed
+                        $0.speed = -1
+                        $0.remaining = -1
+                    }
+                    if let info = self.infos[gid] { self.broadcaster.yield(.finished(info)) }
+                }
+                self.ensureDownload()
             }
         }
     }
@@ -485,9 +517,12 @@ public final class DownloadManager {
         try? database.removeDownloadDirname(gid: info.gid)
         spiderInfoCache?.remove(gid: info.gid)
         // 导入时复制进 App 的压缩包一并删除
-        if let s = info.archiveUri, let u = URL(string: s), u.isFileURL, let root = location.root,
-           u.standardizedFileURL.path.hasPrefix(root.standardizedFileURL.path) {
-            try? FileManager.default.removeItem(at: u)
+        if let s = info.archiveUri, let u = URL(string: s), u.isFileURL, let root = location.root {
+            let rootPrefix = root.standardizedFileURL.path.hasSuffix("/")
+                ? root.standardizedFileURL.path : root.standardizedFileURL.path + "/"
+            if u.standardizedFileURL.path.hasPrefix(rootPrefix) {
+                try? FileManager.default.removeItem(at: u)
+            }
         }
     }
 
@@ -515,11 +550,13 @@ public final class DownloadManager {
 
     /// 对应 `renameLabel`
     public func renameLabel(from: String, to: String) {
-        guard let i = labelList.firstIndex(where: { $0.label == from }) else { return }
-        labelList[i].label = to
+        let trimmed = to.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != from, !containLabel(trimmed),
+              let i = labelList.firstIndex(where: { $0.label == from }) else { return }
+        labelList[i].label = trimmed
         try? database.updateDownloadLabel(labelList[i])
         for gid in order where infos[gid]?.label == from {
-            update(gid, persist: true) { $0.label = to }
+            update(gid, persist: true) { $0.label = trimmed }
         }
     }
 
@@ -557,12 +594,19 @@ public final class DownloadManager {
         let cache = spiderInfoCache
         await Task.detached {
             for gid in gids {
-                guard let dir = location.existingGalleryDownloadDir(gid: gid) else { continue }
-                let file = dir.appendingPathComponent(SpiderNaming.spiderInfoFilename)
-                guard var info = SpiderInfo.read(contentsOf: file) else { continue }
-                info.startPage = 0
-                try? info.write(to: file)
-                cache?.write(info)
+                if let dir = location.existingGalleryDownloadDir(gid: gid) {
+                    let file = dir.appendingPathComponent(SpiderNaming.spiderInfoFilename)
+                    if var info = SpiderInfo.read(contentsOf: file) {
+                        info.startPage = 0
+                        try? info.write(to: file)
+                        cache?.write(info)
+                        continue
+                    }
+                }
+                if var cached = cache?.read(gid: gid) {
+                    cached.startPage = 0
+                    cache?.write(cached)
+                }
             }
         }.value
     }
@@ -679,15 +723,16 @@ final class SpeedReminder {
             var downloadingCount: Int64 = 0
             var lengthSum: Int64 = 0
             var totalSize: Int64 = 0
-            for (index, length) in contentLength {
-                let received = receivedSize[index] ?? 0
+            for (index, length) in contentLength where length > 0 {
+                let received = min(receivedSize[index] ?? 0, length)
                 downloadingCount += 1
                 lengthSum += length
                 totalSize += length - received
             }
             if downloadingCount != 0 {
-                totalSize += lengthSum * (Int64(total) - Int64(downloaded) - downloadingCount) / downloadingCount
-                remaining = totalSize / newSpeed * 1000
+                let pendingPages = max(Int64(total) - Int64(downloaded) - downloadingCount, 0)
+                totalSize += lengthSum * pendingPages / downloadingCount
+                remaining = max(totalSize, 0) / newSpeed * 1000
             }
         }
         return (newSpeed, remaining)

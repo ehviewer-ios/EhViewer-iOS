@@ -8,7 +8,7 @@ final class TransferConnection: @unchecked Sendable {
     private let queue: DispatchQueue
     private let lock = NSLock()
     private var startContinuation: CheckedContinuation<Void, Error>?
-    private var started = false
+    private var cancelledBeforeStart = false
 
     init(_ connection: NWConnection) {
         self.connection = connection
@@ -25,16 +25,31 @@ final class TransferConnection: @unchecked Sendable {
 
     /// 启动并等待连接就绪
     func start() async throws {
+        try Task.checkCancellation()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-                lock.withLock { startContinuation = c }
+                let shouldStart: Bool = lock.withLock {
+                    if cancelledBeforeStart { return false }
+                    startContinuation = c
+                    return true
+                }
+                guard shouldStart else {
+                    c.resume(throwing: TransferError.disconnected("cancelled"))
+                    return
+                }
                 connection.stateUpdateHandler = { [weak self] state in
                     self?.handleState(state)
                 }
                 connection.start(queue: queue)
             }
         } onCancel: {
+            let pending: CheckedContinuation<Void, Error>? = lock.withLock {
+                cancelledBeforeStart = true
+                defer { startContinuation = nil }
+                return startContinuation
+            }
             connection.cancel()
+            pending?.resume(throwing: TransferError.disconnected("cancelled"))
         }
     }
 
@@ -63,11 +78,16 @@ final class TransferConnection: @unchecked Sendable {
 
     /// 发送一帧，等待系统接收（形成背压，避免文件块堆积在内存）
     func send(_ frame: WiFiFrame) async throws {
+        try Task.checkCancellation()
         let data = WiFiFrameCodec.encode(frame)
-        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-            connection.send(content: data, completion: .contentProcessed { error in
-                if let error { c.resume(throwing: error) } else { c.resume() }
-            })
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+                connection.send(content: data, completion: .contentProcessed { error in
+                    if let error { c.resume(throwing: error) } else { c.resume() }
+                })
+            }
+        } onCancel: {
+            connection.cancel()
         }
     }
 

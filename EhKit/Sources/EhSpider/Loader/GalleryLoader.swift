@@ -67,10 +67,10 @@ public struct SpiderEnvironment: Sendable {
         self.settings = settings
     }
 
-    /// 以 App 标准目录构造
+    /// 以 App 标准目录构造（可传入既有 `imageCache` 复用，避免重复扫盘）
     public init(site: EhSite, provider: any GalleryPageProvider, directories: AppDirectories, database: EhDatabase?,
-                downloadRoot: URL?, settings: EhSettings) {
-        let cache = directories.imageCacheDir.map { ImageDiskCache(directory: $0, readCacheSizeMB: settings.readCacheSize) }
+                downloadRoot: URL?, settings: EhSettings, imageCache: ImageDiskCache? = nil) {
+        let cache = imageCache ?? directories.imageCacheDir.map { ImageDiskCache(directory: $0, readCacheSizeMB: settings.readCacheSize) }
         self.init(site: site, provider: provider,
                   location: DownloadLocation(root: downloadRoot ?? directories.defaultDownloadDir, database: database,
                                              preferJapaneseTitle: settings.showJpnTitle),
@@ -165,6 +165,8 @@ public actor GalleryLoader: ReaderPageSource {
     /// 失败但可以在补下轮次中重试的页
     private var retryablePages: Set<Int> = []
     private var retryRound = 0
+    private var downloadEpoch: UInt64 = 0
+    private var retrySleepTask: Task<Void, Never>?
 
     // showKey 与 pToken 获取的串行化
     private var showKey: String?
@@ -324,6 +326,15 @@ public actor GalleryLoader: ReaderPageSource {
             }
         } else {
             downloadPage = -1
+            downloadEpoch &+= 1
+            retrySleepTask?.cancel()
+            retrySleepTask = nil
+        }
+
+        if intoDownloadMode {
+            downloadEpoch &+= 1
+            retrySleepTask?.cancel()
+            retrySleepTask = nil
         }
 
         if intoDownloadMode, _loadError != nil {
@@ -355,6 +366,8 @@ public actor GalleryLoader: ReaderPageSource {
         guard !isStopped else { return }
         isStopped = true
         mainTask?.cancel()
+        retrySleepTask?.cancel()
+        retrySleepTask = nil
         for t in workerTasks.values { t.cancel() }
         workerTasks.removeAll()
         broadcaster.finish()
@@ -498,7 +511,7 @@ public actor GalleryLoader: ReaderPageSource {
         }
         if Task.isCancelled || isStopped { return }
 
-        guard var info else {
+        guard var info, info.pages > 0, info.pages <= SpiderInfo.maxPages else {
             let msg = errorMessage ?? SpiderMessages.unknown
             _loadError = msg
             broadcaster.yield(.error(msg))
@@ -518,6 +531,7 @@ public actor GalleryLoader: ReaderPageSource {
     private func isValid(_ info: SpiderInfo?) -> Bool {
         guard let info else { return false }
         return info.gid == galleryInfo.gid && info.token == galleryInfo.token
+            && info.pages > 0 && info.pages <= SpiderInfo.maxPages
     }
 
     /// 对应 `readSpiderInfoFromLocal`：下载目录与缓存都有时取下载目录的，startPage 取较大值
@@ -782,12 +796,16 @@ public actor GalleryLoader: ReaderPageSource {
         guard mode == .download, retryRound < delays.count, !retryablePages.isEmpty, !isStopped,
               pageStates?.contains(.downloading) == false else { return false }
         let delay = delays[retryRound]
+        let epoch = downloadEpoch
         retryRound += 1
         let pages = retryablePages.sorted()
         retryablePages.removeAll()
         log("第 \(retryRound) 轮补下 \(pages.count) 页（\(pages.prefix(20).map { "\($0 + 1)" }.joined(separator: ",") )），\(Self.seconds(delay)) 秒后开始")
-        try? await Task.sleep(for: delay)
-        guard !Task.isCancelled, !isStopped, mode == .download else { return false }
+        let sleepTask = Task<Void, Never> { try? await Task.sleep(for: delay) }
+        retrySleepTask = sleepTask
+        await sleepTask.value
+        if retrySleepTask == sleepTask { retrySleepTask = nil }
+        guard !Task.isCancelled, !isStopped, mode == .download, epoch == downloadEpoch else { return false }
         for i in pages where rawState(i) == .failed {
             if spiderInfo?.pTokenMap[i] == SpiderInfo.tokenFailed { spiderInfo?.pTokenMap.removeValue(forKey: i) }
             updatePageState(i, .none)
