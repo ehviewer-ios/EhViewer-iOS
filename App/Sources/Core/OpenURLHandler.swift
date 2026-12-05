@@ -22,9 +22,12 @@ extension AppModel {
                 if parts.count >= 2, let gid = Int64(parts[0]) {
                     readerRequest = nil
                     router.pendingRoute = .galleryToken(gid: gid, token: parts[1])
+                } else {
+                    toast.showError("无法识别的链接")
                 }
                 return
             } else {
+                toast.showError("无法识别的链接")
                 return
             }
         }
@@ -36,7 +39,11 @@ extension AppModel {
             readerRequest = nil
             router.pendingRoute = .galleryToken(gid: gid, token: token)
         case let .galleryPage(gid, pToken, page)?:
+            guard !resolvingPageURL else { return }
+            resolvingPageURL = true
+            toast.show("正在解析画廊链接…", systemImage: "link")
             Task {
+                defer { resolvingPageURL = false }
                 do {
                     let token = try await api.getGalleryToken(gid: gid, gtoken: pToken, page: page)
                     readerRequest = nil
@@ -46,29 +53,39 @@ extension AppModel {
                 }
             }
         default:
-            toast.show("无法识别的链接", systemImage: "link")
+            toast.showError("无法识别的链接")
         }
     }
 
-    /// 从“文件”App 打开的归档：在后台复制到临时目录后直接阅读（打开前清理旧临时归档）
+    /// 从“文件”App 打开的归档：在后台复制到独立临时子目录后直接阅读（同时清理过期临时文件，避免影响已打开的归档）
     private func openExternalFile(_ url: URL) {
         let ext = url.pathExtension.lowercased()
         guard ["zip", "cbz"].contains(ext) else {
-            toast.show("不支持的文件类型：\(ext)", systemImage: "doc")
+            toast.showError("不支持的文件类型：\(ext)")
             return
         }
         let title = url.deletingPathExtension().lastPathComponent
         let baseDir = (directories.tempDir ?? FileManager.default.temporaryDirectory)
             .appendingPathComponent("external-open", isDirectory: true)
+        toast.show("正在准备文件…", systemImage: "doc.zipper")
         Task {
             do {
-                let dest: URL = try await Task.detached {
+                let dest: URL = try await Task.detached(priority: .userInitiated) {
                     let access = url.startAccessingSecurityScopedResource()
                     defer { if access { url.stopAccessingSecurityScopedResource() } }
                     let fm = FileManager.default
-                    try? fm.removeItem(at: baseDir)
                     try fm.createDirectory(at: baseDir, withIntermediateDirectories: true)
-                    let dst = baseDir.appendingPathComponent(UUID().uuidString + "." + ext)
+                    // 清理超过 1 小时的旧临时归档，避免误删当前阅读器正打开的文件
+                    let cutoff = Date().addingTimeInterval(-3600)
+                    if let items = try? fm.contentsOfDirectory(at: baseDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
+                        for item in items {
+                            let mod = (try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                            if mod < cutoff { try? fm.removeItem(at: item) }
+                        }
+                    }
+                    let subDir = baseDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                    try fm.createDirectory(at: subDir, withIntermediateDirectories: true)
+                    let dst = subDir.appendingPathComponent(UUID().uuidString + "." + ext)
                     try fm.copyItem(at: url, to: dst)
                     return dst
                 }.value

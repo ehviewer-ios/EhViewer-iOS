@@ -11,10 +11,11 @@ struct RatingView: View {
     @ScaledMetric(relativeTo: .caption) private var scale: CGFloat = 1
 
     var body: some View {
+        let effectiveSize = min(size * scale, size * 1.45)
         HStack(spacing: 1) {
             ForEach(0..<5, id: \.self) { i in
                 Image(systemName: symbol(for: i))
-                    .font(.system(size: size * scale))
+                    .font(.system(size: effectiveSize))
                     .foregroundStyle(color)
             }
         }
@@ -34,29 +35,31 @@ struct RatingView: View {
 struct RatingPicker: View {
     @Binding var rating: Float
     var size: CGFloat = 34
-    @ScaledMetric(relativeTo: .caption) private var scale: CGFloat = 1
 
     var body: some View {
-        let scaledSize = size * scale
-        GeometryReader { geo in
-            RatingView(rating: rating, size: size)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                    let starsWidth = min(scaledSize * 5 + 4, geo.size.width)
-                    let originX = (geo.size.width - starsWidth) / 2
-                    let x = min(max(value.location.x - originX, 0), starsWidth)
-                    let raw = Float(x / max(starsWidth, 1) * 5)
-                    rating = max(0.5, (raw * 2).rounded(.up) / 2)
-                })
-        }
-        .frame(height: scaledSize + 8)
-        .accessibilityRepresentation {
-            Slider(value: Binding(get: { Double(rating) }, set: { rating = Float($0) }), in: 0.5...5, step: 0.5) {
-                Text("评分")
+        RatingView(rating: rating, size: size)
+            .padding(.vertical, 6)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .overlay {
+                // 直接测量 RatingView 实际渲染宽度，避免按字号公式估算导致星星落点横向偏移
+                GeometryReader { geo in
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                            let width = max(geo.size.width, 1)
+                            let x = min(max(value.location.x, 0), width)
+                            let raw = Float(x / width * 5)
+                            rating = max(0.5, (raw * 2).rounded(.up) / 2)
+                        })
+                }
             }
-            .accessibilityValue(Text(String(format: "%.1f 星", rating)))
-        }
-        .sensoryFeedback(.selection, trigger: rating)
+            .accessibilityRepresentation {
+                Slider(value: Binding(get: { Double(rating) }, set: { rating = Float($0) }), in: 0.5...5, step: 0.5) {
+                    Text("评分")
+                }
+                .accessibilityValue(Text(String(format: "%.1f 星", rating)))
+            }
+            .sensoryFeedback(.selection, trigger: rating)
     }
 }

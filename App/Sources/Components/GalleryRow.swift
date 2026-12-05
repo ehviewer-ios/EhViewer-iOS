@@ -111,41 +111,43 @@ struct GalleryRow<Accessory: View>: View {
     }
 
     var body: some View {
+        let resolved = model.resolved(info)
         HStack(alignment: .top, spacing: 12) {
-            ThumbnailImage(url: info.thumb, referer: model.site.referer)
+            ThumbnailImage(url: resolved.thumb, referer: model.site.referer)
                 .frame(width: thumbWidth, height: thumbWidth / GalleryCellStyle.coverAspect)
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
 
             VStack(alignment: .leading, spacing: 4) {
-                Text(model.title(of: info))
+                Text(model.title(of: resolved))
                     .font(.subheadline.weight(.medium))
                     .lineLimit(3)
                     .foregroundStyle(.primary)
 
-                if let uploader = info.uploader, !uploader.isEmpty {
+                if let uploader = resolved.uploader, !uploader.isEmpty {
                     Text(uploader)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .strikethrough(info.disowned)
+                        .strikethrough(resolved.disowned)
                         .lineLimit(1)
+                        .accessibilityLabel(Text(resolved.disowned ? "\(uploader)（已放弃）" : uploader))
                 }
 
                 Spacer(minLength: 2)
 
                 HStack(spacing: 6) {
-                    RatingView(rating: info.rating, size: 11, color: info.rated ? .blue : .orange, userRated: info.rated)
+                    RatingView(rating: resolved.rating, size: 11, color: resolved.rated ? .blue : .orange, userRated: resolved.rated)
                     Spacer(minLength: 4)
-                    let meta = GalleryCellStyle.metaText(info)
+                    let meta = GalleryCellStyle.metaText(resolved)
                     if !meta.isEmpty {
                         Text(meta).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                     }
                 }
 
                 HStack(spacing: 6) {
-                    CategoryBadge(category: info.category, compact: true)
+                    CategoryBadge(category: resolved.category, compact: true)
                     Spacer(minLength: 4)
-                    GalleryFavoriteMark(info: info, size: 10)
-                    if let posted = info.posted {
+                    GalleryFavoriteMark(info: resolved, size: 10)
+                    if let posted = resolved.posted {
                         Text(posted).font(.caption2.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
@@ -156,6 +158,7 @@ struct GalleryRow<Accessory: View>: View {
         }
         .padding(.vertical, 4)
         .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
     }
 }
 
