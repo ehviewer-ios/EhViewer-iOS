@@ -14,6 +14,7 @@ struct FavoriteSheet: View {
     @State private var note = ""
     @State private var remember = false
     @State private var saving = false
+    @State private var failureTitle = "收藏失败"
     @State private var failure: String?
 
     /// 可用的默认收藏位置（快速收藏）
@@ -76,14 +77,15 @@ struct FavoriteSheet: View {
                 if vm.isFavorited {
                     Section {
                         Button("移除收藏", role: .destructive) {
-                            Task { await vm.removeFavorite(model) }
-                            dismiss()
+                            removeFavorite()
                         }
+                        .disabled(saving)
                     } footer: {
                         if let name = vm.favoriteDisplayName(model) { Text("当前：\(name)") }
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle(vm.isFavorited ? "修改收藏" : "添加收藏")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -92,7 +94,7 @@ struct FavoriteSheet: View {
                     if saving {
                         ProgressView()
                     } else {
-                        Button("收藏") {
+                        Button(vm.isFavorited ? "保存" : "收藏") {
                             if remember {
                                 model.settings.defaultFavSlot = slot
                             } else if model.settings.defaultFavSlot == slot {
@@ -105,7 +107,7 @@ struct FavoriteSheet: View {
                     }
                 }
             }
-            .alert("收藏失败", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+            .alert(failureTitle, isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
                 Button("好", role: .cancel) {}
             } message: {
                 Text(failure ?? "")
@@ -117,6 +119,8 @@ struct FavoriteSheet: View {
             let def = model.settings.defaultFavSlot
             if let s = vm.cloudSlot {
                 slot = s
+            } else if vm.isLocalFavorite {
+                slot = -1
             } else if (-1...9).contains(def), def == -1 || model.isSignedIn {
                 slot = def
             } else {
@@ -134,6 +138,24 @@ struct FavoriteSheet: View {
             saving = false
             if let error {
                 if !GalleryDetailModel.isCancellation(error) {
+                    failureTitle = "收藏失败"
+                    failure = error.localizedDescription
+                }
+            } else {
+                dismiss()
+            }
+        }
+    }
+
+    /// 移除收藏；失败时 sheet 保留并就地提示
+    private func removeFavorite() {
+        saving = true
+        Task {
+            let error = await vm.removeFavorite(model, showErrorToast: false)
+            saving = false
+            if let error {
+                if !GalleryDetailModel.isCancellation(error) {
+                    failureTitle = "移除收藏失败"
                     failure = error.localizedDescription
                 }
             } else {
@@ -196,6 +218,9 @@ struct RatingSheet: View {
                 Text(String(format: "%.1f / 5", rating))
                     .font(.subheadline.monospacedDigit())
                     .foregroundStyle(.secondary)
+                Text("轻点或拖动星星调整评分")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
                 Spacer(minLength: 0)
             }
             .padding(.top, 16)
@@ -233,7 +258,7 @@ struct RatingSheet: View {
                 Text(failure ?? "")
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.height(280), .medium, .large])
         .interactiveDismissDisabled(submitting)
         .onAppear {
             let r = vm.info?.rating ?? 0
@@ -256,9 +281,13 @@ struct ArchiveSheet: View {
     @State private var error: Error?
     /// 正在提交的操作（"org" / "res" / H@H 分辨率）
     @State private var working: String?
+    /// 本次已启动过的直接下载类型（避免误重复消耗 GP）
+    @State private var startedTypes: Set<String> = []
     @State private var downloadURL: String?
     /// 等待确认的归档下载（会消耗 GP / Credits）
     @State private var pendingArchive: PendingArchive?
+    /// 等待确认的 H@H 下载
+    @State private var pendingHatH: (item: ArchiveItem, or: String)?
     /// 操作失败（sheet 内就地呈现）
     @State private var failure: String?
 
@@ -291,12 +320,11 @@ struct ArchiveSheet: View {
             .navigationTitle("归档下载")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+                ToolbarItem(placement: .topBarTrailing) { SheetCloseButton { dismiss() } }
             }
-            .confirmationDialog(
+            .alert(
                 pendingArchive.map { "下载\($0.title)？" } ?? "",
                 isPresented: Binding(get: { pendingArchive != nil }, set: { if !$0 { pendingArchive = nil } }),
-                titleVisibility: .visible,
                 presenting: pendingArchive
             ) { p in
                 Button(p.cost.map { $0.isEmpty ? "下载" : "下载（消耗 \($0)）" } ?? "下载") {
@@ -305,6 +333,19 @@ struct ArchiveSheet: View {
                 Button("取消", role: .cancel) {}
             } message: { p in
                 Text(confirmMessage(p))
+            }
+            .alert(
+                pendingHatH.map { "发送到 H@H（\($0.item.name)）？" } ?? "",
+                isPresented: Binding(get: { pendingHatH != nil }, set: { if !$0 { pendingHatH = nil } })
+            ) {
+                Button("发送") {
+                    if let target = pendingHatH {
+                        Task { await sendToHatH(target.item, or: target.or) }
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将向已绑定的 H@H 客户端下发此画廊的下载任务。")
             }
             .alert("操作失败", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
                 Button("好", role: .cancel) {}
@@ -325,6 +366,12 @@ struct ArchiveSheet: View {
                         .font(.footnote.monospaced())
                         .textSelection(.enabled)
                         .lineLimit(4)
+                    Button {
+                        dismiss()
+                        model.showDownloads()
+                    } label: {
+                        Label("在下载中查看", systemImage: "arrow.down.circle")
+                    }
                     Button { DetailClipboard.copy(url, model, message: "已复制下载链接") } label: {
                         Label("复制下载链接", systemImage: "doc.on.doc")
                     }
@@ -340,12 +387,12 @@ struct ArchiveSheet: View {
             }
 
             if let a = archiver {
-                Section {
-                    if let funds = a.funds, !funds.isEmpty {
+                if let funds = a.funds, !funds.isEmpty {
+                    Section {
                         LabeledContent("当前拥有", value: funds)
+                    } header: {
+                        Text("账户")
                     }
-                } header: {
-                    Text("账户")
                 }
                 Section {
                     archiveOption(title: "原始档案", cost: a.originalCost, size: a.originalSize,
@@ -369,7 +416,7 @@ struct ArchiveSheet: View {
                 if let h = hath, !h.archiveList.isEmpty {
                     ForEach(h.archiveList, id: \.res) { item in
                         Button {
-                            Task { await sendToHatH(item, or: h.paramOr) }
+                            pendingHatH = (item: item, or: h.paramOr)
                         } label: {
                             HStack {
                                 Label(item.name, systemImage: "server.rack")
@@ -406,12 +453,16 @@ struct ArchiveSheet: View {
                 Spacer()
                 if working == key {
                     ProgressView()
+                } else if startedTypes.contains(key) {
+                    Label("已开始", systemImage: "checkmark.circle.fill")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.green)
                 } else {
                     Image(systemName: "arrow.down.circle").foregroundStyle(.tint)
                 }
             }
         }
-        .disabled(!enabled || working != nil)
+        .disabled(!enabled || working != nil || startedTypes.contains(key))
     }
 
     private func confirmMessage(_ p: PendingArchive) -> String {
@@ -454,6 +505,7 @@ struct ArchiveSheet: View {
                 return
             }
             downloadURL = result
+            startedTypes.insert(dltype)
             // 交给归档下载器：下载 zip → 解压到下载目录 → 登记为已完成下载
             model.startArchiveDownload(detail.info, url: result)
         } catch {
@@ -495,6 +547,7 @@ struct GalleryInfoSheet: View {
     @Environment(\.dismiss) private var dismiss
     let info: GalleryInfo
     let detail: GalleryDetail?
+    var onNavigate: ((Route) -> Void)? = nil
 
     var body: some View {
         NavigationStack {
@@ -518,7 +571,7 @@ struct GalleryInfoSheet: View {
                     row("上传者", info.uploader)
                     row("发布时间", info.posted)
                     if let d = detail {
-                        row("父画廊", d.parent)
+                        parentRow(d.parent)
                         row("可见", d.visible)
                         row("语言", d.language)
                         row("页数", info.pages > 0 ? "\(info.pages)" : nil)
@@ -536,7 +589,37 @@ struct GalleryInfoSheet: View {
             .navigationTitle("画廊信息")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+                ToolbarItem(placement: .topBarTrailing) { SheetCloseButton { dismiss() } }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    @ViewBuilder
+    private func parentRow(_ parent: String?) -> some View {
+        if let parent, !parent.isEmpty {
+            if case let .galleryDetail(gid, token)? = EhUrlRoute.parseEhUrl(parent), let onNavigate {
+                Button {
+                    dismiss()
+                    onNavigate(.galleryToken(gid: gid, token: token))
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("父画廊").font(.caption).foregroundStyle(.secondary)
+                            Text(parent).font(.subheadline).foregroundStyle(.tint).multilineTextAlignment(.leading)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .contextMenu {
+                    Button { DetailClipboard.copy(parent, model) } label: { Label("复制", systemImage: "doc.on.doc") }
+                }
+            } else {
+                row("父画廊", parent)
             }
         }
     }

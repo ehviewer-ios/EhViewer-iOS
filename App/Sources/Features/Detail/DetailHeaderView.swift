@@ -40,8 +40,10 @@ struct DetailHeaderView: View {
                         navigate(.list(ListUrlBuilder(mode: .normal, category: info.category.rawValue), title: info.category.displayName))
                     } label: {
                         CategoryBadge(category: info.category)
+                            .contentShape(.interaction, DetailExpandedHitShape(dx: 6, dy: 10))
                     }
                     .buttonStyle(.plain)
+                    .disabled(info.category == .unknown)
                     if let lang = detail?.language ?? info.simpleLanguage, !lang.isEmpty {
                         Text(lang)
                             .font(.caption2.weight(.medium))
@@ -91,8 +93,10 @@ struct DetailHeaderView: View {
                     if info.disowned { Text("(已弃权)").foregroundStyle(.secondary) }
                 }
                 .font(.subheadline)
+                .contentShape(.interaction, DetailExpandedHitShape(dx: 6, dy: 8))
             }
             .buttonStyle(.borderless)
+            .accessibilityLabel(info.disowned ? "上传者：\(uploader)，已弃权" : "上传者：\(uploader)")
             .contextMenu {
                 Button { navigate(.list(.uploader(uploader), title: uploader)) } label: {
                     Label("搜索该上传者", systemImage: "magnifyingglass")
@@ -108,7 +112,7 @@ struct DetailHeaderView: View {
     private var ratingRow: some View {
         let rating = info.rating
         return HStack(spacing: 6) {
-            RatingView(rating: max(rating, 0), size: 13, color: info.rated ? .blue : .orange)
+            RatingView(rating: max(rating, 0), size: 13, color: info.rated ? .blue : .orange, userRated: info.rated)
             if rating >= 0 {
                 Text(String(format: "%.2f", rating)).font(.subheadline.monospacedDigit().weight(.medium))
             }
@@ -163,6 +167,14 @@ struct DetailInfoStrip: View {
                 .accessibilityLabel("画廊信息")
             }
             .padding(.vertical, 6)
+            .padding(.trailing, 14)
+        }
+        .mask {
+            HStack(spacing: 0) {
+                Color.black
+                LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                    .frame(width: 14)
+            }
         }
         .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
@@ -223,12 +235,15 @@ struct DetailActionBar: View {
             HStack(spacing: 10) {
                 Button { onRead(nil) } label: {
                     VStack(spacing: 2) {
-                        Label(readTitle, systemImage: "book.fill").font(.body.weight(.semibold))
+                        Label(readTitle, systemImage: "book.fill")
+                            .font(.body.weight(.semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                         if model.setting(\.showReadProgress), let p = vm.readProgress, info.pages > 0 {
                             Text("第 \(p + 1) / \(info.pages) 页").font(.caption2).opacity(0.85)
                         }
                     }
-                    .frame(maxWidth: .infinity, minHeight: 34)
+                    .frame(maxWidth: .infinity, minHeight: 34, maxHeight: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
@@ -246,6 +261,7 @@ struct DetailActionBar: View {
                         deleteDownloadActions
                     }
             }
+            .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 0) {
                 favoriteButton
@@ -266,16 +282,18 @@ struct DetailActionBar: View {
         switch state {
         case nil, DownloadInfo.stateInvalid?:
             Button { model.startDownload(info) } label: {
-                downloadLabel("下载", icon: "arrow.down.circle")
+                downloadLabel("下载", icon: "arrow.down.circle", isMenu: false)
             }
         case DownloadInfo.stateWait?, DownloadInfo.stateDownload?:
+            let subtitle = downloadingSubtitle(state)
             Menu {
                 Button { model.downloads.stopDownload(info.gid) } label: {
                     Label("暂停下载", systemImage: "pause.circle")
                 }
                 deleteDownloadButton
             } label: {
-                downloadLabel(downloadingTitle(state), icon: "arrow.down.circle.dotted")
+                downloadLabel(state == DownloadInfo.stateWait ? "等待下载" : "下载中",
+                              subtitle: subtitle, icon: "arrow.down.circle.dotted", isMenu: true)
             }
         case DownloadInfo.stateFinish?:
             Menu {
@@ -284,7 +302,7 @@ struct DetailActionBar: View {
                 }
                 deleteDownloadButton
             } label: {
-                downloadLabel("已下载", icon: "checkmark.circle")
+                downloadLabel("已下载", icon: "checkmark.circle", isMenu: true)
             }
         default:
             // 已暂停 / 失败
@@ -295,24 +313,39 @@ struct DetailActionBar: View {
                 }
                 deleteDownloadButton
             } label: {
-                downloadLabel(failed ? "下载失败" : "已暂停", icon: failed ? "exclamationmark.circle" : "pause.circle")
+                downloadLabel(failed ? "下载失败" : "已暂停",
+                              icon: failed ? "exclamationmark.circle" : "pause.circle", isMenu: true)
             }
         }
     }
 
-    private func downloadingTitle(_ state: Int?) -> String {
-        if state == DownloadInfo.stateWait { return "等待下载" }
-        if let d = model.downloads.downloadInfo(info.gid), d.total > 0 {
-            return "下载中 \(d.finished)/\(d.total)"
-        }
-        return "下载中"
+    private func downloadingSubtitle(_ state: Int?) -> String? {
+        guard state != DownloadInfo.stateWait,
+              let d = model.downloads.downloadInfo(info.gid), d.total > 0 else { return nil }
+        return "\(d.finished) / \(d.total)"
     }
 
-    private func downloadLabel(_ title: String, icon: String) -> some View {
-        Label(title, systemImage: icon)
-            .font(.body.weight(.semibold))
-            .lineLimit(1)
-            .frame(maxWidth: .infinity, minHeight: 34)
+    private func downloadLabel(_ title: String, subtitle: String? = nil, icon: String, isMenu: Bool) -> some View {
+        VStack(spacing: 2) {
+            HStack(spacing: 4) {
+                Label(title, systemImage: icon)
+                    .font(.body.weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                if isMenu {
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+            }
+            if let subtitle {
+                Text(subtitle)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 34, maxHeight: .infinity)
     }
 
     @ViewBuilder private var deleteDownloadButton: some View {
@@ -338,7 +371,7 @@ struct DetailActionBar: View {
                 Haptics.success()
             }
         } else {
-            Button("仅从下载列表移除", role: .destructive) {
+            Button("仅从下载列表移除") {
                 model.deleteDownload(gid: info.gid, deleteFiles: false)
                 Haptics.success()
             }
@@ -368,7 +401,7 @@ struct DetailActionBar: View {
         let defaultSlot = model.setting(\.defaultFavSlot)
         return Button(action: onFavorite) {
             actionLabel(name ?? "收藏", icon: vm.isFavorited ? "heart.fill" : "heart",
-                        tint: vm.isFavorited ? .pink : .accentColor)
+                        tint: vm.isFavorited ? .pink : .accentColor, loading: vm.isModifyingFavorite)
         }
         .buttonStyle(.plain)
         .disabled(vm.isModifyingFavorite || vm.info == nil)
@@ -380,7 +413,9 @@ struct DetailActionBar: View {
             }
             Button(action: onFavorite) { Label("选择收藏夹…", systemImage: "folder") }
             if vm.isFavorited {
-                Button(role: .destructive, action: onRemoveFavorite) { Label("移除收藏", systemImage: "heart.slash") }
+                Section {
+                    Button(role: .destructive, action: onRemoveFavorite) { Label("移除收藏", systemImage: "heart.slash") }
+                }
             }
         }
     }
@@ -398,13 +433,19 @@ struct DetailActionBar: View {
         .opacity(enabled ? 1 : 0.4)
     }
 
-    private func actionLabel(_ title: String, icon: String, tint: Color) -> some View {
+    private func actionLabel(_ title: String, icon: String, tint: Color, loading: Bool = false) -> some View {
         VStack(spacing: 5) {
-            Image(systemName: icon)
-                .font(.title3)
-                .foregroundStyle(tint)
-                .frame(minHeight: iconHeight)
-                .accessibilityHidden(true)
+            Group {
+                if loading {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: icon)
+                        .font(.title3)
+                        .foregroundStyle(tint)
+                }
+            }
+            .frame(minHeight: iconHeight)
+            .accessibilityHidden(true)
             Text(title)
                 .font(.caption)
                 .foregroundStyle(.primary)

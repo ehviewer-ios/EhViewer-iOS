@@ -13,7 +13,7 @@ struct GalleryCommentsView: View {
     @State private var blacklistTarget: GalleryComment?
     /// 正在拉取原文的评论（编辑前）
     @State private var fetchingEditId: Int64?
-    @State private var showSignInPrompt = false
+    @State private var signInPrompt: String?
     @State private var showSignIn = false
 
     init(detail: GalleryDetail) {
@@ -28,7 +28,7 @@ struct GalleryCommentsView: View {
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         guard model.isSignedIn else {
-                            showSignInPrompt = true
+                            signInPrompt = "登录后才能发表评论。"
                             return
                         }
                         editor = CommentEditorRequest(editId: nil, text: "")
@@ -42,6 +42,11 @@ struct GalleryCommentsView: View {
             .onChange(of: model.isSignedIn) { _, signedIn in
                 if signedIn { Task { await vm.load(model) } }
             }
+            .onChange(of: model.router.dismissSheetsTick) { _, _ in
+                editor = nil
+                voteStatus = nil
+                showSignIn = false
+            }
             .environment(\.openURL, OpenURLAction { url in
                 DetailLinkRouter.handle(url, app: model) { navigate($0) }
             })
@@ -51,25 +56,25 @@ struct GalleryCommentsView: View {
                 }
             }
             .sheet(isPresented: $showSignIn) { SignInSheet() }
-            .alert("需要登录", isPresented: $showSignInPrompt) {
+            .alert("需要登录", isPresented: Binding(get: { signInPrompt != nil }, set: { if !$0 { signInPrompt = nil } })) {
                 Button("登录") { showSignIn = true }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("登录后才能发表评论。")
+                Text(signInPrompt ?? "")
             }
             .sheet(item: $voteStatus) { status in
                 CommentVoteStatusSheet(status: status)
             }
-            .confirmationDialog(
+            .alert(
                 "将“\(blacklistTarget?.user ?? "")”加入黑名单？",
-                isPresented: Binding(get: { blacklistTarget != nil }, set: { if !$0 { blacklistTarget = nil } }),
-                titleVisibility: .visible
+                isPresented: Binding(get: { blacklistTarget != nil }, set: { if !$0 { blacklistTarget = nil } })
             ) {
                 Button("加入黑名单", role: .destructive) {
                     if let c = blacklistTarget { vm.blacklist(c, model) }
                 }
+                Button("取消", role: .cancel) {}
             } message: {
-                Text("此用户的评论将不再显示")
+                Text("此用户的评论将不再显示。")
             }
     }
 
@@ -86,13 +91,19 @@ struct GalleryCommentsView: View {
         } else {
             List {
                 ForEach(vm.comments) { comment in
-                    CommentRow(comment: comment, isBusy: fetchingEditId == comment.id, onVote: { vote in
-                        Task { await vm.vote(comment, vote: vote, model) }
-                    }, menu: {
-                        menu(for: comment)
-                    })
+                    CommentRow(
+                        comment: comment,
+                        isBusy: fetchingEditId == comment.id,
+                        isVoting: vm.votingIds.contains(comment.id),
+                        onVote: { vote in
+                            triggerVote(comment, vote: vote)
+                        },
+                        menu: {
+                            menu(for: comment, includeVote: false)
+                        }
+                    )
                     .padding(.vertical, 4)
-                    .contextMenu { menu(for: comment) }
+                    .contextMenu { menu(for: comment, includeVote: true) }
                 }
                 if vm.isLoading {
                     HStack { Spacer(); ProgressView(); Spacer() }.listRowSeparator(.hidden)
@@ -102,11 +113,20 @@ struct GalleryCommentsView: View {
                 }
             }
             .listStyle(.plain)
+            .readableListWidth()
         }
     }
 
+    private func triggerVote(_ comment: GalleryComment, vote: Int) {
+        guard model.isSignedIn else {
+            signInPrompt = "登录后才能对评论投票。"
+            return
+        }
+        Task { await vm.vote(comment, vote: vote, model) }
+    }
+
     @ViewBuilder
-    private func menu(for comment: GalleryComment) -> some View {
+    private func menu(for comment: GalleryComment, includeVote: Bool) -> some View {
         Button { DetailClipboard.copy(CommentHTMLRenderer.plainText(comment.comment), model) } label: {
             Label("复制评论", systemImage: "doc.on.doc")
         }
@@ -116,6 +136,10 @@ struct GalleryCommentsView: View {
         if !comment.isUploaderComment {
             if comment.editable {
                 Button {
+                    guard model.isSignedIn else {
+                        signInPrompt = "登录后才能编辑评论。"
+                        return
+                    }
                     fetchingEditId = comment.id
                     Task {
                         let text = await vm.fetchEditText(comment, model)
@@ -129,14 +153,18 @@ struct GalleryCommentsView: View {
                 }
                 .disabled(fetchingEditId != nil)
             }
-            if comment.voteUpAble || comment.voteUpEd {
-                Button { Task { await vm.vote(comment, vote: 1, model) } } label: {
-                    Label(comment.voteUpEd ? "取消赞" : "赞", systemImage: "hand.thumbsup")
+            if includeVote {
+                if comment.voteUpAble || comment.voteUpEd {
+                    Button { triggerVote(comment, vote: 1) } label: {
+                        Label(comment.voteUpEd ? "取消赞" : "赞", systemImage: "hand.thumbsup")
+                    }
+                    .disabled(vm.votingIds.contains(comment.id))
                 }
-            }
-            if comment.voteDownAble || comment.voteDownEd {
-                Button { Task { await vm.vote(comment, vote: -1, model) } } label: {
-                    Label(comment.voteDownEd ? "取消踩" : "踩", systemImage: "hand.thumbsdown")
+                if comment.voteDownAble || comment.voteDownEd {
+                    Button { triggerVote(comment, vote: -1) } label: {
+                        Label(comment.voteDownEd ? "取消踩" : "踩", systemImage: "hand.thumbsdown")
+                    }
+                    .disabled(vm.votingIds.contains(comment.id))
                 }
             }
             if let state = comment.voteState, !state.isEmpty {
@@ -146,8 +174,10 @@ struct GalleryCommentsView: View {
             }
         }
         if comment.user != nil {
-            Button(role: .destructive) { blacklistTarget = comment } label: {
-                Label("加入黑名单", systemImage: "person.crop.circle.badge.xmark")
+            Section {
+                Button(role: .destructive) { blacklistTarget = comment } label: {
+                    Label("加入黑名单", systemImage: "person.crop.circle.badge.xmark")
+                }
             }
         }
     }
@@ -161,6 +191,7 @@ final class GalleryCommentsModel {
     private(set) var comments: [GalleryComment]
     private(set) var hasMore: Bool
     private(set) var isLoading = false
+    private(set) var votingIds: Set<Int64> = []
     private(set) var error: Error?
     private var loaded = false
 
@@ -197,6 +228,7 @@ final class GalleryCommentsModel {
             hasMore = false
             error = nil
             loaded = true
+            app.recordCommentsChange(gid: detail.gid, comments: GalleryCommentList(comments: comments, hasMore: false))
         } catch {
             if GalleryDetailModel.isCancellation(error) { return }
             if comments.isEmpty { self.error = error } else { app.toast.error(error) }
@@ -206,9 +238,12 @@ final class GalleryCommentsModel {
     /// vote：1 赞 / -1 踩（再次投同一票为取消）。对应 `voteComment` + `onVoteCommentSuccess`
     func vote(_ comment: GalleryComment, vote: Int, _ app: AppModel) async {
         guard canUseAPI else {
-            app.toast.show("请先登录", systemImage: "person.crop.circle.badge.exclamationmark")
+            app.toast.showError("暂时无法投票，请下拉刷新后重试")
             return
         }
+        guard !votingIds.contains(comment.id) else { return }
+        votingIds.insert(comment.id)
+        defer { votingIds.remove(comment.id) }
         do {
             let r = try await app.api.voteComment(apiUid: detail.apiUid, apiKey: detail.apiKey ?? "", gid: detail.gid,
                                                   token: detail.token, commentId: comment.id, commentVote: vote)
@@ -221,12 +256,14 @@ final class GalleryCommentsModel {
                 comments[i].voteDownEd = r.vote != 0
                 comments[i].voteUpEd = false
             }
+            detail.comments = GalleryCommentList(comments: comments, hasMore: hasMore)
+            app.recordCommentsChange(gid: detail.gid, comments: detail.comments)
             // 投票按钮与得分即结果，只给触感
             Haptics.success()
         } catch {
             if !GalleryDetailModel.isCancellation(error) {
                 Haptics.error()
-                app.toast.show("投票失败：\(error.localizedDescription)", systemImage: "exclamationmark.circle")
+                app.toast.showError("投票失败：\(error.localizedDescription)")
             }
         }
     }
@@ -238,12 +275,13 @@ final class GalleryCommentsModel {
         comments = list.comments
         hasMore = list.hasMore
         detail.comments = list
+        app.recordCommentsChange(gid: detail.gid, comments: list)
         Haptics.success()
     }
 
     func fetchEditText(_ comment: GalleryComment, _ app: AppModel) async -> String? {
         guard canUseAPI else {
-            app.toast.show("请先登录", systemImage: "person.crop.circle.badge.exclamationmark")
+            app.toast.showError("暂时无法编辑，请下拉刷新后重试")
             return nil
         }
         do {
@@ -252,7 +290,7 @@ final class GalleryCommentsModel {
             return r.comment
         } catch {
             if !GalleryDetailModel.isCancellation(error) {
-                app.toast.show("获取评论原文失败：\(error.localizedDescription)", systemImage: "exclamationmark.circle")
+                app.toast.showError("获取评论原文失败：\(error.localizedDescription)")
             }
             return nil
         }
@@ -264,6 +302,8 @@ final class GalleryCommentsModel {
         do {
             try app.filter.addToBlackList(BlackList.fromComment(user: user, comment: CommentHTMLRenderer.plainText(comment.comment)))
             comments.removeAll { $0.user == user }
+            detail.comments = GalleryCommentList(comments: comments, hasMore: hasMore)
+            app.recordCommentsChange(gid: detail.gid, comments: detail.comments)
             app.toast.show("已将 \(user) 加入黑名单", systemImage: "person.crop.circle.badge.xmark")
         } catch {
             app.toast.error(error)
@@ -289,8 +329,20 @@ struct CommentEditorSheet: View {
     @State private var confirmDiscard = false
     @FocusState private var focused: Bool
 
+    private var trimmedText: String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var canSubmit: Bool {
+        guard !trimmedText.isEmpty else { return false }
+        if request.editId != nil {
+            return trimmedText != request.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return true
+    }
+
     private var isDirty: Bool {
-        text != request.text && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        text != request.text && !trimmedText.isEmpty
     }
 
     var body: some View {
@@ -311,19 +363,8 @@ struct CommentEditorSheet: View {
                     }
                     .frame(maxWidth: .infinity, minHeight: geo.size.height, alignment: .topLeading)
                 }
+                .scrollBounceBehavior(.always)
                 .scrollDismissesKeyboard(.interactively)
-            }
-            .safeAreaInset(edge: .bottom) {
-                HStack {
-                    Spacer()
-                    Text("\(text.count) 字")
-                        .font(.footnote.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .accessibilityLabel("已输入 \(text.count) 字")
-                }
-                .padding(.horizontal)
-                .padding(.vertical, 8)
-                .background(.bar)
             }
             .navigationTitle(request.editId == nil ? "发表评论" : "编辑评论")
             .navigationBarTitleDisplayMode(.inline)
@@ -342,9 +383,18 @@ struct CommentEditorSheet: View {
                     if sending {
                         ProgressView()
                     } else {
-                        Button("发送") { send() }
-                            .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Button(request.editId == nil ? "发送" : "保存") { send() }
+                            .disabled(!canSubmit)
                     }
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Text("\(text.count) 字")
+                        .font(.footnote.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("已输入 \(text.count) 字")
+                    Spacer()
+                    Button("完成") { focused = false }
+                        .fontWeight(.semibold)
                 }
             }
             .alert(request.editId == nil ? "评论发送失败" : "评论编辑失败",
@@ -417,7 +467,7 @@ struct CommentVoteStatusSheet: View {
             .navigationTitle("投票详情（\(CommentFormat.scoreText(status.score))）")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+                ToolbarItem(placement: .topBarTrailing) { SheetCloseButton { dismiss() } }
             }
         }
         .presentationDetents([.medium, .large])

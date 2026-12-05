@@ -10,7 +10,6 @@ struct GalleryDetailView: View {
     @State private var vm: GalleryDetailModel
     @State private var sheet: DetailSheet?
     @State private var showCover = false
-    @State private var confirmRemoveFavorite = false
     @State private var pendingUploaderFilter: String?
     /// 需要登录的操作被点击：提示并提供登录入口
     @State private var signInPrompt: String?
@@ -42,6 +41,14 @@ struct GalleryDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { toolbar }
         .task { await vm.setup(model) }
+        .onAppear { vm.syncCommentsIfNeeded(model) }
+        .onChange(of: model.commentUpdatesRevision) { _, _ in
+            vm.syncCommentsIfNeeded(model)
+        }
+        .onChange(of: model.router.dismissSheetsTick) { _, _ in
+            sheet = nil
+            showCover = false
+        }
         .onChange(of: model.readerRequest == nil) { _, closed in
             if closed { vm.refreshLocalState(model) }
         }
@@ -55,7 +62,7 @@ struct GalleryDetailView: View {
             case .archive:
                 if let d = vm.detail { ArchiveSheet(detail: d) }
             case .info:
-                if let info = vm.info { GalleryInfoSheet(info: info, detail: vm.detail) }
+                if let info = vm.info { GalleryInfoSheet(info: info, detail: vm.detail, onNavigate: { navigate($0) }) }
             case .signIn:
                 SignInSheet()
             }
@@ -72,21 +79,18 @@ struct GalleryDetailView: View {
         }
         .fullScreenCover(isPresented: $showCover) {
             DetailCoverViewer(url: vm.info?.thumb, referer: model.site.referer)
+                .presentationBackground(.clear)
         }
-        .confirmationDialog("移除收藏", isPresented: $confirmRemoveFavorite, titleVisibility: .hidden) {
-            Button("移除收藏", role: .destructive) { Task { await vm.removeFavorite(model) } }
-            Button("修改收藏夹…") { sheet = .favorite }
-        } message: {
-            if let name = vm.favoriteDisplayName(model) { Text("已收藏到「\(name)」") }
-        }
-        .confirmationDialog(
+        .alert(
             "屏蔽上传者“\(pendingUploaderFilter ?? "")”？",
-            isPresented: Binding(get: { pendingUploaderFilter != nil }, set: { if !$0 { pendingUploaderFilter = nil } }),
-            titleVisibility: .visible
+            isPresented: Binding(get: { pendingUploaderFilter != nil }, set: { if !$0 { pendingUploaderFilter = nil } })
         ) {
             Button("加入过滤器", role: .destructive) {
                 if let u = pendingUploaderFilter { addUploaderFilter(u) }
             }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("该上传者的画廊将不再出现在列表中。")
         }
     }
 
@@ -172,7 +176,7 @@ struct GalleryDetailView: View {
             if !d.newVersions.isEmpty {
                 newVersionBanner(d)
             }
-            DetailTagSection(groups: d.tags, navigate: { navigate($0) })
+            DetailTagSection(groups: d.tags, navigate: { navigate($0) }, onRequireSignIn: { signInPrompt = $0 })
             previewSection(d, info: info)
             if model.setting(\.showGalleryComment) {
                 commentSection(d)
@@ -295,6 +299,7 @@ struct GalleryDetailView: View {
                         if index > 0 { Divider() }
                         NavigationLink(value: Route.comments(d)) {
                             CommentRow(comment: comment, compact: true)
+                                .allowsHitTesting(false)
                                 .padding(.vertical, 10)
                                 .contentShape(Rectangle())
                         }
@@ -347,6 +352,10 @@ struct GalleryDetailView: View {
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
+            if vm.isSearchingCover {
+                ProgressView()
+                    .accessibilityLabel("正在准备封面搜索")
+            }
             if let url = URL(string: vm.galleryURL(site: model.site)) {
                 ShareLink(item: url, subject: Text(vm.info.map { model.title(of: $0) } ?? "")) {
                     Label("分享", systemImage: "square.and.arrow.up")
@@ -376,13 +385,14 @@ struct GalleryDetailView: View {
                     Label("搜索相似画廊", systemImage: "square.stack.3d.up")
                 }
                 Button {
+                    model.toast.show("正在准备封面…", systemImage: "photo.badge.magnifyingglass")
                     Task {
                         if let b = await vm.coverSearchBuilder(model) { navigate(.list(b, title: "以图搜图")) }
                     }
                 } label: {
                     Label("以封面搜索", systemImage: "photo.badge.magnifyingglass")
                 }
-                .disabled((vm.info?.thumb ?? "").isEmpty)
+                .disabled((vm.info?.thumb ?? "").isEmpty || vm.isSearchingCover)
                 if let uploader = vm.info?.uploader, !uploader.isEmpty {
                     Divider()
                     Button(role: .destructive) { pendingUploaderFilter = uploader } label: {
@@ -390,8 +400,7 @@ struct GalleryDetailView: View {
                     }
                 }
             } label: {
-                // iOS 26 起工具栏按钮自带圆形玻璃背景，ellipsis.circle 会出现双圆圈
-                Label("更多", systemImage: "ellipsis")
+                Label("更多", systemImage: MoreMenuIcon.systemName)
             }
         }
     }
@@ -411,14 +420,10 @@ struct GalleryDetailView: View {
         return true
     }
 
-    /// 对应 mHeartGroup 点击：已收藏 → 移除/修改；未收藏 → 选择收藏夹
+    /// 对应 mHeartGroup 点击：始终打开收藏夹选择表（修改/新增/移除均在表内完成）
     private func onFavoriteTap() {
         guard vm.info != nil else { return }
-        if vm.isFavorited {
-            confirmRemoveFavorite = true
-        } else {
-            sheet = .favorite
-        }
+        sheet = .favorite
     }
 
     /// 对应 showFilterUploaderDialog

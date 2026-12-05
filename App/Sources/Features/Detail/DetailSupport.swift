@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Photos
 import NukeUI
 import Nuke
 import EhCore
@@ -64,7 +65,11 @@ enum DetailLinkRouter {
         case let .galleryDetail(gid, token):
             push(.galleryToken(gid: gid, token: token))
         case let .galleryPage(gid, pToken, page):
+            guard !app.resolvingPageURL else { return .handled }
+            app.resolvingPageURL = true
+            app.toast.show("正在解析链接…", systemImage: "link")
             Task {
+                defer { app.resolvingPageURL = false }
                 do {
                     let token = try await app.api.getGalleryToken(gid: gid, gtoken: pToken, page: page)
                     push(.galleryToken(gid: gid, token: token))
@@ -85,10 +90,13 @@ enum DetailLinkRouter {
 struct DetailCoverViewer: View {
     let url: String?
     let referer: String
+    @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var image: UIImage?
     @State private var failed = false
+    @State private var loadAttempt = 0
     @State private var dismissProgress: CGFloat = 0
+    @State private var showPhotoPermissionAlert = false
 
     var body: some View {
         ZStack {
@@ -101,31 +109,94 @@ struct DetailCoverViewer: View {
                     .accessibilityLabel("封面")
                     .accessibilityAddTraits(.isImage)
             } else if failed {
-                Image(systemName: "photo.badge.exclamationmark")
-                    .font(.largeTitle)
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel("封面加载失败")
+                VStack(spacing: 14) {
+                    Image(systemName: "photo.badge.exclamationmark")
+                        .font(.largeTitle)
+                        .foregroundStyle(.secondary)
+                    Text("封面加载失败")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Button("重试") {
+                        failed = false
+                        loadAttempt &+= 1
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture { dismiss() }
+                .gesture(fallbackDismissGesture)
             } else {
-                ProgressView().tint(.white)
+                ProgressView()
+                    .tint(.white)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .onTapGesture { dismiss() }
+                    .gesture(fallbackDismissGesture)
             }
         }
         .overlay(alignment: .topTrailing) {
-            Button { dismiss() } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.title)
-                    .symbolRenderingMode(.palette)
-                    .foregroundStyle(.white, .white.opacity(0.25))
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
+            HStack(spacing: 10) {
+                if let image {
+                    Menu {
+                        Button { saveToPhotos(image) } label: {
+                            Label("保存到相册", systemImage: "square.and.arrow.down")
+                        }
+                        Button {
+                            UIPasteboard.general.image = image
+                            model.toast.show("已复制封面图片", systemImage: "doc.on.doc")
+                        } label: {
+                            Label("复制图片", systemImage: "doc.on.doc")
+                        }
+                        ShareLink(
+                            item: Image(uiImage: image),
+                            preview: SharePreview("封面", image: Image(uiImage: image))
+                        ) {
+                            Label("分享", systemImage: "square.and.arrow.up")
+                        }
+                    } label: {
+                        Image(systemName: MoreMenuIcon.systemName)
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 36, height: 36)
+                            .background(.ultraThinMaterial, in: Circle())
+                            .overlay(Circle().strokeBorder(.white.opacity(0.25), lineWidth: 0.5))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("封面操作")
+                }
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(.white.opacity(0.25), lineWidth: 0.5))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("关闭")
             }
-            .padding()
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
             .opacity(1 - dismissProgress)
-            .accessibilityLabel("关闭")
         }
+        .preferredColorScheme(.dark)
         .statusBarHidden()
         .accessibilityElement(children: .contain)
         .accessibilityAction(.escape) { dismiss() }
-        .task {
+        .alert("无法保存到相册", isPresented: $showPhotoPermissionAlert) {
+            Button("前往设置") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("没有相册写入权限。请在“设置”中允许 EhViewer 添加照片。")
+        }
+        .task(id: loadAttempt) {
             guard let request = ImageRequest.eh(url, referer: referer) else {
                 failed = true
                 return
@@ -133,7 +204,42 @@ struct DetailCoverViewer: View {
             do {
                 image = try await ImagePipeline.shared.image(for: request)
             } catch {
-                failed = true
+                if !(error is CancellationError) { failed = true }
+            }
+        }
+    }
+
+    private var fallbackDismissGesture: some Gesture {
+        DragGesture(minimumDistance: 20)
+            .onChanged { value in
+                guard value.translation.height > 0 else { return }
+                dismissProgress = min(value.translation.height / 260, 1)
+            }
+            .onEnded { value in
+                if value.translation.height > 100 || value.predictedEndTranslation.height > 200 {
+                    dismiss()
+                } else {
+                    withAnimation(.snappy) { dismissProgress = 0 }
+                }
+            }
+    }
+
+    private func saveToPhotos(_ image: UIImage) {
+        Task {
+            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+            guard status == .authorized || status == .limited else {
+                Haptics.error()
+                showPhotoPermissionAlert = true
+                return
+            }
+            do {
+                try await PHPhotoLibrary.shared().performChanges {
+                    PHAssetChangeRequest.creationRequestForAsset(from: image)
+                }
+                Haptics.success()
+                model.toast.show("已保存到相册", systemImage: "checkmark.circle")
+            } catch {
+                model.toast.showError("保存失败：\(error.localizedDescription)")
             }
         }
     }

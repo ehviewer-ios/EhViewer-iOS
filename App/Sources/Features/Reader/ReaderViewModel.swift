@@ -88,6 +88,8 @@ final class ReaderViewModel {
     @ObservationIgnored private var isActive = true
     @ObservationIgnored private var pageRequestTokens: [Int: UInt64] = [:]
     @ObservationIgnored private var terminateObserver: NSObjectProtocol?
+    @ObservationIgnored private var brightnessObserver: NSObjectProtocol?
+    @ObservationIgnored private var isApplyingBrightness = false
     /// 关闭阅读器（由 ReaderView 提供：保存进度并 dismiss）
     @ObservationIgnored var closeAction: (() -> Void)?
     /// 工具栏“更多”按钮在窗口中的位置（iPad 分享弹出框锚点）
@@ -102,6 +104,8 @@ final class ReaderViewModel {
     }
 
     var isGallery: Bool { galleryLoader != nil }
+
+    var isCurrentPageLoaded: Bool { state(of: currentPage).fileURL != nil }
 
     func state(of page: Int) -> PageState {
         page >= 0 && page < states.count ? states[page] : .none
@@ -122,6 +126,15 @@ final class ReaderViewModel {
             forName: UIApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.restoreBrightness() }
+        }
+        brightnessObserver = NotificationCenter.default.addObserver(
+            forName: UIScreen.brightnessDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.isApplyingBrightness else { return }
+                // 用户通过控制中心等手动调整了系统亮度，不再用旧值覆盖
+                self.originalBrightness = nil
+            }
         }
         if let config { applySystem(config) }
 
@@ -188,6 +201,10 @@ final class ReaderViewModel {
             NotificationCenter.default.removeObserver(obs)
             terminateObserver = nil
         }
+        if let obs = brightnessObserver {
+            NotificationCenter.default.removeObserver(obs)
+            brightnessObserver = nil
+        }
         restoreSystem()
         let src = source
         let loader = galleryLoader
@@ -239,14 +256,14 @@ final class ReaderViewModel {
         case .got509:
             if !notified509 {
                 notified509 = true
-                model?.toast.show("509：图片配额已用尽，请稍后再试", systemImage: "exclamationmark.octagon")
+                model?.toast.showError("509：图片配额已用尽，请稍后再试或在“我的”中重置额度")
             }
         case let .error(message):
             if pageCount == 0 {
                 loadError = message
                 isPreparing = false
             } else {
-                model?.toast.show(message, systemImage: "exclamationmark.circle")
+                model?.toast.showError(message)
             }
         case .finished:
             break
@@ -358,7 +375,16 @@ final class ReaderViewModel {
     }
 
     func toggleChrome() {
+        guard pageCount > 0 else { return }
         withAnimation(.easeInOut(duration: 0.2)) { showChrome.toggle() }
+    }
+
+    /// 到达首尾页时的边界轻反馈
+    func notifyBoundary(isStart: Bool) {
+        Haptics.light()
+        model?.toast.show(isStart ? "已是第一页" : "已是最后一页",
+                          systemImage: isStart ? "arrow.left.to.line" : "arrow.right.to.line",
+                          duration: .seconds(1.4))
     }
 
     /// 关闭阅读器（下滑关闭、读屏“返回”手势）
@@ -370,10 +396,19 @@ final class ReaderViewModel {
         isAutoPaging ? stopAutoPaging() : startAutoPaging()
     }
 
+    /// 用户主动拖动、缩放或打开菜单/设置时暂停自动翻页
+    func pauseAutoTurnForUserInteraction() {
+        guard isAutoPaging else { return }
+        stopAutoPaging()
+    }
+
     /// 自动翻页（间隔 = startTransferTime 秒）。到最后一页停止
     func startAutoPaging() {
         guard !isAutoPaging, pageCount > 0 else { return }
         isAutoPaging = true
+        if showChrome, !UIAccessibility.isVoiceOverRunning {
+            withAnimation(.easeInOut(duration: 0.2)) { showChrome = false }
+        }
         updateIdleTimer()
         autoTask?.cancel()
         autoTask = Task { [weak self] in
@@ -434,6 +469,12 @@ final class ReaderViewModel {
         return scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
     }
 
+    private func setScreenBrightness(_ screen: UIScreen, _ value: CGFloat) {
+        isApplyingBrightness = true
+        screen.brightness = value
+        isApplyingBrightness = false
+    }
+
     /// 对应 `setScreenLightness`：>100 调高屏幕亮度；≤100 只叠加黑色遮罩，不改动系统亮度
     private func applyBrightness(_ config: ReaderConfig) {
         guard let screen else { return }
@@ -444,18 +485,18 @@ final class ReaderViewModel {
                 dimming = 0
                 let base = originalBrightness ?? screen.brightness
                 // 101…200：在原亮度与最高亮度之间线性提高
-                screen.brightness = base + (1 - base) * CGFloat(v - 100) / 100
+                setScreenBrightness(screen, base + (1 - base) * CGFloat(v - 100) / 100)
             } else {
                 dimming = Double(0xde) / 255 * (1 - Double(v) / 100)
                 if let b = originalBrightness {
-                    screen.brightness = b
+                    setScreenBrightness(screen, b)
                     originalBrightness = nil
                 }
             }
         } else {
             dimming = 0
             if let b = originalBrightness {
-                screen.brightness = b
+                setScreenBrightness(screen, b)
                 originalBrightness = nil
             }
         }
@@ -464,7 +505,7 @@ final class ReaderViewModel {
     private func restoreBrightness() {
         dimming = 0
         if let b = originalBrightness, let screen {
-            screen.brightness = b
+            setScreenBrightness(screen, b)
             originalBrightness = nil
         }
     }
@@ -578,8 +619,7 @@ final class ReaderViewModel {
                 Haptics.success()
                 model?.toast.show("已保存到相册", systemImage: "checkmark.circle")
             } catch {
-                Haptics.error()
-                model?.toast.show("保存失败：\(error.localizedDescription)", systemImage: "xmark.circle")
+                model?.toast.showError("保存失败：\(error.localizedDescription)")
             }
         }
     }
@@ -602,7 +642,7 @@ final class ReaderViewModel {
                 guard !closed else { return }
                 controller?.presentShareSheet(for: dst, sourceRect: sourceRect)
             } catch {
-                model?.toast.show("无法分享图片", systemImage: "xmark.circle")
+                model?.toast.showError("无法分享图片")
             }
         }
     }
@@ -618,7 +658,7 @@ final class ReaderViewModel {
             }.value
             guard !closed else { return }
             guard let (data, type) = loaded else {
-                model?.toast.show("读取图片失败", systemImage: "xmark.circle")
+                model?.toast.showError("读取图片失败")
                 return
             }
             UIPasteboard.general.setData(data, forPasteboardType: type.identifier)

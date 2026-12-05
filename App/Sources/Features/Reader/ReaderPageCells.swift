@@ -22,7 +22,10 @@ protocol ReaderPageCell: UICollectionViewCell {
     var displayedImage: UIImage? { get }
     /// 当前图片是否为动图且未在播放（“自动播放动态图像”关闭时可手动播放）
     var canPlayAnimation: Bool { get }
+    /// 当前动图是否正在播放
+    var isAnimating: Bool { get }
     func playAnimation()
+    func pauseAnimation()
     /// 场景进出后台时暂停 / 恢复动图播放
     func setAnimationPaused(_ paused: Bool)
 }
@@ -40,6 +43,9 @@ enum ReaderCellAccessibility {
         var all: [UIAccessibilityCustomAction] = []
         if !status.isHidden, status.isShowingError {
             all.append(UIAccessibilityCustomAction(name: "重试") { _ in onRetry(); return true })
+            cell.accessibilityHint = "上下轻扫可使用重试或其他页面操作"
+        } else {
+            cell.accessibilityHint = "上下轻扫可使用分享、保存等页面操作"
         }
         all += actions
         cell.accessibilityCustomActions = all
@@ -171,7 +177,7 @@ final class ReaderPageStatusView: UIView {
 
     static func readableError(_ message: String) -> String {
         if message == SpiderMessages.error509 {
-            return "509：图片配额已用尽\n请稍后再试，或在网页上重置额度"
+            return "509：图片配额已用尽\n请稍后再试，或在“我的”中重置额度"
         }
         return message
     }
@@ -256,6 +262,8 @@ final class ReaderPagerCell: UICollectionViewCell, ReaderPageCell, UIScrollViewD
     private var manualAnimation = false
 
     var onRetry: ((Int) -> Void)?
+    /// 用户开始双指缩放（用于暂停自动翻页）
+    var onUserZoomBegin: (() -> Void)?
     /// 用户缩放结束（用于“固定比例”记忆）
     var onUserZoom: ((CGFloat) -> Void)?
     var totalPages = 0 { didSet { if totalPages != oldValue { refreshAccessibility() } } }
@@ -263,10 +271,16 @@ final class ReaderPagerCell: UICollectionViewCell, ReaderPageCell, UIScrollViewD
     var accessibilityScrollHandler: ((UIAccessibilityScrollDirection) -> Bool)?
     var displayedImage: UIImage? { imageView.image }
     var canPlayAnimation: Bool { slot.isAnimatedImage && !slot.isAnimating }
+    var isAnimating: Bool { slot.isAnimatedImage && slot.isAnimating }
 
     func playAnimation() {
         manualAnimation = true
         slot.startAnimation(in: imageView, force: true)
+    }
+
+    func pauseAnimation() {
+        manualAnimation = false
+        slot.stopAnimation()
     }
 
     func setAnimationPaused(_ paused: Bool) {
@@ -316,6 +330,7 @@ final class ReaderPagerCell: UICollectionViewCell, ReaderPageCell, UIScrollViewD
         releaseImage()
         page = -1
         onRetry = nil
+        onUserZoomBegin = nil
         onUserZoom = nil
         pageActions = []
         accessibilityScrollHandler = nil
@@ -518,6 +533,7 @@ final class ReaderPagerCell: UICollectionViewCell, ReaderPageCell, UIScrollViewD
         if let pinch = scrollView.pinchGestureRecognizer,
            pinch.state == .began || pinch.state == .changed {
             isProgrammaticZoom = false
+            onUserZoomBegin?()
         }
     }
 
@@ -556,10 +572,16 @@ final class ReaderStripCell: UICollectionViewCell, ReaderPageCell {
     var accessibilityScrollHandler: ((UIAccessibilityScrollDirection) -> Bool)?
     var displayedImage: UIImage? { imageView.image }
     var canPlayAnimation: Bool { slot.isAnimatedImage && !slot.isAnimating }
+    var isAnimating: Bool { slot.isAnimatedImage && slot.isAnimating }
 
     func playAnimation() {
         manualAnimation = true
         slot.startAnimation(in: imageView, force: true)
+    }
+
+    func pauseAnimation() {
+        manualAnimation = false
+        slot.stopAnimation()
     }
 
     func setAnimationPaused(_ paused: Bool) {
