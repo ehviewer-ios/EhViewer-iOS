@@ -53,7 +53,9 @@ public enum EhURL {
     }
 
     public static func tagDefinition(_ tag: String) -> String {
-        "https://ehwiki.org/wiki/" + tag.replacingOccurrences(of: " ", with: "_")
+        let normalized = tag.replacingOccurrences(of: " ", with: "_")
+        let encoded = normalized.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? normalized
+        return "https://ehwiki.org/wiki/" + encoded
     }
 
     /// 对应 `getFixedPreviewThumbUrl`：把 `.../ab/cd/abcd...jpg` 形式的缩略图改写到 ehgt.org

@@ -253,7 +253,7 @@ public struct SpiderInfo: Sendable, Hashable, Codable {
                 case "token":
                     if let v = value.stringValue, !v.isEmpty, v.utf8.count <= maxCborTokenChars { token = v }
                 case "pages":
-                    if let v = value.intValue { info.pages = v }
+                    if let v = value.intValue, v > 0, v <= maxPages { info.pages = v }
                 case "startPage":
                     if let v = value.intValue { info.startPage = max(v, 0) }
                 case "previewPages":

@@ -9,6 +9,9 @@ import Testing
         #expect(EhUtils.extractTitle("~foo~ Title (bar)") == "Title")
         #expect(EhUtils.extractTitle("[only brackets]") == nil)
         #expect(EhUtils.extractTitle(nil) == nil)
+        // ReDoS 回归：大量连续空白不会引发指数级回溯
+        let spaces = String(repeating: " ", count: 60)
+        #expect(EhUtils.extractTitle("\(spaces)[Artist]\(spaces)Title\(spaces)(Tag)\(spaces)") == "Title")
     }
 
     @Test func thumbResolution() {
