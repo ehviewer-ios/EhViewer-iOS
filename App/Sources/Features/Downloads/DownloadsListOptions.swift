@@ -142,9 +142,14 @@ enum DownloadSortOrder: String, CaseIterable, Hashable {
 /// 下载项的显示辅助
 @MainActor
 enum DownloadDisplay {
-    /// 导入的压缩包复制到的目录（Documents/archive，“文件” App 可见）
+    /// 导入的压缩包复制到的目录（随隐私模式位于 Application Support/archive 或 Documents/archive）
     static func importedArchiveDirectory(_ model: AppModel) -> URL {
-        model.directories.documents.appendingPathComponent("archive", isDirectory: true)
+        model.activeArchiveDir ?? model.directories.privateArchiveDirURL
+    }
+
+    /// 解析本地压缩包当前有效路径
+    static func resolvedArchiveURL(_ info: DownloadInfo, model: AppModel) -> URL? {
+        DownloadManager.resolvedArchiveURL(for: info, archiveDirectory: model.activeArchiveDir)
     }
 
     /// 是否是本地导入（压缩包 / 相册）
@@ -225,8 +230,8 @@ final class DownloadSizeCache {
         guard sizes[gid] == nil, !pending.contains(gid) else { return }
         pending.insert(gid)
         var target: URL?
-        if DownloadManager.isLocalArchive(info), let s = info.archiveUri, let u = URL(string: s), u.isFileURL {
-            target = u
+        if DownloadManager.isLocalArchive(info) {
+            target = DownloadDisplay.resolvedArchiveURL(info, model: model)
         } else {
             target = model.downloads.downloadDirectory(for: gid)
         }

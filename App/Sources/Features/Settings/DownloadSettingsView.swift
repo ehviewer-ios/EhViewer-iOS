@@ -7,6 +7,7 @@ struct DownloadSettingsView: View {
     @State private var confirmRedundancy = false
     @State private var confirmInvalid = false
     @State private var maintenanceRunning: String?
+    @State private var isMigratingStorage = false
     @Environment(\.openURL) private var openURL
     @State private var labels: [String] = []
     @AppStorage(BackgroundDownloads.continuedEnabledKey) private var continueInBackground = true
@@ -57,20 +58,75 @@ struct DownloadSettingsView: View {
         .task { labels = (try? model.database.allDownloadLabels().compactMap(\.label)) ?? [] }
     }
 
-    // MARK: 下载位置
+    // MARK: 下载位置与隐私
 
     @ViewBuilder private var locationSection: some View {
+        let hidden = model.isDownloadHidden
         Section {
-            LabeledContent("下载位置") { Text("文件 › 我的 \(UIDevice.current.model) › EhViewer › download") }
-            if let dir = model.directories.defaultDownloadDir {
-                Button {
-                    openInFiles(dir)
-                } label: {
-                    Label("在“文件”中打开", systemImage: "folder")
+            Toggle(isOn: hideDownloadsBinding) {
+                Label("在“文件”中隐藏下载", systemImage: "lock.shield")
+            }
+            .disabled(isMigratingStorage)
+            if isMigratingStorage {
+                HStack {
+                    ProgressView()
+                    Text("正在迁移下载文件…").foregroundStyle(.secondary)
+                }
+            } else if hidden {
+                LabeledContent("下载位置") {
+                    Text("App 私有存储")
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                LabeledContent("下载位置") { Text("文件 › 我的 \(UIDevice.current.model) › EhViewer › download") }
+                if let dir = model.activeDownloadDir {
+                    Button {
+                        openInFiles(dir)
+                    } label: {
+                        Label("在“文件”中打开", systemImage: "folder")
+                    }
                 }
             }
+        } header: {
+            Text("存储")
         } footer: {
-            Text("下载的内容可在“文件”App 中浏览、拷贝或删除。iOS 不支持更改下载位置。")
+            Text(hidden
+                 ? "下载文件保存在 App 私有目录中，“文件”App 与 Finder 不可见，且不计入 iCloud 备份。需要拷出或归档时可在下载页导出 CBZ，或随时关闭此开关切回可见。注意：卸载应用会清除私有目录中的数据。"
+                 : "下载的内容可在“文件”App 中浏览、拷贝或删除。开启“在‘文件’中隐藏下载”可将其毫秒级迁入私有存储以保护隐私。")
+        }
+    }
+
+    private var hideDownloadsBinding: Binding<Bool> {
+        Binding(
+            get: { model.isDownloadHidden },
+            set: { newValue in
+                guard newValue != model.isDownloadHidden, !isMigratingStorage else { return }
+                toggleHiddenStorage(newValue)
+            }
+        )
+    }
+
+    private func toggleHiddenStorage(_ hidden: Bool) {
+        isMigratingStorage = true
+        Task {
+            defer { isMigratingStorage = false }
+            if model.setting(\.enableFingerprint) {
+                let reason = hidden ? "将下载内容移至私有存储" : "在“文件”App 中显示下载内容"
+                let auth = await AppLockModel.evaluate(reason: reason)
+                if case let .failure(msg) = auth {
+                    if let msg { model.toast.show(msg, systemImage: "exclamationmark.circle") }
+                    return
+                }
+            }
+            do {
+                let res = try await model.setDownloadFilesHidden(hidden)
+                Haptics.success()
+                let base = hidden ? "已隐藏下载内容" : "下载内容已在“文件”App 中可见"
+                let extra = res.skippedConflicts > 0 ? "（\(res.skippedConflicts) 个同名项保留原位）" : ""
+                model.toast.show(base + extra, systemImage: hidden ? "lock.shield" : "folder")
+            } catch {
+                model.toast.error(error)
+            }
         }
     }
 
@@ -126,8 +182,14 @@ struct DownloadSettingsView: View {
 
     @ViewBuilder private var maintenanceSection: some View {
         Section {
+            Button("更新画廊元数据") {
+                run("更新画廊元数据") { await backfillMetadata() }
+            }
+            .disabled(maintenanceRunning != nil || model.downloads.order.isEmpty)
             Button("恢复下载项") { run("恢复下载项") { await restore() } }
+                .disabled(maintenanceRunning != nil)
             Button("清理冗余文件") { confirmRedundancy = true }
+                .disabled(maintenanceRunning != nil)
                 .confirmationDialog("清理冗余文件？", isPresented: $confirmRedundancy,
                                     titleVisibility: .visible) {
                     Button("清理", role: .destructive) {
@@ -140,6 +202,7 @@ struct DownloadSettingsView: View {
                     Text("将删除下载目录中不属于任何下载项的文件夹。")
                 }
             Button("清理无效下载") { confirmInvalid = true }
+                .disabled(maintenanceRunning != nil)
                 .confirmationDialog("清理无效下载？", isPresented: $confirmInvalid,
                                     titleVisibility: .visible) {
                     Button("清理", role: .destructive) {
@@ -157,8 +220,20 @@ struct DownloadSettingsView: View {
         } header: {
             Text("维护")
         } footer: {
-            Text("恢复下载项：扫描下载目录，把不在列表中的画廊重新加入。\n清理冗余文件：删除下载目录中不属于任何下载项的文件夹。\n清理无效下载：删除空的下载文件夹；已下载图片数与画廊页数不符的，删除已下载的图片并重置为未下载。")
+            Text("更新画廊元数据：为已有下载补齐标签（不消耗图片额度）并写入 ComicInfo.xml 与 eh-metadata.json（含中文标签）。\n恢复下载项：扫描下载目录，把不在列表中的画廊重新加入。\n清理冗余文件：删除下载目录中不属于任何下载项的文件夹。\n清理无效下载：删除空的下载文件夹；已下载图片数与画廊页数不符的，删除已下载的图片并重置为未下载。")
         }
+    }
+
+    private func backfillMetadata() async -> String {
+        let result = await model.backfillAllDownloadMetadata { done, total in
+            maintenanceRunning = "更新画廊元数据（\(done)/\(total)）"
+        }
+        if result.written == 0, result.failed == 0 {
+            return "没有找到可更新的本地画廊"
+        }
+        return result.failed == 0
+            ? "已更新 \(result.written) 个画廊的元数据"
+            : "已更新 \(result.written) 个画廊，\(result.failed) 个失败"
     }
 
     private func restore() async -> String {

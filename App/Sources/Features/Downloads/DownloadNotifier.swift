@@ -68,6 +68,10 @@ final class DownloadNotifier {
             break
         case let .finished(info):
             let ok = info.state == DownloadInfo.stateFinish
+            if ok {
+                model.syncSidecarMetadata(for: [info.gid])
+                model.downloadTags.refresh(model)
+            }
             let body = ok ? "下载完成：\(title(info))" : "下载失败：\(title(info))（\(info.legacy) 页未完成）"
             if isActive {
                 model.toast.show(body, systemImage: ok ? "checkmark.circle" : "exclamationmark.circle")
@@ -93,6 +97,10 @@ final class DownloadNotifier {
         case .progress:
             break
         case let .imported(gid, _):
+            if let model {
+                model.syncSidecarMetadata(for: [gid])
+                model.downloadTags.refresh(model)
+            }
             let name = model?.downloads.downloadInfo(gid).map(title) ?? "画廊 \(gid)"
             if isActive {
                 model?.toast.show("归档已导入：\(name)", systemImage: "archivebox")

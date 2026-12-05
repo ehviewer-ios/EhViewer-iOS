@@ -17,6 +17,8 @@ final class DownloadTagIndex {
     @ObservationIgnored private var backfillTask: Task<Void, Never>?
     @ObservationIgnored private var needsRefreshAfterBackfill = false
     @ObservationIgnored private let database: EhDatabase
+    /// 标签入库后回调（用于把最新标签同步写入本地伴生元数据）
+    @ObservationIgnored var onTagsSaved: (([Int64]) -> Void)?
 
     struct Candidate: Sendable {
         let namespace: String
@@ -40,8 +42,9 @@ final class DownloadTagIndex {
             candidates = nil
         }
         let infos = allInfos.filter { !DownloadDisplay.isLocal($0) && !($0.token ?? "").isEmpty }
-        let unknown = infos.map(\.gid).filter { tagsByGid[$0] == nil }
-        if !unknown.isEmpty, let rows = try? database.galleryTags(gids: unknown), !rows.isEmpty {
+        // 同时读取所有下载项（包括带 ComicInfo.xml 的本地导入压缩包/相册）已落库的标签
+        let unknownAll = allInfos.map(\.gid).filter { tagsByGid[$0] == nil }
+        if !unknownAll.isEmpty, let rows = try? database.galleryTags(gids: unknownAll), !rows.isEmpty {
             for row in rows { tagsByGid[row.gid] = row.namespacedTags }
             candidates = nil
         }
@@ -49,13 +52,18 @@ final class DownloadTagIndex {
         backfill(missing, model: model)
     }
 
-    /// 详情页加载后调用：保存完整标签。`isDownloaded` 时同时更新索引
+    /// 详情页加载后调用：保存完整标签。`isDownloaded` 时同时更新索引并同步落盘伴生元数据
     func record(gid: Int64, groups: [GalleryTagGroup], isDownloaded: Bool) {
         guard !groups.isEmpty else { return }
         let row = GalleryTags(gid: gid, groups: groups)
         let db = database
-        Task.detached(priority: .utility) { try? db.saveGalleryTags(row) }
         if isDownloaded { apply([row]) }
+        Task { [weak self] in
+            await Task.detached(priority: .utility) { try? db.saveGalleryTags(row) }.value
+            if isDownloaded {
+                self?.onTagsSaved?([gid])
+            }
+        }
     }
 
     private func apply(_ rows: [GalleryTags]) {
@@ -86,6 +94,7 @@ final class DownloadTagIndex {
                 }
                 await Task.detached(priority: .utility) { for row in rows { try? db.saveGalleryTags(row) } }.value
                 self?.apply(rows)
+                if !rows.isEmpty { self?.onTagsSaved?(rows.map(\.gid)) }
                 start = end
                 if start < targets.count { try? await Task.sleep(for: .milliseconds(500)) }
             }

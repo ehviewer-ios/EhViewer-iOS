@@ -134,7 +134,9 @@ struct DownloadLabelsView: View {
             downloads.addLabel(name)
         case let .rename(old):
             guard old != name else { return }
+            let affected = downloads.downloadInfoList(label: old).map(\.gid)
             downloads.renameLabel(from: old, to: name)
+            model.syncSidecarMetadata(for: affected)
             if labelFilterRaw == DownloadLabelFilter.label(old).storageValue {
                 labelFilterRaw = DownloadLabelFilter.label(name).storageValue
             }
@@ -146,7 +148,9 @@ struct DownloadLabelsView: View {
     }
 
     private func delete(_ label: String) {
+        let affected = downloads.downloadInfoList(label: label).map(\.gid)
         downloads.deleteLabel(label)
+        model.syncSidecarMetadata(for: affected)
         let s = model.settings
         if s.defaultDownloadLabel == label {
             s.defaultDownloadLabel = nil

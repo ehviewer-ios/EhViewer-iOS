@@ -432,7 +432,7 @@ final class TransferViewModel {
 
     private func makeSession(_ model: AppModel) -> TransferSession {
         app = model
-        return TransferSession(database: model.database, directories: model.directories)
+        return TransferSession(database: model.database, downloadRoot: model.activeDownloadDir)
     }
 
     func startServer(model: AppModel) async {

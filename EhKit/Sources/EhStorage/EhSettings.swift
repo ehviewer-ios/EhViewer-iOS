@@ -123,6 +123,12 @@ public final class EhSettings: @unchecked Sendable {
         public static let isLogin = "is_login"
         public static let backgroundImagePath = "background_image_path"
         public static let avatarImagePath = "avatar_image_path"
+        // iOS 私有存储与 CBZ 导出
+        public static let hideDownloadFiles = "ios_hide_download_files"
+        public static let storagePrivacyInitialized = "ios_storage_privacy_initialized"
+        public static let hideStorageBannerDismissed = "ios_hide_storage_banner_dismissed"
+        public static let cbzExportNaming = "ios_cbz_export_naming"
+        public static let cbzExportGroupByLabel = "ios_cbz_export_group_by_label"
     }
 
     /// 未移植或不宜跨设备迁移的 Android 专属 key
@@ -829,5 +835,40 @@ public final class EhSettings: @unchecked Sendable {
     public func userImageFile(_ key: String, fileManager: FileManager = .default) -> URL? {
         guard let path = string(key, ""), !path.isEmpty, fileManager.fileExists(atPath: path) else { return nil }
         return URL(fileURLWithPath: path)
+    }
+
+    // MARK: - iOS 私有存储与 CBZ 导出
+
+    /// 在“文件”App 中隐藏下载（存放在 Application Support 私有目录，并排除 iCloud 备份）。新安装默认开启
+    public var hideDownloadFiles: Bool {
+        get { bool(Key.hideDownloadFiles, true) }
+        set { setBool(Key.hideDownloadFiles, newValue) }
+    }
+
+    /// 是否已完成首次隐私存储策略判定（区分全新安装与老版本升级）
+    public var storagePrivacyInitialized: Bool {
+        get { bool(Key.storagePrivacyInitialized, false) }
+        set { setBool(Key.storagePrivacyInitialized, newValue) }
+    }
+
+    /// 是否已关闭下载页顶部的“迁入私有存储”提示条
+    public var hideStorageBannerDismissed: Bool {
+        get { bool(Key.hideStorageBannerDismissed, false) }
+        set { setBool(Key.hideStorageBannerDismissed, newValue) }
+    }
+
+    /// 导出 CBZ 的文件命名方式（默认 `[作者] 标题.cbz`）
+    public var cbzExportNaming: CBZExportNaming {
+        get {
+            guard let raw = string(Key.cbzExportNaming, nil) else { return .artistTitle }
+            return CBZExportNaming(rawValue: raw) ?? .artistTitle
+        }
+        set { setString(Key.cbzExportNaming, newValue.rawValue) }
+    }
+
+    /// 批量导出 CBZ 到目录时是否按下载标签建立子目录（默认开启）
+    public var cbzExportGroupByLabel: Bool {
+        get { bool(Key.cbzExportGroupByLabel, true) }
+        set { setBool(Key.cbzExportGroupByLabel, newValue) }
     }
 }

@@ -10,6 +10,7 @@ struct PrivacySettingsView: View {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(AppLockModel.graceSecondsKey) private var graceSeconds = 0
     @State private var authenticating = false
+    @State private var migratingStorage = false
     /// 设备是否设置了锁屏密码（从系统设置返回时刷新）
     @State private var canAuthenticate = AppLockModel.canAuthenticate
 
@@ -44,6 +45,21 @@ struct PrivacySettingsView: View {
                 Text(lockOn
                      ? "切换到其他应用时遮住画面，多任务界面中不显示内容。应用锁开启时始终启用。"
                      : "切换到其他应用时遮住画面，多任务界面中不显示内容。")
+            }
+
+            Section {
+                Toggle(isOn: hideDownloadsBinding) {
+                    Label("在“文件”中隐藏下载", systemImage: "lock.shield")
+                }
+                .disabled(migratingStorage)
+                if migratingStorage {
+                    HStack {
+                        ProgressView()
+                        Text("正在迁移下载文件…").foregroundStyle(.secondary)
+                    }
+                }
+            } footer: {
+                Text("将已下载的画廊保存在 App 私有目录中，“文件”App、系统搜索与 iCloud 备份中均不可见。需要归档或传给其他设备时，可在下载页直接导出 CBZ。")
             }
         }
         .navigationTitle("隐私与安全")
@@ -105,5 +121,36 @@ struct PrivacySettingsView: View {
         model.settings.enableFingerprint = enabled
         model.settingsDidChange()
         lock?.isEnabled = enabled
+    }
+
+    private var hideDownloadsBinding: Binding<Bool> {
+        Binding(
+            get: { model.isDownloadHidden },
+            set: { newValue in
+                guard newValue != model.isDownloadHidden, !migratingStorage else { return }
+                migratingStorage = true
+                Task {
+                    defer { migratingStorage = false }
+                    if model.setting(\.enableFingerprint) {
+                        let reason = newValue ? "将下载内容移至私有存储" : "在“文件”App 中显示下载内容"
+                        let auth = await AppLockModel.evaluate(reason: reason)
+                        if case let .failure(msg) = auth {
+                            if let msg { model.toast.show(msg, systemImage: "exclamationmark.circle") }
+                            return
+                        }
+                    }
+                    do {
+                        _ = try await model.setDownloadFilesHidden(newValue)
+                        Haptics.success()
+                        model.toast.show(
+                            newValue ? "已隐藏下载内容" : "下载内容已在“文件”App 中可见",
+                            systemImage: newValue ? "lock.shield" : "folder"
+                        )
+                    } catch {
+                        model.toast.error(error)
+                    }
+                }
+            }
+        )
     }
 }
