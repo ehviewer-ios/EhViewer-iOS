@@ -65,8 +65,13 @@ struct DownloadsTab: View {
                                  })
                 .environment(\.editMode, $editMode)
                 .confirmationDialog(deleteTitle, isPresented: deleteDialogBinding, titleVisibility: .visible) {
-                    Button("删除下载及文件", role: .destructive) { performDelete(deleteFiles: true) }
-                    Button("仅从列表中移除") { performDelete(deleteFiles: false) }
+                    if model.setting(\.removeImageFiles) {
+                        Button("删除下载及文件", role: .destructive) { performDelete(deleteFiles: true) }
+                        Button("仅从列表中移除") { performDelete(deleteFiles: false) }
+                    } else {
+                        Button("仅从列表中移除", role: .destructive) { performDelete(deleteFiles: false) }
+                        Button("同时删除图片文件", role: .destructive) { performDelete(deleteFiles: true) }
+                    }
                 } message: {
                     Text("删除文件会同时移除已下载的图片，无法恢复。")
                 }
@@ -161,7 +166,8 @@ struct DownloadsTab: View {
     }
 
     private var sizeRequestKey: String {
-        "\(showSize)-\(sortOrder.rawValue)-\(downloads.order.count)"
+        let finishedCount = downloads.allInfoList.reduce(0) { $0 + ($1.state == DownloadInfo.stateFinish ? 1 : 0) }
+        return "\(showSize)-\(sortOrder.rawValue)-\(downloads.order.count)-\(finishedCount)"
     }
 
     private func requestSizes() {
@@ -222,6 +228,7 @@ struct DownloadsTab: View {
             } actions: {
                 importMenu(label: Label("导入", systemImage: "square.and.arrow.down"))
                     .buttonStyle(.borderedProminent)
+                    .disabled(isImporting)
             }
         } else if !activeQuery.isEmpty {
             ContentUnavailableView {
@@ -446,7 +453,7 @@ struct DownloadsTab: View {
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         ToolbarItem(placement: .topBarLeading) {
-            if !items.isEmpty {
+            if isEditing || !items.isEmpty {
                 Button(isEditing ? "完成" : "选择") {
                     withAnimation {
                         if isEditing { exitEditing() } else { editMode = .active }
@@ -470,36 +477,38 @@ struct DownloadsTab: View {
         if isEditing {
             ToolbarItemGroup(placement: .bottomBar) {
                 let visible = items
-                let allSelected = !visible.isEmpty && selection.count == visible.count
+                let selected = visible.map(\.gid).filter { selection.contains($0) }
+                let allSelected = !visible.isEmpty && selected.count == visible.count
                 Button(allSelected ? "取消全选" : "全选") {
                     selection = allSelected ? [] : Set(visible.map(\.gid))
                 }
+                .disabled(visible.isEmpty)
                 Spacer()
                 Button {
-                    start(Array(selection))
+                    start(selected)
                     exitEditing()
                 } label: {
                     Label("开始", systemImage: "play")
                 }
-                .disabled(selection.isEmpty)
+                .disabled(selected.isEmpty)
                 Spacer()
                 Button {
-                    stop(Array(selection))
+                    stop(selected)
                     exitEditing()
                 } label: {
                     Label("暂停", systemImage: "pause")
                 }
-                .disabled(selection.isEmpty)
+                .disabled(selected.isEmpty)
                 Spacer()
-                moveLabelMenu(Array(selection))
-                    .disabled(selection.isEmpty)
+                moveLabelMenu(selected)
+                    .disabled(selected.isEmpty)
                 Spacer()
                 Button(role: .destructive) {
-                    pendingDelete = orderedSelection
+                    pendingDelete = selected
                 } label: {
                     Label("删除", systemImage: "trash")
                 }
-                .disabled(selection.isEmpty)
+                .disabled(selected.isEmpty)
             }
         }
     }

@@ -5,6 +5,7 @@ import EhSpider
 /// 下载标签管理：新增 / 重命名 / 删除 / 拖动排序。对应 Android `DownloadLabelsScene`
 struct DownloadLabelsView: View {
     @Environment(AppModel.self) private var model
+    @AppStorage("downloads_label_filter") private var labelFilterRaw = ""
 
     fileprivate enum EditorKind: Identifiable {
         case add
@@ -134,6 +135,9 @@ struct DownloadLabelsView: View {
         case let .rename(old):
             guard old != name else { return }
             downloads.renameLabel(from: old, to: name)
+            if labelFilterRaw == DownloadLabelFilter.label(old).storageValue {
+                labelFilterRaw = DownloadLabelFilter.label(name).storageValue
+            }
             let s = model.settings
             if s.defaultDownloadLabel == old { s.defaultDownloadLabel = name }
             if s.recentDownloadLabel == old { s.recentDownloadLabel = name }

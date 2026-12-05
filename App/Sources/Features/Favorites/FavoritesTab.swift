@@ -12,8 +12,8 @@ struct FavoritesTab: View {
 
     @State private var editMode: EditMode = .inactive
     @State private var selection = Set<Int64>()
-    @State private var searchText = ""
-    @State private var searchPresented = false
+    @State private var search = SubmittedSearchState()
+    @State private var committedLocalQuery = ""
     @State private var confirmDelete = false
     @State private var showJump = false
     @State private var showSignIn = false
@@ -26,18 +26,33 @@ struct FavoritesTab: View {
                 .toolbarTitleMenu { folderPicker }
                 .toolbar { toolbarContent }
                 .toolbar(isEditing ? .hidden : .automatic, for: .tabBar)
-                .listSearchable(text: $searchText, isPresented: $searchPresented,
-                                prompt: "搜索\(vm.name(of: vm.favCat))")
-                .onSubmit(of: .search) { vm.search(searchText) }
-                .onChange(of: searchText) { _, text in
-                    if vm.isLocal {
-                        vm.localFilter = text
-                    } else if text.isEmpty, vm.keyword != nil {
-                        vm.search(nil)
-                    }
-                }
+                .submittedSearch(search,
+                                 committed: { vm.isLocal ? committedLocalQuery : (vm.keyword ?? "") },
+                                 prompt: "搜索\(vm.name(of: vm.favCat))",
+                                 onSubmit: { text in
+                                     if vm.isLocal {
+                                         committedLocalQuery = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                                         vm.localFilter = committedLocalQuery
+                                     } else {
+                                         vm.search(text)
+                                     }
+                                 },
+                                 onClear: {
+                                     if vm.isLocal {
+                                         committedLocalQuery = ""
+                                         vm.localFilter = ""
+                                     } else {
+                                         vm.search(nil)
+                                     }
+                                 },
+                                 onEdit: { text in
+                                     if vm.isLocal { vm.localFilter = text }
+                                 },
+                                 onEndEditing: {
+                                     if vm.isLocal { vm.localFilter = committedLocalQuery }
+                                 })
                 .environment(\.editMode, $editMode)
-                .confirmationDialog("取消收藏 \(selection.count) 项？", isPresented: $confirmDelete,
+                .confirmationDialog("取消收藏 \(selectedItems.count) 项？", isPresented: $confirmDelete,
                                     titleVisibility: .visible) {
                     Button("取消收藏", role: .destructive) { modifySelected(.delete) }
                 } message: {
@@ -54,13 +69,14 @@ struct FavoritesTab: View {
         .navigate(appendingTo: $path)
         .task { vm.start(model) }
         .onChange(of: model.isSignedIn) { _, _ in
-            Task { await vm.refresh() }
+            vm.syncAccountState()
         }
         .onChange(of: model.site) { _, _ in
-            Task { await vm.refresh() }
+            vm.reloadForSiteChange()
         }
         .onChange(of: vm.favCat) { _, _ in
-            searchText = ""
+            committedLocalQuery = ""
+            search.isPresented = false
             exitEditing()
         }
     }
@@ -168,7 +184,9 @@ struct FavoritesTab: View {
         let items = vm.visibleItems
         return List(selection: Binding(get: { selection }, set: { if isEditing { selection = $0 } })) {
             header
+                .selectionDisabled()
             previousButton
+                .selectionDisabled()
             ForEach(Array(items.enumerated()), id: \.element.gid) { index, info in
                 NavigationLink(value: Route.gallery(info)) {
                     GalleryRow(info: info, thumbWidth: model.setting(\.detailSize) == .short ? 64 : 84) {
@@ -259,7 +277,6 @@ struct FavoritesTab: View {
                 }
                 Spacer()
                 ConditionBarButton(title: "清除") {
-                    searchText = ""
                     vm.search(nil)
                 }
                 .accessibilityLabel(Text("清除搜索"))
@@ -306,7 +323,7 @@ struct FavoritesTab: View {
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         ToolbarItem(placement: .topBarLeading) {
-            if canSelect {
+            if isEditing || canSelect {
                 Button(isEditing ? "完成" : "选择") {
                     withAnimation {
                         if isEditing { exitEditing() } else { editMode = .active }
@@ -322,32 +339,35 @@ struct FavoritesTab: View {
             }
             moreMenu
             if !isEditing {
-                ListSearchButton { searchPresented = true }
+                ListSearchButton { search.present() }
             }
         }
         if isEditing {
             ToolbarItemGroup(placement: .bottomBar) {
-                let allSelected = !vm.visibleItems.isEmpty && selection.count == vm.visibleItems.count
+                let visible = vm.visibleItems
+                let selected = selectedItems
+                let allSelected = !visible.isEmpty && selected.count == visible.count
                 Button(allSelected ? "取消全选" : "全选") {
-                    selection = allSelected ? [] : Set(vm.visibleItems.map(\.gid))
+                    selection = allSelected ? [] : Set(visible.map(\.gid))
                 }
+                .disabled(visible.isEmpty)
                 Spacer()
                 Button {
                     downloadSelected()
                 } label: {
                     Label("下载", systemImage: "arrow.down.circle")
                 }
-                .disabled(selection.isEmpty)
+                .disabled(selected.isEmpty)
                 Spacer()
                 moveMenu
-                    .disabled(selection.isEmpty || vm.isModifying)
+                    .disabled(selected.isEmpty || vm.isModifying)
                 Spacer()
                 Button(role: .destructive) {
                     confirmDelete = true
                 } label: {
                     Label("取消收藏", systemImage: "heart.slash")
                 }
-                .disabled(selection.isEmpty || vm.isModifying)
+                .disabled(selected.isEmpty || vm.isModifying)
             }
         }
     }
@@ -438,7 +458,7 @@ struct FavoritesTab: View {
         exitEditing()
         guard !targets.isEmpty else { return }
         let s = model.settings
-        let label = s.hasDefaultDownloadLabel ? s.defaultDownloadLabel : nil
+        let label = s.hasDefaultDownloadLabel ? s.defaultDownloadLabel : s.recentDownloadLabel
         for info in targets { model.downloads.startDownload(info, label: label) }
         if let label { s.recentDownloadLabel = label }
         Haptics.success()

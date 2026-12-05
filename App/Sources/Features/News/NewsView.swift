@@ -15,9 +15,18 @@ struct NewsView: View {
     @State private var loading = false
     @State private var safariTarget: NewsSafariTarget?
 
+    private var displayHTML: String? {
+        for raw in [news?.htmlData, news?.webData] {
+            if let s = raw, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return s
+            }
+        }
+        return nil
+    }
+
     var body: some View {
         Group {
-            if let html = news?.htmlData ?? news?.webData {
+            if let html = displayHTML {
                 NewsWebView(html: html, baseURL: URL(string: EhURL.news)) { url in
                     open(url)
                 }
@@ -58,11 +67,13 @@ struct NewsView: View {
     private func load() async {
         guard !loading else { return }
         loading = true
+        error = nil
         defer { loading = false }
         do {
             news = try await Task { try await model.api.getEhNews() }.value
             error = nil
         } catch {
+            if GalleryDetailModel.isCancellation(error) { return }
             if news == nil { self.error = error } else { model.toast.error(error) }
         }
     }
@@ -73,6 +84,15 @@ struct NewsView: View {
             navigate(.galleryToken(gid: gid, token: token))
         case let .galleryList(b)?:
             navigate(.list(b, title: nil))
+        case let .galleryPage(gid, pToken, page)?:
+            Task {
+                do {
+                    let token = try await model.api.getGalleryToken(gid: gid, gtoken: pToken, page: page)
+                    navigate(.galleryToken(gid: gid, token: token))
+                } catch {
+                    if !GalleryDetailModel.isCancellation(error) { model.toast.error(error) }
+                }
+            }
         default:
             if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
                 safariTarget = NewsSafariTarget(url: url)

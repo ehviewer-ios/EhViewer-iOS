@@ -15,6 +15,7 @@ final class DownloadTagIndex {
     /// 本次运行中已尝试补齐的画廊（失败的不重复请求）
     @ObservationIgnored private var attempted: Set<Int64> = []
     @ObservationIgnored private var backfillTask: Task<Void, Never>?
+    @ObservationIgnored private var needsRefreshAfterBackfill = false
     @ObservationIgnored private let database: EhDatabase
 
     struct Candidate: Sendable {
@@ -31,7 +32,14 @@ final class DownloadTagIndex {
 
     /// 读取下载画廊的标签，缺少的在后台通过 gdata 补齐。下载列表出现、下载项增减时调用
     func refresh(_ model: AppModel) {
-        let infos = model.downloads.allInfoList.filter { !DownloadDisplay.isLocal($0) && !($0.token ?? "").isEmpty }
+        let allInfos = model.downloads.allInfoList
+        let activeGids = Set(allInfos.map(\.gid))
+        let staleKeys = tagsByGid.keys.filter { !activeGids.contains($0) }
+        if !staleKeys.isEmpty {
+            for gid in staleKeys { tagsByGid.removeValue(forKey: gid) }
+            candidates = nil
+        }
+        let infos = allInfos.filter { !DownloadDisplay.isLocal($0) && !($0.token ?? "").isEmpty }
         let unknown = infos.map(\.gid).filter { tagsByGid[$0] == nil }
         if !unknown.isEmpty, let rows = try? database.galleryTags(gids: unknown), !rows.isEmpty {
             for row in rows { tagsByGid[row.gid] = row.namespacedTags }
@@ -57,13 +65,17 @@ final class DownloadTagIndex {
     }
 
     private func backfill(_ infos: [DownloadInfo], model: AppModel) {
-        guard backfillTask == nil, !infos.isEmpty else { return }
+        guard !infos.isEmpty else { return }
+        if backfillTask != nil {
+            needsRefreshAfterBackfill = true
+            return
+        }
         let targets = infos.map { GalleryInfo(gid: $0.gid, token: $0.token ?? "") }
         attempted.formUnion(targets.map(\.gid))
         let api = model.api
         let referer = model.site.referer
         let db = database
-        backfillTask = Task { [weak self] in
+        backfillTask = Task { [weak self, weak model] in
             var start = 0
             while start < targets.count, !Task.isCancelled {
                 let end = min(start + EhAPI.maxGdataRequestSize, targets.count)
@@ -77,7 +89,12 @@ final class DownloadTagIndex {
                 start = end
                 if start < targets.count { try? await Task.sleep(for: .milliseconds(500)) }
             }
-            self?.backfillTask = nil
+            guard let self else { return }
+            self.backfillTask = nil
+            if self.needsRefreshAfterBackfill, let model {
+                self.needsRefreshAfterBackfill = false
+                self.refresh(model)
+            }
         }
     }
 
@@ -116,10 +133,12 @@ final class DownloadTagIndex {
         for c in candidates {
             let prefix = TagTranslation.namespaceToPrefixMap[c.namespace] ?? ""
             let zh = translation?.getTranslation(prefix + c.name)
-            let nameHit = c.name.contains(k)
-            let zhHit = zh?.contains(keyword) ?? false
+            let lowerName = c.name.lowercased()
+            let lowerZh = zh?.lowercased()
+            let nameHit = lowerName.contains(k)
+            let zhHit = lowerZh?.contains(k) ?? false
             guard nameHit || zhHit else { continue }
-            let starts = c.name.hasPrefix(k) || (zh?.hasPrefix(keyword) ?? false)
+            let starts = lowerName.hasPrefix(k) || (lowerZh?.hasPrefix(k) ?? false)
             let s = DownloadTagSuggestion(tag: "\(c.namespace):\(c.name)", translation: zh,
                                           namespaceTranslation: translation?.getTranslation("n:" + c.namespace),
                                           count: c.count)
