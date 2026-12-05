@@ -33,9 +33,9 @@ struct WebSignInView: View {
             if progress < 1 {
                 ProgressView(value: progress).progressViewStyle(.linear)
             }
-            // 使用持久数据存储：通过人机验证得到的 cf_clearance 可供之后读取个人资料复用
-            EhWebView(url: WebViewSignIn.signInURL, persistent: true, progress: $progress,
-                      onCreate: { webView = $0 }) { webView in
+            // 使用持久数据存储：通过人机验证得到的 cf_clearance 可供之后读取个人资料复用；先等待可能正在进行的登出清理
+            EhWebView(url: WebViewSignIn.signInURL, persistent: true, beforeLoad: { await model.webSignOutTask?.value },
+                      progress: $progress, onCreate: { webView = $0 }) { webView in
                 canGoBack = webView.canGoBack
                 webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
                     Task { @MainActor in
@@ -70,9 +70,11 @@ struct WebSignInView: View {
 }
 
 extension WebSignInView {
-    /// 登录表单出现后自动填入账号密码并提交（Cloudflare 验证页上没有表单，验证通过后才会执行）
+    /// 登录表单出现后自动填入账号密码并提交（限定论坛域名，只提交一次）
     fileprivate func autofill(_ webView: WKWebView) {
-        guard let credentials, !submitted else { return }
+        guard let credentials, !submitted,
+              webView.url?.host?.lowercased() == "forums.e-hentai.org" else { return }
+        submitted = true
         func js(_ s: String) -> String {
             let data = (try? JSONSerialization.data(withJSONObject: [s])) ?? Data("[\"\"]".utf8)
             return String(decoding: data, as: UTF8.self) + "[0]"
@@ -91,7 +93,7 @@ extension WebSignInView {
         })()
         """
         webView.evaluateJavaScript(script) { result, _ in
-            if (result as? String) == "submitted" { submitted = true }
+            if (result as? String) != "submitted" { submitted = false }
         }
     }
 }
@@ -174,15 +176,19 @@ struct EhWebView: UIViewRepresentable {
     var persistent = false
     /// 加载前写入的 cookie
     var cookies: [HTTPCookie] = []
+    /// 加载前等待的前置异步操作（如登出清理）
+    var beforeLoad: (@MainActor () async -> Void)?
     @Binding var progress: Double
     var onCreate: (WKWebView) -> Void = { _ in }
     var onFinish: (WKWebView) -> Void
 
-    init(url: URL, persistent: Bool = false, cookies: [HTTPCookie] = [], progress: Binding<Double>,
+    init(url: URL, persistent: Bool = false, cookies: [HTTPCookie] = [],
+         beforeLoad: (@MainActor () async -> Void)? = nil, progress: Binding<Double>,
          onCreate: @escaping (WKWebView) -> Void = { _ in }, onFinish: @escaping (WKWebView) -> Void) {
         self.url = url
         self.persistent = persistent
         self.cookies = cookies
+        self.beforeLoad = beforeLoad
         _progress = progress
         self.onCreate = onCreate
         self.onFinish = onFinish
@@ -200,12 +206,15 @@ struct EhWebView: UIViewRepresentable {
         context.coordinator.observe(webView)
         let store = config.websiteDataStore.httpCookieStore
         let cookies = cookies
+        let beforeLoad = beforeLoad
         let url = url
+        let onCreate = onCreate
         Task { @MainActor in
+            onCreate(webView)
+            await beforeLoad?()
             for c in cookies { await store.setCookie(c) }
             webView.load(URLRequest(url: url))
         }
-        onCreate(webView)
         return webView
     }
 

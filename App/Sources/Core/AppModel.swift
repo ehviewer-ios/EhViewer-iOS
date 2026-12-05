@@ -19,6 +19,8 @@ final class AppModel {
     let api: EhAPI
     let filter: EhFilter
     let tagUpdater: TagTranslationUpdater
+    /// 共享阅读图片磁盘缓存（全局单实例，避免改设置时主线程重复扫盘与并发淘汰失步）
+    let imageCache: ImageDiskCache?
     /// 阅读加载器注册表（在线阅读与下载共享）
     let loaderRegistry: GalleryLoaderRegistry
     let downloads: DownloadManager
@@ -40,6 +42,10 @@ final class AppModel {
     private(set) var startupError: String?
     /// 当前要展示的阅读器
     var readerRequest: ReaderRequest?
+    /// 锁屏状态下收到的外部链接，解锁后处理
+    @ObservationIgnored var pendingOpenURL: URL?
+    /// 登出后正在进行的 WebView Cookie 清理任务（网页登录前等待其完成，避免串回旧号）
+    @ObservationIgnored var webSignOutTask: Task<Void, Never>?
 
     var site: EhSite {
         get { _ = settingsRevision; return settings.gallerySite }
@@ -66,6 +72,7 @@ final class AppModel {
             db = try! EhDatabase.inMemory()
         }
         database = db
+        db.maxHistoryCount = settings.historyInfoSize
         filter = (try? EhFilter(database: db)) ?? { try! EhFilter(database: EhDatabase.inMemory()) }()
 
         let cookieFile = dirs.applicationSupport.appendingPathComponent("cookies.json")
@@ -78,10 +85,22 @@ final class AppModel {
         let cookieRef = cookieStore
         let filterRef = filter
         let dbRef = db
+        let dirsRef = dirs
+        let toastRef = toast
         let hooks = EhAPIHooks(
             galleryFilter: filterRef,
             isLocalFavorite: { gid in (try? dbRef.containLocalFavorites(gid: gid)) ?? false },
-            isBlacklisted: { user in filterRef.isBlacklisted(user) }
+            isBlacklisted: { user in filterRef.isBlacklisted(user) },
+            onEventPane: { html in
+                guard settingsRef.showEhEvents else { return }
+                let text = Self.plainEventText(from: html)
+                guard !text.isEmpty else { return }
+                Task { @MainActor in toastRef.show(text, systemImage: "sparkles") }
+            },
+            onParseError: { _, body in
+                guard settingsRef.saveParseErrorBody, !body.isEmpty else { return }
+                _ = dirsRef.saveParseErrorBody(body)
+            }
         )
         api = EhAPI(client: http, hooks: hooks, environment: {
             EhAPIEnvironment(
@@ -96,7 +115,12 @@ final class AppModel {
         let tagDir = dirs.filesDir("tag-translations") ?? dirs.applicationSupport
         tagUpdater = TagTranslationUpdater(client: http, directory: tagDir)
 
-        let spiderEnv = Self.spiderEnvironment(settings: settings, directories: dirs, database: db, http: http)
+        let sharedImageCache = dirs.imageCacheDir.map {
+            ImageDiskCache(directory: $0, readCacheSizeMB: settingsRef.readCacheSize, deferScan: true)
+        }
+        imageCache = sharedImageCache
+        let spiderEnv = Self.spiderEnvironment(settings: settings, directories: dirs, database: db,
+                                               http: http, imageCache: sharedImageCache)
         let registry = GalleryLoaderRegistry(environment: spiderEnv)
         loaderRegistry = registry
         let manager = DownloadManager(database: db, registry: registry, location: spiderEnv.location,
@@ -106,7 +130,7 @@ final class AppModel {
         downloadTags = DownloadTagIndex(database: db)
         let tempDir = dirs.tempDir ?? FileManager.default.temporaryDirectory
         archiver = ArchiverDownloader(
-            provider: DefaultArchiveProvider(client: http, site: settings.gallerySite),
+            provider: DefaultArchiveProvider(client: http, siteProvider: { settingsRef.gallerySite }),
             directory: dirs.archiverDir ?? tempDir,
             completion: { zip, info, _ in
                 _ = try await manager.importDownloadedArchive(zip: zip, galleryInfo: info, tempDirectory: tempDir)
@@ -118,16 +142,28 @@ final class AppModel {
         avatarURL = settings.avatar
         self.startupError = startupError
 
-        Task { await self.loadTagTranslation() }
+        Task { _ = await self.loadTagTranslation() }
         Task { await self.archiver.resumePending() }
+        Task.detached(priority: .utility) {
+            sharedImageCache?.scan()
+            dirsRef.deleteOldParseErrorFiles()
+        }
+    }
+
+    /// 剥离站点活动 HTML（#eventpane）中的标签，取简洁提示文案
+    private nonisolated static func plainEventText(from html: String) -> String {
+        html.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func spiderEnvironment(settings: EhSettings, directories: AppDirectories, database: EhDatabase,
-                                  http: EhHTTPClient) -> SpiderEnvironment {
+                                  http: EhHTTPClient, imageCache: ImageDiskCache?) -> SpiderEnvironment {
         var env = SpiderEnvironment(
             site: settings.gallerySite,
             provider: DefaultGalleryPageProvider(client: http, site: settings.gallerySite, fixThumbUrl: settings.fixThumbUrl),
-            directories: directories, database: database, downloadRoot: nil, settings: settings
+            directories: directories, database: database, downloadRoot: nil, settings: settings,
+            imageCache: imageCache
         )
         // 页失败原因、限流暂停、补下轮次写入下载日志
         env.diagnostics = { DownloadLog.write($0) }
@@ -153,14 +189,23 @@ final class AppModel {
     /// 设置改变后调用；`network` 为 true 时重建网络配置
     func settingsDidChange(network: Bool = false) {
         settingsRevision &+= 1
+        database.maxHistoryCount = settings.historyInfoSize
+        downloads.downloadOrderAsc = settings.downloadOrderAsc
+        downloads.location.preferJapaneseTitle = settings.showJpnTitle
+        if let cache = imageCache {
+            let newLimit = ImageDiskCache.bytes(forMB: settings.readCacheSize)
+            if cache.limit != newLimit {
+                Task.detached(priority: .utility) { cache.limit = newLimit }
+            }
+        }
         if network {
             let config = Self.networkConfig(from: settings)
             Task { await http.updateConfig(config) }
         }
-        // 站点、线程数、预加载等变化需要更新加载器环境（对之后新建的加载器生效）
-        let env = Self.spiderEnvironment(settings: settings, directories: directories, database: database, http: http)
+        // 站点、线程数、预加载等变化需要更新加载器环境（复用同一 imageCache，不触发扫盘）
+        let env = Self.spiderEnvironment(settings: settings, directories: directories, database: database,
+                                         http: http, imageCache: imageCache)
         Task { await loaderRegistry.updateEnvironment { $0 = env } }
-        downloads.downloadOrderAsc = settings.downloadOrderAsc
     }
 
     /// 为 EhSettings 的属性生成 SwiftUI Binding
@@ -185,8 +230,9 @@ final class AppModel {
         settingsDidChange()
     }
 
-    /// 登录后获取昵称与头像
-    func fetchProfile() async {
+    /// 登录后获取昵称与头像；成功更新时返回 true
+    @discardableResult
+    func fetchProfile() async -> Bool {
         var profile = try? await api.getProfile()
         if profile?.displayName?.isEmpty ?? true {
             // 论坛开启 Cloudflare 人机验证时普通请求会被拦截，改用 WebView 读取（对应 Android GetProfileScene）
@@ -194,35 +240,44 @@ final class AppModel {
                 profile = web
             }
         }
-        guard let profile, let name = profile.displayName, !name.isEmpty else { return }
+        guard let profile, let name = profile.displayName, !name.isEmpty else { return false }
         displayName = name
         settings.displayName = name
-        if let avatar = profile.avatar {
+        if let avatar = profile.avatar, !avatar.isEmpty {
             avatarURL = avatar
             settings.avatar = avatar
         }
+        return true
     }
 
     func signOut() {
         cookieStore.signOut()
-        Task { await WebSiteData.clearEhCookies() }
+        webSignOutTask = Task { await WebSiteData.clearEhCookies() }
         settings.displayName = nil
         settings.avatar = nil
         settings.needSignIn = true
+        settings.favCat = (0..<10).map { "Favorites \($0)" }
+        settings.favCount = Array(repeating: 0, count: 10)
+        settings.favCloudCount = 0
         displayName = nil
         avatarURL = nil
+        if settings.gallerySite == .ex {
+            settings.gallerySite = .e
+        }
         refreshSignInState()
     }
 
     // MARK: 标签翻译
 
-    func loadTagTranslation() async {
+    @discardableResult
+    func loadTagTranslation() async -> Bool {
         if let t = await tagUpdater.instance() {
             tagTranslation = t
         }
         if let t = await tagUpdater.update() {
             tagTranslation = t
         }
+        return await tagUpdater.lastUpdateSucceeded
     }
 
     /// 根据设置返回 tag 的显示文本

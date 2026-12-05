@@ -75,15 +75,10 @@ struct AccountView: View {
         refreshing = true
         Task {
             defer { refreshing = false }
-            do {
-                let profile = try await model.api.getProfile()
-                model.displayName = profile.displayName
-                model.avatarURL = profile.avatar
-                model.settings.displayName = profile.displayName
-                model.settings.avatar = profile.avatar
+            if await model.fetchProfile() {
                 model.toast.show("资料已更新", systemImage: "checkmark.circle")
-            } catch {
-                model.toast.error(error)
+            } else {
+                model.toast.show("刷新资料失败，请稍后重试", systemImage: "exclamationmark.circle")
             }
         }
     }

@@ -51,11 +51,9 @@ enum CustomHostsStore {
         return out
     }
 
-    /// 把当前列表应用到网络层（Core 接入 userHosts 前的临时做法）
+    /// 把当前列表应用到网络层并刷新界面计数
     @MainActor
     static func apply(to model: AppModel) {
-        let table = Self.table
-        let http = model.http
-        Task { await http.updateConfig { $0.userHosts = table } }
+        model.settingsDidChange(network: true)
     }
 }

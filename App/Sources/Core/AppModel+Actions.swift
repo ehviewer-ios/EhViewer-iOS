@@ -1,6 +1,37 @@
 import SwiftUI
+import Network
 import EhCore
 import EhSpider
+
+/// 轻量网络状态监测（仅用于「移动网络流量提醒」）
+final class CellularPathObserver: @unchecked Sendable {
+    static let shared = CellularPathObserver()
+    private let monitor = NWPathMonitor()
+    private let lock = NSLock()
+    private var _isCellular = false
+    private var _warnedThisSession = false
+
+    private init() {
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let cellular = path.status == .satisfied && path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi)
+            self.lock.withLock {
+                if !cellular { self._warnedThisSession = false }
+                self._isCellular = cellular
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "EhViewer.CellularObserver", qos: .utility))
+    }
+
+    /// 处于蜂窝网络且本次蜂窝会话尚未提醒过时返回 true
+    func consumeWarningIfNeeded() -> Bool {
+        lock.withLock {
+            guard _isCellular, !_warnedThisSession else { return false }
+            _warnedThisSession = true
+            return true
+        }
+    }
+}
 
 /// 打开阅读器的请求
 struct ReaderRequest: Identifiable, Hashable {
@@ -23,6 +54,10 @@ struct ReaderRequest: Identifiable, Hashable {
 extension AppModel {
     /// 打开阅读器（由 RootView 以 fullScreenCover 展示）
     func openReader(_ request: ReaderRequest) {
+        if case let .gallery(info) = request.source,
+           downloads.downloadState(info.gid) != DownloadInfo.stateFinish {
+            warnCellularIfNeeded()
+        }
         readerRequest = request
     }
 
@@ -30,20 +65,29 @@ extension AppModel {
         openReader(ReaderRequest(source: .gallery(info), startPage: page))
     }
 
-    /// 开始下载画廊。label 为 nil 时：若设置了默认标签则用它，否则用最近使用的标签
+    /// 开始下载画廊。label 为 nil 时：若设置了默认标签则用它，否则沿用最近使用的标签（若仍存在）
     func startDownload(_ info: GalleryInfo, label: String? = nil) {
         let resolved: String?
         if let label {
             resolved = label
         } else if settings.hasDefaultDownloadLabel {
             resolved = settings.defaultDownloadLabel
+        } else if let recent = settings.recentDownloadLabel, downloads.containLabel(recent) {
+            resolved = recent
         } else {
             resolved = nil
         }
         downloads.startDownload(info, label: resolved)
         if let resolved { settings.recentDownloadLabel = resolved }
         Haptics.success()
+        warnCellularIfNeeded()
         DownloadNotifier.shared.requestAuthorizationIfNeeded()
+    }
+
+    /// 开启「移动网络流量提醒」且处于蜂窝网络时给出一次轻提示
+    func warnCellularIfNeeded() {
+        guard settings.cellularNetworkWarning, CellularPathObserver.shared.consumeWarningIfNeeded() else { return }
+        toast.show("当前使用移动网络，注意流量消耗", systemImage: "antenna.radiowaves.left.and.right")
     }
 
     /// 画廊在下载列表中的状态（DownloadInfo.STATE_*）；nil 表示未下载
@@ -55,7 +99,9 @@ extension AppModel {
     func startArchiveDownload(_ info: GalleryInfo, url: String) {
         Task {
             DownloadNotifier.shared.requestAuthorizationIfNeeded()
+            warnCellularIfNeeded()
             _ = await archiver.start(info, url: url)
+            BackgroundDownloads.archiveStarted()
             toast.show("开始下载归档：\(title(of: info))", systemImage: "archivebox")
         }
     }

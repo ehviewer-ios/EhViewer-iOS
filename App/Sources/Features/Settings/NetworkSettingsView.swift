@@ -23,6 +23,7 @@ struct NetworkSettingsView: View {
                 NavigationLink {
                     CustomHostsView()
                 } label: {
+                    let _ = model.settingsRevision
                     LabeledContent("自定义 hosts") { Text("\(CustomHostsStore.load().count) 条") }
                 }
                 Toggle("DNS over HTTPS", isOn: networkBinding(\.doH))
@@ -45,13 +46,9 @@ struct NetworkSettingsView: View {
         }
     }
 
-    /// 网络相关设置：保存后重建网络配置，并重新应用自定义 hosts
+    /// 网络相关设置：保存后重建网络配置（已包含自定义 hosts）
     private func networkBinding<T>(_ keyPath: ReferenceWritableKeyPath<EhSettings, T>) -> Binding<T> {
-        let b = model.binding(keyPath, network: true)
-        return Binding(get: { b.wrappedValue }, set: {
-            b.wrappedValue = $0
-            CustomHostsStore.apply(to: model)
-        })
+        model.binding(keyPath, network: true)
     }
 
     // MARK: 代理
@@ -99,7 +96,6 @@ struct NetworkSettingsView: View {
         model.settings.proxyIp = host.isEmpty ? nil : host
         model.settings.proxyPort = port
         model.settingsDidChange(network: true)
-        CustomHostsStore.apply(to: model)
         model.toast.show("代理设置已保存", systemImage: "checkmark.circle")
     }
 }

@@ -50,19 +50,34 @@ enum BackgroundDownloads {
         return false
     }
 
-    /// 下载从无到有时（开始下载、恢复下载）申请持续处理任务
+    /// 下载从无到有时（开始下载、恢复下载）申请持续处理任务；全部结束后清理尚未启动的挂起请求
     private static func observeDownloads() {
         guard let model else { return }
         withObservationTracking {
             _ = model.downloads.hasActiveDownloads
         } onChange: {
             Task { @MainActor in
-                if model.downloads.hasActiveDownloads, UIApplication.shared.applicationState == .active {
-                    requestContinuedProcessing(reason: "downloads")
+                let hasGallery = model.downloads.hasActiveDownloads
+                let hasArchives = !(await model.archiver.activeGids).isEmpty
+                if hasGallery || hasArchives {
+                    if UIApplication.shared.applicationState == .active {
+                        requestContinuedProcessing(reason: "downloads")
+                    }
+                } else {
+                    endBackgroundTask()
+                    if #available(iOS 26, *) {
+                        ContinuedDownloadSession.cancelPendingIfIdle()
+                    }
                 }
                 observeDownloads()
             }
         }
+    }
+
+    /// 开始归档下载时补交持续处理任务
+    static func archiveStarted() {
+        guard UIApplication.shared.applicationState == .active else { return }
+        requestContinuedProcessing(reason: "archiver")
     }
 
     /// 即将离开 App（scenePhase 变为 inactive）：还有下载而没有任务时补交
@@ -73,32 +88,42 @@ enum BackgroundDownloads {
     private static func requestContinuedProcessing(reason: String) {
         guard isContinuedEnabled, let model else { return }
         if #available(iOS 26, *) {
-            ContinuedDownloadSession.submitIfNeeded(model: model, reason: reason)
+            Task { @MainActor in
+                let hasArchives = !(await model.archiver.activeGids).isEmpty
+                ContinuedDownloadSession.submitIfNeeded(model: model, hasArchives: hasArchives, reason: reason)
+            }
         }
     }
 
-    /// 设置关闭时结束正在运行的任务
+    /// 设置关闭时结束正在运行的任务并取消尚未拉起的挂起请求
     static func stopContinuedProcessing() {
-        if #available(iOS 26, *) { ContinuedDownloadSession.current?.stop() }
+        if #available(iOS 26, *) {
+            ContinuedDownloadSession.cancelPendingIfIdle(force: true)
+            ContinuedDownloadSession.current?.stop()
+        }
     }
 
     // MARK: 前后台
 
     static func didEnterBackground() {
         guard let model else { return }
-        let needsTime = model.downloads.enterBackground()
-        log("进入后台：\(needsTime ? "有下载" : "无下载")\(isContinuedRunning ? "，持续处理任务运行中" : "")")
-        guard needsTime, backgroundTask == .invalid, !isContinuedRunning else { return }
-        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "download") {
-            // 期间持续处理任务开始运行了：不暂停
-            if isContinuedRunning {
+        let needsGalleryTime = model.downloads.enterBackground()
+        Task { @MainActor in
+            let needsArchiveTime = !(await model.archiver.activeGids).isEmpty
+            let needsTime = needsGalleryTime || needsArchiveTime
+            log("进入后台：\(needsTime ? "有下载" : "无下载")\(isContinuedRunning ? "，持续处理任务运行中" : "")")
+            guard needsTime, backgroundTask == .invalid, !isContinuedRunning else { return }
+            backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "download") {
+                // 期间持续处理任务开始运行了：不暂停
+                if isContinuedRunning {
+                    endBackgroundTask()
+                    return
+                }
+                log("后台时间耗尽，暂停下载并登记后台处理任务")
+                model.downloads.backgroundTimeWillExpire()
+                schedule()
                 endBackgroundTask()
-                return
             }
-            log("后台时间耗尽，暂停下载并登记后台处理任务")
-            model.downloads.backgroundTimeWillExpire()
-            schedule()
-            endBackgroundTask()
         }
     }
 
@@ -125,6 +150,12 @@ enum BackgroundDownloads {
         guard let model else { task.setTaskCompleted(success: false); return }
         let downloads = model.downloads
         log("后台处理任务开始")
+        var completed = false
+        func finishOnce(success: Bool) {
+            guard !completed else { return }
+            completed = true
+            task.setTaskCompleted(success: success)
+        }
         // 以“前台”语义恢复队列，期间每隔几秒检查是否下载完
         downloads.enterForeground()
         let watcher = Task { @MainActor in
@@ -133,7 +164,7 @@ enum BackgroundDownloads {
             }
             if !Task.isCancelled {
                 log("后台处理任务完成")
-                task.setTaskCompleted(success: true)
+                finishOnce(success: true)
             }
         }
         task.expirationHandler = {
@@ -142,7 +173,7 @@ enum BackgroundDownloads {
                 log("后台处理任务到期")
                 downloads.backgroundTimeWillExpire()
                 if downloads.hasActiveDownloads || !downloads.waitList.isEmpty { schedule() }
-                task.setTaskCompleted(success: false)
+                finishOnce(success: false)
             }
         }
     }
@@ -177,8 +208,17 @@ final class ContinuedDownloadSession {
         self.model = model
     }
 
-    static func submitIfNeeded(model: AppModel, reason: String) {
-        guard current == nil, pendingIdentifier == nil, model.downloads.hasActiveDownloads else { return }
+    static func cancelPendingIfIdle(force: Bool = false) {
+        guard let id = pendingIdentifier else { return }
+        if force || current == nil {
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: id)
+            pendingIdentifier = nil
+        }
+    }
+
+    static func submitIfNeeded(model: AppModel, hasArchives: Bool = false, reason: String) {
+        guard current == nil, pendingIdentifier == nil,
+              model.downloads.hasActiveDownloads || hasArchives else { return }
         guard UIApplication.shared.applicationState != .background else { return }
         // 每次提交使用新的标识（同一标识只能注册一次）
         let identifier = "\(BackgroundDownloads.continuedIdentifierPrefix).\(UUID().uuidString)"
@@ -195,7 +235,7 @@ final class ContinuedDownloadSession {
             BackgroundDownloads.log("持续处理任务：注册失败（Info.plist 未声明标识）")
             return
         }
-        let (title, subtitle) = describe(model)
+        let (title, subtitle) = describe(model, archives: hasArchives ? 1 : 0)
         let request = BGContinuedProcessingTaskRequest(identifier: identifier, title: title, subtitle: subtitle)
         request.strategy = .queue
         do {

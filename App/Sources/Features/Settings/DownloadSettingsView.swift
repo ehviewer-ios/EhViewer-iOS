@@ -18,8 +18,6 @@ struct DownloadSettingsView: View {
             Section("下载") {
                 SettingsPicker("同时下载的图片数", selection: model.binding(\.multiThreadDownload),
                                options: EhSettings.multiThreadDownloadOptions) { "\($0)" }
-                SettingsPicker("图片分辨率", selection: model.binding(\.imageResolution),
-                               options: EhSettings.ImageResolution.options) { $0.title }
                 Toggle("下载原图", isOn: model.binding(\.downloadOriginImage))
                 SettingsPicker("超时", selection: model.binding(\.downloadTimeout),
                                options: EhSettings.downloadTimeoutOptions, style: .navigationLink) { $0 == 0 ? "默认" : "\($0) 秒" }
@@ -117,7 +115,7 @@ struct DownloadSettingsView: View {
             }
         )
         Picker("默认下载标签", selection: binding) {
-            Text("每次询问").tag(LabelChoice.ask)
+            Text("使用上次的标签").tag(LabelChoice.ask)
             Text("默认").tag(LabelChoice.none)
             ForEach(labels, id: \.self) { Text($0).tag(LabelChoice.label($0)) }
         }

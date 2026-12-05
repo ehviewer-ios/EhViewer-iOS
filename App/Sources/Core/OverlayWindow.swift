@@ -9,6 +9,7 @@ import UIKit
 @MainActor
 final class OverlayWindowController {
     private static var windows: [ObjectIdentifier: UIWindow] = [:]
+    private static var disconnectObservers: [ObjectIdentifier: NSObjectProtocol] = [:]
 
     static func install(in scene: UIWindowScene, model: AppModel) {
         let key = ObjectIdentifier(scene)
@@ -20,12 +21,25 @@ final class OverlayWindowController {
         let activity = SceneActivity(scene: scene)
         let root = OverlayRoot(model: model, lock: model.lock, toast: model.toast, activity: activity) { [weak window] interactive in
             window?.isUserInteractionEnabled = interactive
+            if interactive {
+                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            }
         }
         let host = UIHostingController(rootView: root)
         host.view.backgroundColor = .clear
         window.rootViewController = host
         window.isHidden = false
         windows[key] = window
+        disconnectObservers[key] = NotificationCenter.default.addObserver(
+            forName: UIScene.didDisconnectNotification, object: scene, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                windows.removeValue(forKey: key)?.isHidden = true
+                if let obs = disconnectObservers.removeValue(forKey: key) {
+                    NotificationCenter.default.removeObserver(obs)
+                }
+            }
+        }
     }
 }
 
@@ -72,6 +86,10 @@ final class SceneActivity {
         on(UIScene.didEnterBackgroundNotification) { $0.phase = .background }
         on(UIScene.willEnterForegroundNotification) { $0.phase = .inactive }
     }
+
+    deinit {
+        for obs in observers { NotificationCenter.default.removeObserver(obs) }
+    }
 }
 
 private struct OverlayRoot: View {
@@ -90,19 +108,29 @@ private struct OverlayRoot: View {
 
     var body: some View {
         ZStack {
-            if shieldVisible && !lock.isLocked {
-                PrivacyShieldView().transition(.opacity)
+            // 锁屏与隐私遮罩叠加保持不透明，避免进入后台切换锁屏时交叉淡出透出底层内容
+            if shieldVisible {
+                PrivacyShieldView()
             }
             if lock.isLocked {
                 LockScreenView(lock: lock).transition(.opacity)
             }
-            ToastView(center: toast)
+            // 未解锁时不展示 Toast，避免在锁屏顶部泄露后台下载画廊标题
+            if !lock.isLocked {
+                ToastView(center: toast)
+            }
         }
         .preferredColorScheme(model.preferredColorScheme)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: lock.isLocked)
+        .animation(reduceMotion || shieldVisible ? nil : .easeInOut(duration: 0.2), value: lock.isLocked)
         .onChange(of: interactive, initial: true) { _, v in setInteractive(v) }
         .onAppear { lock.isEnabled = lockEnabled }
         .onChange(of: lockEnabled) { _, v in lock.isEnabled = v }
+        .onChange(of: lock.isLocked) { _, locked in
+            if !locked, let pending = model.pendingOpenURL {
+                model.pendingOpenURL = nil
+                model.handleOpenURL(pending)
+            }
+        }
         .onChange(of: activity.phase) { _, phase in
             switch phase {
             case .background:

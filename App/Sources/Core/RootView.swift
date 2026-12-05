@@ -6,6 +6,7 @@ struct RootView: View {
     @Environment(AppModel.self) private var model
     // 调试：启动参数 -EHInitialTab favorites|downloads|history|me
     @State private var debugWebSignIn = false
+    @State private var startupAlertDismissed = false
     @State private var tab: AppTab = AppTab(debugName: UserDefaults.standard.string(forKey: "EHInitialTab")) ?? .browse
 
     enum AppTab: Hashable {
@@ -75,6 +76,14 @@ struct RootView: View {
             ReaderView(request: request)
                 .environment(model)
                 .environment(model.lock)
+        }
+        .alert("数据初始化异常", isPresented: Binding(
+            get: { model.startupError != nil && !startupAlertDismissed },
+            set: { if !$0 { startupAlertDismissed = true } }
+        )) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text((model.startupError ?? "") + "\n当前使用临时内存数据库，重启后本次改动不会保留。")
         }
     }
 
