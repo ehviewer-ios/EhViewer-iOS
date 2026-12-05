@@ -93,8 +93,10 @@ final class DownloadNotifier {
         case .progress:
             break
         case let .imported(gid, _):
-            if !isActive {
-                let name = model?.downloads.downloadInfo(gid).map(title) ?? "画廊 \(gid)"
+            let name = model?.downloads.downloadInfo(gid).map(title) ?? "画廊 \(gid)"
+            if isActive {
+                model?.toast.show("归档已导入：\(name)", systemImage: "archivebox")
+            } else {
                 post(id: "archive-\(gid)", title: "归档下载完成", body: name)
             }
         case let .failure(gid, _, error):

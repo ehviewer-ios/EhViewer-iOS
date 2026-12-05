@@ -97,12 +97,14 @@ struct TopListView: View {
     private func load() async {
         guard !loading else { return }
         loading = true
+        error = nil
         defer { loading = false }
         do {
             let d = try await Task { try await model.api.getTopList(url: EhURL.topList) }.value
             detail = d
             error = nil
         } catch {
+            if GalleryDetailModel.isCancellation(error) { return }
             if detail == nil { self.error = error } else { model.toast.error(error) }
         }
     }

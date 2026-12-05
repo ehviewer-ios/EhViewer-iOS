@@ -53,6 +53,7 @@ final class FavoritesModel {
 
     @ObservationIgnored private var app: AppModel?
     @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var isRefreshing = false
     @ObservationIgnored private var loadingMore = false
     @ObservationIgnored private var started = false
     @ObservationIgnored private var gids: Set<Int64> = []
@@ -157,6 +158,30 @@ final class FavoritesModel {
         await runDetached { await self.loadFirst(url: nil, page: 0) }
     }
 
+    /// 登录态变化：退出登录时清掉旧账号的收藏夹名、计数与分页游标，重新登录时拉取
+    func syncAccountState() {
+        guard let app else { return }
+        if !app.isSignedIn {
+            catNames = app.settings.favCat
+            counts = app.settings.favCount
+            keyword = nil
+            favOrder = nil
+            resetContent()
+            lastError = EhError.notSignedIn
+            phase = .failed
+        } else if !isLocal {
+            resetContent()
+            Task { await refresh() }
+        }
+    }
+
+    /// 切换站点：清除旧站点条目与游标再重新加载
+    func reloadForSiteChange() {
+        guard !isLocal else { return }
+        resetContent()
+        Task { await refresh() }
+    }
+
     /// 修改排序：收藏时间（"f"）/ 发布时间（"p"）。对应 `FavoriteListSortDialog`（`inline_set=fs_f|fs_p`）
     func setOrder(_ order: String) {
         guard let app, !isLocal, order != favOrder else { return }
@@ -184,7 +209,7 @@ final class FavoritesModel {
     }
 
     func loadMore() {
-        guard !isLocal, phase == .loaded, !loadingMore, hasMore else { return }
+        guard !isLocal, phase == .loaded, !isRefreshing, !loadingMore, hasMore else { return }
         if case .failed = footer { return }
         loadingMore = true
         footer = .loading
@@ -198,7 +223,7 @@ final class FavoritesModel {
     }
 
     func loadPrevious() {
-        guard let app, !isLocal, phase == .loaded, !isLoadingPrevious, canLoadPrevious else { return }
+        guard let app, !isLocal, phase == .loaded, !isRefreshing, !isLoadingPrevious, canLoadPrevious else { return }
         isLoadingPrevious = true
         let gen = generation
         Task {
@@ -227,6 +252,13 @@ final class FavoritesModel {
     /// 长按菜单改变了收藏状态
     func favoriteChanged(gid: Int64, slot: Int, name: String?) {
         guard !isLocal, let i = items.firstIndex(where: { $0.gid == gid }) else { return }
+        let oldSlot = items[i].favoriteSlot
+        if oldSlot != slot {
+            if (0...9).contains(oldSlot) { counts[oldSlot] = max(0, counts[oldSlot] - 1) }
+            if (0...9).contains(slot) { counts[slot] += 1 }
+            app?.settings.favCount = counts
+            app?.settings.favCloudCount = cloudCount
+        }
         // 不再属于当前收藏夹：移出列表
         if slot < 0 || (favCat >= 0 && slot != favCat) {
             items.remove(at: i)
@@ -270,14 +302,23 @@ final class FavoritesModel {
                 result = try await app.api.modifyFavorites(url: url, gids: ids, dstCat: -1)
                 Haptics.success() // 条目从列表消失，无需提示
             case .local:
+                let newLocalIds = ids.filter { !((try? app.database.containLocalFavorites(gid: $0)) ?? false) }
                 try app.database.putLocalFavorites(targets)
-                result = try await app.api.modifyFavorites(url: url, gids: ids, dstCat: -1)
+                do {
+                    result = try await app.api.modifyFavorites(url: url, gids: ids, dstCat: -1)
+                } catch {
+                    if !newLocalIds.isEmpty { try? app.database.removeLocalFavorites(gids: newLocalIds) }
+                    throw error
+                }
                 app.toast.show("已移动到本地收藏", systemImage: "iphone")
             case let .cloud(n):
                 result = try await app.api.modifyFavorites(url: url, gids: ids, dstCat: n)
                 app.toast.show("已移动到 \(name(of: n))", systemImage: "folder")
             }
             generation += 1
+            isRefreshing = false
+            loadingMore = false
+            isLoadingPrevious = false
             apply(result, kind: .replace, page: 0)
         } catch {
             guard !(error is CancellationError) else { return }
@@ -325,9 +366,12 @@ final class FavoritesModel {
         phase = .idle
         footer = .idle
         resultCount = nil
+        isRefreshing = false
         loadingMore = false
         isLoadingPrevious = false
         pages = 0
+        firstPage = 0
+        lastPage = 0
         firstHrefs = ListPageHrefs()
         lastHrefs = ListPageHrefs()
     }
@@ -341,10 +385,25 @@ final class FavoritesModel {
         guard let app, !isLocal else { return }
         generation += 1
         let gen = generation
+        isRefreshing = true
         loadingMore = false
+        isLoadingPrevious = false
         guard app.isSignedIn else {
             // 未登录：不请求，界面显示登录提示
+            isRefreshing = false
             items = []
+            gids = []
+            keyword = nil
+            resultCount = nil
+            favOrder = nil
+            pages = 0
+            firstPage = 0
+            lastPage = 0
+            firstHrefs = ListPageHrefs()
+            lastHrefs = ListPageHrefs()
+            footer = .idle
+            catNames = app.settings.favCat
+            counts = app.settings.favCount
             lastError = EhError.notSignedIn
             phase = .failed
             return
@@ -353,9 +412,12 @@ final class FavoritesModel {
         do {
             let r = try await app.api.getFavorites(url: url ?? builder.build(site: app.site))
             guard gen == generation else { return }
+            isRefreshing = false
             apply(r, kind: .replace, page: page)
         } catch {
-            guard gen == generation, !(error is CancellationError) else { return }
+            guard gen == generation else { return }
+            isRefreshing = false
+            guard !(error is CancellationError) else { return }
             lastError = error
             if items.isEmpty {
                 phase = .failed

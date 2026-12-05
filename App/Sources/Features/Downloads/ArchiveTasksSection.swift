@@ -100,7 +100,6 @@ final class ArchiveTasksModel {
             remove(gid)
         case let .imported(gid, _):
             remove(gid)
-            app?.toast.show("归档已导入：\(title(gid))", systemImage: "archivebox")
         }
     }
 }
@@ -114,6 +113,7 @@ struct ArchiveTasksSection: View {
             Section {
                 ForEach(tasks.items) { item in
                     ArchiveTaskRow(item: item, title: tasks.title(item.gid), tasks: tasks)
+                        .selectionDisabled()
                 }
             } header: {
                 Label("归档下载", systemImage: "archivebox")

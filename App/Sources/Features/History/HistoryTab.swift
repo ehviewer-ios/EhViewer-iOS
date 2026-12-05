@@ -9,6 +9,8 @@ struct HistoryTab: View {
     @Environment(AppModel.self) private var model
     @State private var path = NavigationPath()
     @State private var history: [HistoryInfo] = []
+    @State private var localFavGids: Set<Int64> = []
+    @State private var favOverrides: [Int64: (slot: Int, name: String?)] = [:]
     @State private var loaded = false
     @State private var loadError: Error?
     @State private var searchText = ""
@@ -46,6 +48,7 @@ struct HistoryTab: View {
         }
         .navigate(appendingTo: $path)
         .task { await observe() }
+        .task { await observeLocalFavorites() }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
             today = Calendar.current.startOfDay(for: Date())
         }
@@ -64,6 +67,16 @@ struct HistoryTab: View {
             guard !(error is CancellationError) else { return }
             loadError = error
             loaded = true
+        }
+    }
+
+    private func observeLocalFavorites() async {
+        do {
+            for try await list in model.database.observeLocalFavorites() {
+                localFavGids = Set(list.map(\.gid))
+            }
+        } catch {
+            // 取消或读取失败时忽略，不影响历史列表
         }
     }
 
@@ -129,7 +142,14 @@ struct HistoryTab: View {
     }
 
     private func row(_ h: HistoryInfo, bucket: Bucket) -> some View {
-        let info = h.galleryInfo
+        var info = h.galleryInfo
+        if let override = favOverrides[info.gid] {
+            info.favoriteSlot = override.slot
+            info.favoriteName = override.name
+        } else if localFavGids.contains(info.gid) {
+            info.favoriteSlot = -1
+            info.favoriteName = "本地收藏"
+        }
         return NavigationLink(value: Route.gallery(info)) {
             GalleryRow(info: info, thumbWidth: model.setting(\.detailSize) == .short ? 64 : 84) {
                 HStack(spacing: 6) {
@@ -144,7 +164,13 @@ struct HistoryTab: View {
             }
         }
         .contextMenu {
-            GalleryContextMenu(info: info)
+            GalleryContextMenu(info: info, onFavoriteChanged: { slot, name in
+                if slot >= 0 {
+                    favOverrides[info.gid] = (slot, name)
+                } else {
+                    favOverrides.removeValue(forKey: info.gid)
+                }
+            })
             Section {
                 Button(role: .destructive) {
                     delete(h)
