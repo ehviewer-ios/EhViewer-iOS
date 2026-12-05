@@ -104,14 +104,20 @@ public final class DFTransport: HTTPTransport, @unchecked Sendable {
             throw EhTransportError.invalidURL(url.absoluteString)
         }
         let tls = scheme == "https"
-        let port = UInt16(url.port ?? (tls ? 443 : 80))
+        let rawPort = url.port ?? (tls ? 443 : 80)
+        guard let port = UInt16(exactly: rawPort), port > 0 else {
+            throw EhTransportError.invalidURL(url.absoluteString)
+        }
         let timeout = request.timeout ?? options.timeout
         let key = "\(scheme)://\(host):\(port)#sni=\(options.sendSNI)#v=\(options.certificateValidation.rawValue)"
+        let idempotent = request.method == .get || request.method == .head
 
         var retriedStale = false
         while true {
             try Task.checkCancellation()
-            let (conn, reused) = try await obtainConnection(key: key, host: host, port: port, tls: tls, timeout: timeout)
+            let (conn, reused) = try await obtainConnection(
+                key: key, host: host, port: port, tls: tls, timeout: timeout, allowPool: !retriedStale
+            )
             do {
                 let (head, reusable) = try await exchange(conn, request: request, sink: sink, timeout: timeout)
                 if reusable { await pool.put(conn, key: key) } else { conn.cancel() }
@@ -119,8 +125,8 @@ public final class DFTransport: HTTPTransport, @unchecked Sendable {
             } catch {
                 conn.cancel()
                 if Task.isCancelled { throw CancellationError() }
-                // 复用的空闲连接可能已被服务器关闭：没收到任何响应字节时换新连接重试一次
-                if reused, !retriedStale, !sink.receivedAnything {
+                // 复用的空闲连接可能已被服务器关闭：没收到任何响应字节时新建连接重试一次（仅幂等方法）
+                if reused, idempotent, !retriedStale, !sink.receivedAnything {
                     retriedStale = true
                     continue
                 }
@@ -130,8 +136,8 @@ public final class DFTransport: HTTPTransport, @unchecked Sendable {
     }
 
     private func obtainConnection(key: String, host: String, port: UInt16, tls: Bool,
-                                  timeout: TimeInterval) async throws -> (NWHTTPConnection, Bool) {
-        if let c = await pool.take(key: key) { return (c, true) }
+                                  timeout: TimeInterval, allowPool: Bool = true) async throws -> (NWHTTPConnection, Bool) {
+        if allowPool, let c = await pool.take(key: key) { return (c, true) }
         let resolution = try await resolver.resolve(host)
         var lastError: Error = EhTransportError.unresolvedHost(host)
         // 近期连接失败的 IP 排到最后（对应 OkHttp RouteDatabase）
@@ -160,6 +166,7 @@ public final class DFTransport: HTTPTransport, @unchecked Sendable {
                           timeout: TimeInterval) async throws -> (HTTPResponseHead, Bool) {
         var headers = request.headers
         headers.setIfAbsent("Connection", "keep-alive")
+        let reqWantsClose = headers["Connection"]?.lowercased().contains("close") ?? false
         let bytes = HTTP1.serializeRequest(method: request.method, url: request.url, headers: headers, body: request.body)
         try await conn.send(bytes, timeout: timeout)
 
@@ -188,7 +195,7 @@ public final class DFTransport: HTTPTransport, @unchecked Sendable {
             try handle(try parser.feed(chunk))
         }
         guard let head else { throw EhTransportError.protocolError("无响应头") }
-        return (head, parser.isReusable && !conn.isEOF)
+        return (head, !reqWantsClose && parser.isReusable && !conn.isEOF)
     }
 }
 
@@ -290,6 +297,10 @@ actor DFConnectionPool {
         idle[key] = list
     }
 
+    deinit {
+        for list in idle.values { for item in list { item.conn.cancel() } }
+    }
+
     func evictAll() {
         for list in idle.values { for item in list { item.conn.cancel() } }
         idle.removeAll()
@@ -382,30 +393,35 @@ final class NWHTTPConnection: @unchecked Sendable {
         let conn = connection
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                let timer = DispatchWorkItem {
+                    if once.claim() {
+                        conn.cancel()
+                        cont.resume(throwing: EhTransportError.timedOut)
+                    }
+                }
                 conn.stateUpdateHandler = { [weak self] state in
                     switch state {
                     case .ready:
+                        timer.cancel()
                         if once.claim() { cont.resume() }
                     case let .waiting(err):
+                        timer.cancel()
                         // 无路由 / 被拒绝：当作失败，换下一个 IP
                         if once.claim() { cont.resume(throwing: Self.map(err)) }
                     case let .failed(err):
+                        timer.cancel()
                         self?.markFailed()
                         if once.claim() { cont.resume(throwing: Self.map(err)) }
                     case .cancelled:
+                        timer.cancel()
                         self?.markFailed()
                         if once.claim() { cont.resume(throwing: CancellationError()) }
                     default:
                         break
                     }
                 }
+                queue.asyncAfter(deadline: .now() + timeout, execute: timer)
                 conn.start(queue: queue)
-                queue.asyncAfter(deadline: .now() + timeout) {
-                    if once.claim() {
-                        conn.cancel()
-                        cont.resume(throwing: EhTransportError.timedOut)
-                    }
-                }
             }
         } onCancel: {
             conn.cancel()

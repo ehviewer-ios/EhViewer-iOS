@@ -45,9 +45,10 @@ public enum HTTP1 {
 
     /// 序列化请求。自动补 Host / Content-Length；调用方给出的 Host 头优先（对应 ChromeRequestBuilder 的手动 Host）
     public static func serializeRequest(method: HTTPMethod, url: URL, headers: HTTPHeaders, body: Data?) -> Data {
-        var out = "\(method.rawValue) \(requestTarget(for: url)) HTTP/1.1\r\n"
+        let safeMethod = Self.stripCRLF(method.rawValue)
+        var out = "\(safeMethod) \(requestTarget(for: url)) HTTP/1.1\r\n"
         var h = headers
-        let host = h["Host"] ?? hostHeader(for: url)
+        let host = Self.stripCRLF(h["Host"] ?? hostHeader(for: url))
         h.remove("Host")
         out += "Host: \(host)\r\n"
         if let body {

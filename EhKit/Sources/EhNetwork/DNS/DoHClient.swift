@@ -39,12 +39,41 @@ public struct DoHClient: Sendable {
     }()
 
     static let urlSessionFetch: Fetch = { req in
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<(Int, Data), Error>) in
-            let task = session.dataTask(with: req) { data, resp, err in
-                if let err { cont.resume(throwing: err); return }
-                cont.resume(returning: ((resp as? HTTPURLResponse)?.statusCode ?? 0, data ?? Data()))
+        try Task.checkCancellation()
+        let lock = NSLock()
+        var cancelled = false
+        var task: URLSessionDataTask?
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<(Int, Data), Error>) in
+                let t = session.dataTask(with: req) { data, resp, err in
+                    if let err {
+                        if (err as? URLError)?.code == .cancelled {
+                            cont.resume(throwing: CancellationError())
+                        } else {
+                            cont.resume(throwing: err)
+                        }
+                        return
+                    }
+                    cont.resume(returning: ((resp as? HTTPURLResponse)?.statusCode ?? 0, data ?? Data()))
+                }
+                let shouldResume = lock.withLock { () -> Bool in
+                    if cancelled { return false }
+                    task = t
+                    return true
+                }
+                if shouldResume {
+                    t.resume()
+                } else {
+                    t.cancel()
+                    cont.resume(throwing: CancellationError())
+                }
             }
-            task.resume()
+        } onCancel: {
+            let t = lock.withLock { () -> URLSessionDataTask? in
+                cancelled = true
+                return task
+            }
+            t?.cancel()
         }
     }
 
@@ -58,9 +87,14 @@ public struct DoHClient: Sendable {
             req.httpBody = Data(query)
             req.setValue(Self.mediaType, forHTTPHeaderField: "Content-Type")
         } else {
-            var comps = URLComponents(url: server, resolvingAgainstBaseURL: false)!
+            guard var comps = URLComponents(url: server, resolvingAgainstBaseURL: false) else {
+                throw EhTransportError.invalidURL(server.absoluteString)
+            }
             comps.queryItems = (comps.queryItems ?? []) + [URLQueryItem(name: "dns", value: DNSMessage.base64URL(query))]
-            req = URLRequest(url: comps.url!)
+            guard let url = comps.url else {
+                throw EhTransportError.invalidURL(server.absoluteString)
+            }
+            req = URLRequest(url: url)
             req.httpMethod = "GET"
         }
         req.setValue(Self.mediaType, forHTTPHeaderField: "Accept")

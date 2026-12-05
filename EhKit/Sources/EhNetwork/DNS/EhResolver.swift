@@ -88,7 +88,22 @@ public actor EhResolver {
 
     public func clearCache() { cache.removeAll() }
 
+    private static let maxCacheEntries = 512
+
+    private func storeCache(_ host: String, resolution: EhResolution, ttl: TimeInterval) {
+        let now = Date()
+        if cache.count >= Self.maxCacheEntries {
+            cache = cache.filter { $0.value.expires > now }
+            if cache.count >= Self.maxCacheEntries,
+               let oldest = cache.min(by: { $0.value.expires < $1.value.expires })?.key {
+                cache.removeValue(forKey: oldest)
+            }
+        }
+        cache[host] = (resolution, now.addingTimeInterval(ttl))
+    }
+
     public func resolve(_ hostname: String) async throws -> EhResolution {
+        try Task.checkCancellation()
         var host = hostname.lowercased()
         if host.hasPrefix("["), host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
         if let ip = EhIPAddress(host) { return EhResolution(addresses: [ip], source: .literal) }
@@ -103,18 +118,26 @@ public actor EhResolver {
 
         let opts = options
         if opts.dnsOverHttps {
-            if let r = try? await dohLookup(host, opts.dohServer), !r.addresses.isEmpty {
-                let ttl = min(max(r.ttl ?? 300, dohTTLRange.lowerBound), dohTTLRange.upperBound)
-                let res = EhResolution(addresses: r.addresses, source: .doh)
-                if opts == options { cache[host] = (res, Date().addingTimeInterval(ttl)) }
-                return EhResolution(addresses: maybeShuffle(res.addresses), source: .doh)
+            do {
+                let r = try await dohLookup(host, opts.dohServer)
+                if !r.addresses.isEmpty {
+                    let ttl = min(max(r.ttl ?? 300, dohTTLRange.lowerBound), dohTTLRange.upperBound)
+                    let res = EhResolution(addresses: r.addresses, source: .doh)
+                    if opts == options { storeCache(host, resolution: res, ttl: ttl) }
+                    return EhResolution(addresses: maybeShuffle(res.addresses), source: .doh)
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if Task.isCancelled { throw CancellationError() }
             }
         }
 
+        try Task.checkCancellation()
         let addrs = try await systemLookup(host)
         guard !addrs.isEmpty else { throw EhTransportError.unresolvedHost(host) }
         let res = EhResolution(addresses: addrs, source: .system)
-        if opts == options { cache[host] = (res, Date().addingTimeInterval(systemTTL)) }
+        if opts == options { storeCache(host, resolution: res, ttl: systemTTL) }
         return EhResolution(addresses: maybeShuffle(addrs), source: .system)
     }
 

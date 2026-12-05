@@ -183,4 +183,24 @@ import Testing
         let truncated = Data(base64Encoded: Self.gzipB64)!.prefix(100)
         #expect(throws: (any Error).self) { try ContentDecoding.decode(Data(truncated), contentEncoding: "gzip") }
     }
+
+    @Test func multiMemberGzipConcatenated() throws {
+        let one = try #require(Data(base64Encoded: Self.gzipB64))
+        var two = Data()
+        two.append(one)
+        two.append(one)
+        let out = try ContentDecoding.decode(two, contentEncoding: "gzip")
+        #expect(String(decoding: out, as: UTF8.self) == Self.html + Self.html)
+    }
+
+    @Test func serializeRequestStripsCRLFInMethodAndHost() {
+        var h = HTTPHeaders()
+        h.add("Host", "e-hentai.org\r\nEvil: 2")
+        let d = HTTP1.serializeRequest(method: HTTPMethod(rawValue: "GET\r\nX-Injected: 1"),
+                                       url: URL(string: "https://e-hentai.org/test")!,
+                                       headers: h, body: nil)
+        let wire = String(decoding: d, as: UTF8.self)
+        #expect(!wire.contains("\r\nX-Injected:"))
+        #expect(!wire.contains("\r\nEvil:"))
+    }
 }

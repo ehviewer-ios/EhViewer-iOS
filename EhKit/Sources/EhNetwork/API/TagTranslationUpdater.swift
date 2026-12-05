@@ -20,6 +20,8 @@ public actor TagTranslationUpdater {
     public let metadata: TagTranslation.Metadata?
 
     public private(set) var current: TagTranslation?
+    /// 最近一次 `update()` 是否顺利联网检查（未因网络/校验失败提前中止）
+    public private(set) var lastUpdateSucceeded = false
     private var updating = false
 
     public init(client: EhHTTPClient, directory: URL, metadata: TagTranslation.Metadata? = .default) {
@@ -52,6 +54,7 @@ public actor TagTranslationUpdater {
         }
         guard !updating else { return current }
         updating = true
+        lastUpdateSucceeded = false
         defer { updating = false }
 
         let fm = FileManager.default
@@ -62,40 +65,47 @@ public actor TagTranslationUpdater {
         let sha1File = directory.appendingPathComponent(metadata.sha1Name)
         let dataFile = directory.appendingPathComponent(metadata.dataName)
         let tempSha1 = directory.appendingPathComponent(metadata.sha1Name + ".tmp")
-        guard await save(metadata.sha1Url, to: tempSha1) else {
+        let tempData = directory.appendingPathComponent(metadata.dataName + ".tmp")
+        defer {
             try? fm.removeItem(at: tempSha1)
+            try? fm.removeItem(at: tempData)
+        }
+        guard await save(metadata.sha1Url, to: tempSha1) else {
             return current
         }
 
         if Self.checkData(sha1File: tempSha1, dataFile: dataFile) {
             // 数据没有变化
-            try? fm.removeItem(at: tempSha1)
+            lastUpdateSucceeded = true
             return current
         }
 
-        let tempData = directory.appendingPathComponent(metadata.dataName + ".tmp")
         guard await save(metadata.dataUrl, to: tempData) else {
-            try? fm.removeItem(at: tempData)
             return current
         }
 
         guard Self.checkData(sha1File: tempSha1, dataFile: tempData) else {
-            try? fm.removeItem(at: tempSha1)
-            try? fm.removeItem(at: tempData)
             return current
         }
 
-        try? fm.removeItem(at: sha1File)
-        try? fm.removeItem(at: dataFile)
         do {
-            try fm.moveItem(at: tempSha1, to: sha1File)
-            try fm.moveItem(at: tempData, to: dataFile)
+            if fm.fileExists(atPath: dataFile.path) {
+                _ = try fm.replaceItemAt(dataFile, withItemAt: tempData)
+            } else {
+                try fm.moveItem(at: tempData, to: dataFile)
+            }
+            if fm.fileExists(atPath: sha1File.path) {
+                _ = try fm.replaceItemAt(sha1File, withItemAt: tempSha1)
+            } else {
+                try fm.moveItem(at: tempSha1, to: sha1File)
+            }
         } catch {
             return current
         }
 
         if let data = try? Data(contentsOf: dataFile), let t = try? TagTranslation(name: metadata.dataName, data: data) {
             current = t
+            lastUpdateSucceeded = true
         }
         return current
     }
