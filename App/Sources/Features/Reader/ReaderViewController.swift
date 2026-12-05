@@ -23,6 +23,9 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
     private var pendingSizeUpdate = false
     /// 布局完成后要跳转到的页
     private var pendingJump: Int?
+    /// 翻页动画进行中的目标 item，避免快速连续翻页被吞页
+    private var pendingTargetItem: Int?
+    private var pendingTargetY: CGFloat?
     private var lastViewSize: CGSize = .zero
     private var isTransitioning = false
     /// 「固定比例」缩放值（相对原始像素）
@@ -65,6 +68,9 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
         view.backgroundColor = .clear
         view.clipsToBounds = true
         viewModel.controller = self
+        if let rot = viewModel.config?.rotation, rot != .default {
+            viewModel.applyRotation(rot)
+        }
 
         singleTap.addTarget(self, action: #selector(handleSingleTap(_:)))
         edgeTap.addTarget(self, action: #selector(handleSingleTap(_:)))
@@ -97,17 +103,19 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         guard let cv = collectionView else { return }
+        // 下滑关闭手势施加了 transform 时不可读写 cv.frame（UIKit 未定义行为）
+        guard cv.transform == .identity else { return }
         let size = view.bounds.size
         if size != lastViewSize {
             if lastViewSize != .zero, pendingJump == nil { pendingJump = viewModel.currentPage }
             lastViewSize = size
         }
         let frame = collectionFrame()
-        if cv.frame != frame { cv.frame = frame }
         if let flow = cv.collectionViewLayout as? UICollectionViewFlowLayout, flow.itemSize != frame.size, frame.width > 0 {
             flow.itemSize = frame.size
             flow.invalidateLayout()
         }
+        if cv.frame != frame { cv.frame = frame }
         if let target = pendingJump, frame.width > 0, frame.height > 0 {
             cv.layoutIfNeeded()
             scrollToPage(target, animated: false)
@@ -134,7 +142,12 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
     // MARK: - 构建 / 配置
 
     private func buildCollectionView() {
+        for cell in collectionView?.visibleCells ?? [] {
+            (cell as? ReaderPageCell)?.didEndDisplay()
+        }
         collectionView?.removeFromSuperview()
+        pendingTargetItem = nil
+        pendingTargetY = nil
         pixelSizes.removeAll()
         sizeLoading.removeAll()
 
@@ -245,10 +258,35 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
 
     func reloadPages() {
         guard isViewLoaded, let cv = collectionView else { return }
+        pendingTargetItem = nil
+        pendingTargetY = nil
         verticalLayout?.itemCount = pageCount
         cv.reloadData()
         pendingJump = viewModel.currentPage
         view.setNeedsLayout()
+    }
+
+    /// 单页刷新前清除解码缓存与条漫尺寸缓存，避免新图写入同一路径后被旧缓存遮蔽
+    func invalidatePageCache(_ page: Int, url: URL?) {
+        if let url { decoder.invalidate(url) }
+        pixelSizes.removeValue(forKey: page)
+        sizeLoading.remove(page)
+    }
+
+    /// 进后台暂停动图与音量键监听，回前台恢复
+    func setSceneActive(_ active: Bool) {
+        if active {
+            applyVolumeSetting()
+            for cell in collectionView?.visibleCells ?? [] {
+                (cell as? ReaderPageCell)?.setAnimationPaused(false)
+            }
+        } else {
+            volumeObserver?.detach()
+            volumeObserver = nil
+            for cell in collectionView?.visibleCells ?? [] {
+                (cell as? ReaderPageCell)?.setAnimationPaused(true)
+            }
+        }
     }
 
     func pageStateChanged(_ page: Int) {
@@ -297,7 +335,6 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
         let oldFrame = layout.frame(forItem: anchor)
         let ratio = oldFrame.height > 0 ? (y - oldFrame.minY) / oldFrame.height : 0
         layout.invalidateLayout()
-        layout.recompute()
         cv.layoutIfNeeded()
         guard keepingAnchor, pendingJump == nil else { return }
         let newFrame = layout.frame(forItem: anchor)
@@ -316,11 +353,16 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
         if isVertical {
             guard let layout = verticalLayout else { return }
             if layout.frame(forItem: page) == .zero { layout.recompute() }
+            let maxX = max(0, layout.collectionViewContentSize.width - cv.bounds.width)
             let maxY = max(0, layout.collectionViewContentSize.height - cv.bounds.height)
+            let x = min(max(cv.contentOffset.x, 0), maxX)
             let y = min(max(layout.frame(forItem: page).minY, 0), maxY)
-            cv.setContentOffset(CGPoint(x: cv.contentOffset.x, y: y), animated: animated)
+            pendingTargetY = animated ? y : nil
+            cv.setContentOffset(CGPoint(x: x, y: y), animated: animated)
         } else {
-            let x = CGFloat(item(forPage: page)) * cv.bounds.width
+            let targetItem = item(forPage: page)
+            pendingTargetItem = animated ? targetItem : nil
+            let x = CGFloat(targetItem) * cv.bounds.width
             cv.setContentOffset(CGPoint(x: x, y: 0), animated: animated)
         }
     }
@@ -329,14 +371,16 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
     @discardableResult
     func pageLeft(animated: Bool) -> Bool {
         if isVertical { return scrollScreen(-1, animated: animated) }
-        return scrollToItem(currentItem - 1, animated: animated)
+        let base = pendingTargetItem ?? currentItem
+        return scrollToItem(base - 1, animated: animated)
     }
 
     /// 物理方向向右（对应 `pageRight`）。纵向模式为向下一屏
     @discardableResult
     func pageRight(animated: Bool) -> Bool {
         if isVertical { return scrollScreen(1, animated: animated) }
-        return scrollToItem(currentItem + 1, animated: animated)
+        let base = pendingTargetItem ?? currentItem
+        return scrollToItem(base + 1, animated: animated)
     }
 
     /// 下一页（按阅读方向）。返回是否翻页成功
@@ -354,6 +398,7 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
 
     private func scrollToItem(_ item: Int, animated: Bool) -> Bool {
         guard let cv = collectionView, item >= 0, item < pageCount else { return false }
+        pendingTargetItem = animated ? item : nil
         cv.setContentOffset(CGPoint(x: CGFloat(item) * cv.bounds.width, y: 0), animated: animated)
         if !animated { updateCurrentPage() }
         return true
@@ -362,8 +407,10 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
     private func scrollScreen(_ direction: CGFloat, animated: Bool) -> Bool {
         guard let cv = collectionView else { return false }
         let maxY = max(0, cv.contentSize.height - cv.bounds.height)
-        let target = min(max(cv.contentOffset.y + direction * cv.bounds.height * 0.9, 0), maxY)
-        guard abs(target - cv.contentOffset.y) > 1 else { return false }
+        let baseY = pendingTargetY ?? cv.contentOffset.y
+        let target = min(max(baseY + direction * cv.bounds.height * 0.9, 0), maxY)
+        guard abs(target - baseY) > 1 else { return false }
+        pendingTargetY = animated ? target : nil
         cv.setContentOffset(CGPoint(x: cv.contentOffset.x, y: target), animated: animated)
         return true
     }
@@ -408,7 +455,10 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
         let cell = collectionView.dequeueReusableCell(withReuseIdentifier: ReaderPagerCell.reuseID, for: indexPath) as! ReaderPagerCell
         cell.configure(page: page, state: state, options: pagerOptions, decoder: decoder)
         cell.onRetry = { [weak self] p in self?.viewModel.retry(p) }
-        cell.onUserZoom = { [weak self] scale in self?.fixedZoom = scale }
+        cell.onUserZoom = { [weak self] scale in
+            guard let self, self.config.scaling == .fixed else { return }
+            self.fixedZoom = scale
+        }
         prepareCommon(cell, page: page)
         return cell
     }
@@ -453,8 +503,31 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
         }
     }
 
+    func collectionView(_ collectionView: UICollectionView, cancelPrefetchingForItemsAt indexPaths: [IndexPath]) {
+        let policy = isVertical ? stripPolicy : pagePolicy
+        for indexPath in indexPaths {
+            let page = page(forItem: indexPath.item)
+            if case let .loaded(url) = viewModel.state(of: page) {
+                decoder.cancelPrefetch(url, policy: policy)
+            }
+        }
+    }
+
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         guard scrollView === collectionView else { return }
+        updateCurrentPage()
+    }
+
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        guard scrollView === collectionView else { return }
+        pendingTargetItem = nil
+        pendingTargetY = nil
+    }
+
+    func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+        guard scrollView === collectionView else { return }
+        pendingTargetItem = nil
+        pendingTargetY = nil
         updateCurrentPage()
     }
 
@@ -492,8 +565,12 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
         guard gestureRecognizer === singleTap || gestureRecognizer === edgeTap || gestureRecognizer === doubleTap else {
             return true
         }
+        // 工具栏展开时单击立刻收起（不等待双击，也不触发双击缩放）
+        if viewModel.showChrome {
+            return gestureRecognizer === edgeTap
+        }
         // 边缘区域的点按交给 edgeTap（不等待双击），中间区域交给 singleTap / doubleTap
-        let onEdge = !isZoomedIn && !viewModel.showChrome
+        let onEdge = !isZoomedIn
             && Self.tapZone(at: touch.location(in: view), in: view.bounds.size, vertical: isVertical) != .menu
         return gestureRecognizer === edgeTap ? onEdge : !onEdge
     }
@@ -700,7 +777,6 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
         guard let cv = collectionView, let layout = verticalLayout else { return }
         layout.zoom = zoom
         layout.invalidateLayout()
-        layout.recompute()
         cv.layoutIfNeeded()
         let content = layout.collectionViewContentSize
         let maxX = max(0, content.width - cv.bounds.width)
@@ -755,6 +831,9 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
     /// sourceRect：触发位置（窗口坐标）；nil 时以视图中心为锚点
     func presentShareSheet(for url: URL, sourceRect: CGRect?) {
         let vc = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        vc.completionWithItemsHandler = { [weak self] _, _, _, _ in
+            self?.becomeFirstResponder()
+        }
         if let pop = vc.popoverPresentationController {
             pop.sourceView = view
             if let sourceRect, !sourceRect.isNull {
