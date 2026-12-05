@@ -241,7 +241,7 @@ struct GalleryDetailView: View {
             DetailSectionHeader(title: "预览") {
                 if d.previewPages > 0 || !items.isEmpty {
                     NavigationLink(value: Route.previews(d)) {
-                        Text(d.previewPages > 1 ? "全部（\(d.previewPages) 页）" : "全部")
+                        Text(info.pages > 0 ? "全部（\(info.pages)）" : "全部")
                     }
                     .font(.subheadline)
                 }

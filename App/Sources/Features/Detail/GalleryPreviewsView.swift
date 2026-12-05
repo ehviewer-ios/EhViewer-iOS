@@ -22,7 +22,7 @@ struct GalleryPreviewsView: View {
                     if vm.loadingPrevious {
                         ProgressView()
                     } else {
-                        Label("加载上一页（第 \(vm.firstPage) 页）", systemImage: "arrow.up")
+                        Label("加载上一分页（\(vm.firstPage)/\(vm.totalPages)）", systemImage: "arrow.up")
                     }
                 }
                 .buttonStyle(.bordered)
@@ -45,7 +45,7 @@ struct GalleryPreviewsView: View {
 
             footer.padding(.bottom, 20)
         }
-        .navigationTitle(vm.totalPages > 0 ? "预览（\(vm.totalPages) 页）" : "预览")
+        .navigationTitle(vm.detail.info.pages > 0 ? "预览（\(vm.detail.info.pages)）" : "预览")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -58,7 +58,7 @@ struct GalleryPreviewsView: View {
                 .disabled(vm.totalPages <= 1)
             }
         }
-        .alert("跳转到预览页", isPresented: $showJump) {
+        .alert("跳转到预览分页", isPresented: $showJump) {
             TextField("1 - \(vm.totalPages)", text: $jumpText)
                 .keyboardType(.numberPad)
             Button("取消", role: .cancel) {}
@@ -70,7 +70,7 @@ struct GalleryPreviewsView: View {
                 }
             }
         } message: {
-            Text("共 \(vm.totalPages) 页")
+            Text("共 \(vm.totalPages) 个预览分页")
         }
         .refreshable { await vm.jump(to: vm.firstPage, model) }
         .task { await vm.loadInitial(model) }
