@@ -2,20 +2,18 @@ import SwiftUI
 
 /// 关于。对应 Android `AboutFragment` / `about_settings.xml`
 struct AboutView: View {
+    private let iconManager = AppIconManager.shared
+
     var body: some View {
         Form {
             Section {
-                VStack(spacing: 8) {
-                    Image(systemName: "book.pages")
-                        .font(.largeTitle)
-                        .imageScale(.large)
-                        .foregroundStyle(.tint)
-                        .accessibilityHidden(true)
+                VStack(spacing: 10) {
+                    AppIconThumbnail(option: iconManager.current, size: 72, shadow: true)
                     Text("EhViewer").font(.title2.weight(.semibold))
                     Text("版本 \(SettingsFormat.appVersion)").font(.footnote).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
+                .padding(.vertical, 10)
             }
 
             Section {
@@ -26,13 +24,19 @@ struct AboutView: View {
 
             Section("源项目") {
                 Link(destination: URL(string: "https://github.com/xiaojieonly/Ehviewer_CN_SXJ")!) {
-                    LabeledContent("Ehviewer_CN_SXJ（Android）") { Image(systemName: "arrow.up.right.square") }
+                    LabeledContent("Ehviewer_CN_SXJ（Android）") {
+                        Image(systemName: "arrow.up.right.square").accessibilityHidden(true)
+                    }
                 }
                 Link(destination: URL(string: "https://github.com/seven332/EhViewer")!) {
-                    LabeledContent("EhViewer（原作者 Hippo）") { Image(systemName: "arrow.up.right.square") }
+                    LabeledContent("EhViewer（原作者 Hippo）") {
+                        Image(systemName: "arrow.up.right.square").accessibilityHidden(true)
+                    }
                 }
                 Link(destination: URL(string: "https://github.com/EhTagTranslation/Database")!) {
-                    LabeledContent("标签翻译数据库") { Image(systemName: "arrow.up.right.square") }
+                    LabeledContent("标签翻译数据库") {
+                        Image(systemName: "arrow.up.right.square").accessibilityHidden(true)
+                    }
                 }
             }
 
@@ -58,6 +62,7 @@ struct AboutView: View {
         }
         .navigationTitle("关于")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear { iconManager.sync() }
     }
 }
 
