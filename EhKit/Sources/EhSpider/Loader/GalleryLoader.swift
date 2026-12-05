@@ -72,7 +72,8 @@ public struct SpiderEnvironment: Sendable {
                 downloadRoot: URL?, settings: EhSettings, imageCache: ImageDiskCache? = nil) {
         let cache = imageCache ?? directories.imageCacheDir.map { ImageDiskCache(directory: $0, readCacheSizeMB: settings.readCacheSize) }
         self.init(site: site, provider: provider,
-                  location: DownloadLocation(root: downloadRoot ?? directories.defaultDownloadDir, database: database,
+                  location: DownloadLocation(root: downloadRoot ?? directories.downloadDir(hidden: settings.hideDownloadFiles),
+                                             database: database,
                                              preferJapaneseTitle: settings.showJpnTitle),
                   imageCache: cache, spiderInfoCache: directories.spiderInfoCacheDir.map(SpiderInfoCache.init),
                   tempDirectory: directories.tempDir, settings: LoaderSettings(settings: settings))

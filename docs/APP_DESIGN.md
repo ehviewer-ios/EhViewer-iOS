@@ -60,7 +60,8 @@ iPad：同一套 TabView（iOS 18 起可 `.tabViewStyle(.sidebarAdaptable)`，�
   - iOS 26+：有下载时（开始下载、即将离开 App）提交持续处理任务 `BGContinuedProcessingTask`（标识 `<Bundle ID>.continuedDownload.<UUID>`，系统要求以 Bundle ID 开头），切到后台后继续运行。每秒汇报进度，每个画廊或归档占 1000 份。任务被系统结束时，与后台时间耗尽的处理相同。
   - 否则：进入后台调用 `UIApplication.beginBackgroundTask` 并通知 `DownloadManager.enterBackground()`；时间耗尽时暂停，登记 `BGProcessingTask`（标识 `<Bundle ID>.download`，从 Info.plist 读取）续跑。
   - 诊断日志 `DownloadLog`（Library/Caches/download.log，同时记录页失败原因、限流与补下）。下载完成发本地通知（`UNUserNotificationCenter`，用户第一次开始下载时请求权限）。
-- 文件：下载目录在 Documents/download，"文件" App 可见。导入用 `.fileImporter`。
+- 文件：下载目录支持在「设置 › 下载 / 隐私与安全」中切换“在‘文件’中隐藏下载”。全新安装默认存于 `Application Support/download`（“文件”App 不可见并排除 iCloud 备份）；升级自旧版已有 `Documents/download` 时保持可见并在下载页顶部提供一键 APFS 瞬时迁入私有存储。导入用 `.fileImporter`（含 zip / cbz / 文件夹 / Android 下载目录）。
+- 元数据与 CBZ 导出：画廊目录常驻 `ComicInfo.xml`（`<Tags>` 保留原始英文带命名空间，`<Summary>` 另存中文标签汇总）与 `eh-metadata.json`（含英文分组 `tags` 与中文 `tagsZh` / `tagsZhList`）；下载页支持单本分享或批量流式导出无压缩（STORE）`.cbz`（默认 `[作者] 标题.cbz`，可按下载标签分目录直出到“文件”/SMB NAS/外接盘）；导回含元数据的 `.cbz` 自动离线还原为原生下载项与 `Gallery_Tags`。
 - 分享：`ShareLink`。
 
 ## 组合根 AppModel（`Core/AppModel.swift`）

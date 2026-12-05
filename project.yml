@@ -72,7 +72,14 @@ targets:
         CFBundleDocumentTypes:
           - CFBundleTypeName: Archive
             LSHandlerRank: Alternate
-            LSItemContentTypes: [public.zip-archive, com.pkware.zip-archive]
+            LSItemContentTypes: [public.zip-archive, com.pkware.zip-archive, cx.c3.cbz-archive]
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: cx.c3.cbz-archive
+            UTTypeDescription: Comic Book ZIP Archive
+            UTTypeConformsTo: [public.zip-archive, public.data]
+            UTTypeTagSpecification:
+              public.filename-extension: [cbz]
+              public.mime-type: [application/vnd.comicbook+zip]
     settings:
       base:
         TARGETED_DEVICE_FAMILY: "1,2"

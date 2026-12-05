@@ -32,6 +32,10 @@ struct DownloadsTab: View {
     @State private var importKind: DownloadImportKind?
     @State private var showImporter = false
     @State private var isImporting = false
+    @State private var exportRequest: CBZExportRequest?
+    @State private var sharedCBZ: SharedCBZFile?
+    @State private var isPreparingShare = false
+    @State private var isMigratingPrivacy = false
     /// 开始 / 暂停触感
     @State private var controlTick = 0
 
@@ -88,6 +92,18 @@ struct DownloadsTab: View {
                               allowedContentTypes: importKind?.contentTypes ?? [.zip],
                               allowsMultipleSelection: importKind?.allowsMultipleSelection ?? false) { result in
                     handleImport(result)
+                }
+                .sheet(item: $exportRequest) { req in
+                    CBZExportSheet(request: req)
+                        .presentationDetents([.medium, .large])
+                }
+                .sheet(item: $sharedCBZ) { file in
+                    CBZShareSheet(url: file.url) {
+                        try? FileManager.default.removeItem(at: file.cleanupDirectory)
+                        sharedCBZ = nil
+                    }
+                    .presentationDetents([.medium, .large])
+                    .ignoresSafeArea()
                 }
                 .sensoryFeedback(.selection, trigger: selection)
                 .sensoryFeedback(.impact(weight: .light), trigger: controlTick)
@@ -255,6 +271,7 @@ struct DownloadsTab: View {
         List(selection: selectionBinding) {
             ArchiveTasksSection(tasks: archiveTasks)
             Section {
+                privacyMigrationBanner
                 filterHeader
                 ForEach(list) { info in
                     row(info)
@@ -308,6 +325,7 @@ struct DownloadsTab: View {
                         Divider()
                     }
                 }
+                privacyMigrationBanner
                 filterHeader
             }
             .padding(.horizontal, 16)
@@ -336,6 +354,52 @@ struct DownloadsTab: View {
                 .contextMenu { rowMenu(info) } preview: {
                     GalleryContextPreview(info: DownloadDisplay.galleryInfo(for: info, model: model)).environment(model)
                 }
+        }
+    }
+
+    @ViewBuilder
+    private var privacyMigrationBanner: some View {
+        if model.shouldShowStoragePrivacyBanner {
+            HStack(spacing: 10) {
+                Image(systemName: "lock.shield")
+                    .foregroundStyle(Color.accentColor)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("下载文件当前在“文件”App 中可见")
+                        .font(.footnote.weight(.medium))
+                    Text("可一键移至私有存储并排除 iCloud 备份，随时可切回或导出 CBZ。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                if isMigratingPrivacy {
+                    ProgressView()
+                } else {
+                    Button("隐藏") {
+                        migrateToPrivateStorage()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    Button {
+                        model.settings.hideStorageBannerDismissed = true
+                        model.settingsDidChange()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 28, minHeight: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text("关闭提示"))
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 4, trailing: 16))
+            .selectionDisabled()
         }
     }
 
@@ -407,6 +471,13 @@ struct DownloadsTab: View {
             }
         }
         moveLabelMenu([info.gid])
+        if DownloadCBZExportHelper.canExport(info, model: model) {
+            Button {
+                exportSingle(info)
+            } label: {
+                Label("导出为 CBZ", systemImage: "square.and.arrow.up")
+            }
+        }
         if !local, let url = BrowseGalleryActions.galleryURL(info.galleryInfo, site: model.site) {
             Divider()
             Button {
@@ -431,6 +502,7 @@ struct DownloadsTab: View {
         Menu {
             Button {
                 downloads.changeLabel(gids, to: nil)
+                model.syncSidecarMetadata(for: gids)
                 afterBatch()
             } label: {
                 Label("默认", systemImage: "tray")
@@ -438,6 +510,7 @@ struct DownloadsTab: View {
             ForEach(downloads.labelList.compactMap(\.label), id: \.self) { l in
                 Button {
                     downloads.changeLabel(gids, to: l)
+                    model.syncSidecarMetadata(for: gids)
                     afterBatch()
                 } label: {
                     Label(l, systemImage: "tag")
@@ -464,9 +537,9 @@ struct DownloadsTab: View {
         }
         ToolbarItemGroup(placement: .topBarTrailing) {
             if !isEditing {
-                if isImporting {
+                if isImporting || isPreparingShare {
                     ProgressView()
-                        .accessibilityLabel(Text("正在导入"))
+                        .accessibilityLabel(Text(isImporting ? "正在导入" : "正在打包 CBZ"))
                 } else {
                     importMenu(label: Label("导入", systemImage: "square.and.arrow.down"))
                 }
@@ -503,6 +576,15 @@ struct DownloadsTab: View {
                 moveLabelMenu(selected)
                     .disabled(selected.isEmpty)
                 Spacer()
+                Button {
+                    let chosen = selected.compactMap { downloads.downloadInfo($0) }
+                    beginBatchExport(chosen)
+                    exitEditing()
+                } label: {
+                    Label("导出", systemImage: "square.and.arrow.up")
+                }
+                .disabled(selected.isEmpty)
+                Spacer()
                 Button(role: .destructive) {
                     pendingDelete = selected
                 } label: {
@@ -523,7 +605,7 @@ struct DownloadsTab: View {
             Button {
                 beginImport(.folder)
             } label: {
-                Label("导入文件夹", systemImage: "folder")
+                Label("导入文件夹（相册 / CBZ 目录）", systemImage: "folder")
             }
             Button {
                 beginImport(.downloadRoot)
@@ -591,6 +673,12 @@ struct DownloadsTab: View {
             }
             Section {
                 Button {
+                    beginBatchExport(items)
+                } label: {
+                    Label("导出当前列表为 CBZ", systemImage: "square.and.arrow.up")
+                }
+                .disabled(!items.contains { DownloadCBZExportHelper.canExport($0, model: model) })
+                Button {
                     confirmResetProgress = true
                 } label: {
                     Label("重置阅读进度", systemImage: "arrow.counterclockwise")
@@ -612,7 +700,7 @@ struct DownloadsTab: View {
     /// 点击行：已完成 / 下载中 / 本地导入 → 阅读器；其余 → 详情（点击封面始终进入详情）
     private func open(_ info: DownloadInfo) {
         let title = model.title(of: info.galleryInfo)
-        if DownloadManager.isLocalArchive(info), let s = info.archiveUri, let url = URL(string: s) {
+        if DownloadManager.isLocalArchive(info), let url = DownloadDisplay.resolvedArchiveURL(info, model: model) {
             model.openReader(ReaderRequest(source: .archive(url, title: title)))
         } else if DownloadManager.isLocalAlbum(info) {
             if let dir = downloads.downloadDirectory(for: info.gid) {
@@ -722,6 +810,52 @@ struct DownloadsTab: View {
             }
         case let .failure(error):
             model.toast.error(error)
+        }
+    }
+
+    // MARK: 导出与隐私迁移
+
+    private func exportSingle(_ info: DownloadInfo) {
+        guard !isPreparingShare else { return }
+        isPreparingShare = true
+        Task {
+            defer { isPreparingShare = false }
+            do {
+                sharedCBZ = try await DownloadCBZExportHelper.prepareSingleShare(info, model: model)
+            } catch {
+                model.toast.error(error)
+            }
+        }
+    }
+
+    private func beginBatchExport(_ list: [DownloadInfo]) {
+        let req = DownloadCBZExportHelper.makeRequest(from: list, model: model)
+        guard !req.infos.isEmpty else {
+            model.toast.show("没有可导出的已完成画廊", systemImage: "exclamationmark.circle")
+            return
+        }
+        exportRequest = req
+    }
+
+    private func migrateToPrivateStorage() {
+        guard !isMigratingPrivacy else { return }
+        isMigratingPrivacy = true
+        Task {
+            defer { isMigratingPrivacy = false }
+            if model.setting(\.enableFingerprint) {
+                let auth = await AppLockModel.evaluate(reason: "将下载内容移至私有存储")
+                if case let .failure(msg) = auth {
+                    if let msg { model.toast.show(msg, systemImage: "exclamationmark.circle") }
+                    return
+                }
+            }
+            do {
+                _ = try await model.setDownloadFilesHidden(true)
+                Haptics.success()
+                model.toast.show("已移至私有存储，可在“设置 › 下载”中随时切回", systemImage: "lock.shield")
+            } catch {
+                model.toast.error(error)
+            }
         }
     }
 }

@@ -23,6 +23,7 @@ struct AdvancedSettingsView: View {
 
     struct ExportedFile: Identifiable {
         let url: URL
+        let cleanupAfterShare: Bool
         var id: URL { url }
     }
 
@@ -58,7 +59,10 @@ struct AdvancedSettingsView: View {
             Text(r.message)
         }
         .sheet(item: $exportedFile) { file in
-            ShareSheet(items: [file.url]) { exportedFile = nil }
+            ShareSheet(items: [file.url]) {
+                if file.cleanupAfterShare { try? FileManager.default.removeItem(at: file.url) }
+                exportedFile = nil
+            }
                 .presentationDetents([.medium, .large])
                 .ignoresSafeArea()
         }
@@ -170,14 +174,17 @@ struct AdvancedSettingsView: View {
         } header: {
             Text("数据")
         } footer: {
-            Text("导出内容包括下载列表、历史、快速搜索、本地收藏、书签、过滤器、黑名单，与 Android 版 EhViewer 的导出文件兼容，可互相导入。导出的文件同时保存在 文件 › EhViewer › data。\n导入 Android 设置：选择 Android 端 shared_prefs 文件夹中的 com.xjs.ehviewer_preferences.xml。")
+            Text("导出内容包括下载列表、历史、快速搜索、本地收藏、书签、过滤器、黑名单，与 Android 版 EhViewer 的导出文件兼容，可互相导入。导出后可通过系统面板保存到“文件”或分享给其他设备。\n导入 Android 设置：选择 Android 端 shared_prefs 文件夹中的 com.xjs.ehviewer_preferences.xml。")
         }
     }
 
     private func exportData() {
         exporting = true
         let db = model.database
-        let dir = model.directories.externalDataDir ?? FileManager.default.temporaryDirectory
+        // 隐藏模式下写入临时目录再分享，避免在 Documents/data 留下文件导致“文件”App 露出 EhViewer 目录
+        let hidden = model.isDownloadHidden
+        let dir = (hidden ? model.directories.tempDir : model.directories.externalDataDir)
+            ?? FileManager.default.temporaryDirectory
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd-HH-mm-ss"
@@ -185,7 +192,7 @@ struct AdvancedSettingsView: View {
         Task {
             do {
                 try await Task.detached { try db.exportDatabase(to: url, includeBlackListAndTags: true) }.value
-                exportedFile = ExportedFile(url: url)
+                exportedFile = ExportedFile(url: url, cleanupAfterShare: hidden)
             } catch {
                 model.toast.error(error)
             }

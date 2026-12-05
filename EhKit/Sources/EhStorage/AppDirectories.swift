@@ -17,6 +17,7 @@ import Foundation
 /// 所有 `xxxDir` 访问时自动创建目录（对应 `FileUtils.ensureDirectory`），创建失败返回 nil。
 public struct AppDirectories: Sendable {
     public static let download = "download"
+    public static let archive = "archive"
     public static let temp = "temp"
     public static let archiver = "archiver"
     public static let image = "image"
@@ -55,6 +56,50 @@ public struct AppDirectories: Sendable {
         self.init(documents: root.appendingPathComponent("Documents", isDirectory: true),
                   caches: root.appendingPathComponent("Caches", isDirectory: true),
                   applicationSupport: root.appendingPathComponent("Application Support", isDirectory: true))
+    }
+
+    // MARK: - 下载与归档路径（不创建目录，供迁移与检测使用）
+
+    public var publicDownloadDirURL: URL { documents.appendingPathComponent(Self.download, isDirectory: true) }
+    public var privateDownloadDirURL: URL { applicationSupport.appendingPathComponent(Self.download, isDirectory: true) }
+    public var publicArchiveDirURL: URL { documents.appendingPathComponent(Self.archive, isDirectory: true) }
+    public var privateArchiveDirURL: URL { applicationSupport.appendingPathComponent(Self.archive, isDirectory: true) }
+
+    /// 私有下载目录（Application Support/download，“文件”App 不可见，自动排除 iCloud 备份）
+    public var privateDownloadDir: URL? {
+        guard let url = Self.ensure(privateDownloadDirURL) else { return nil }
+        Self.setExcludedFromBackup(url, excluded: true)
+        return url
+    }
+
+    /// 私有导入压缩包目录（Application Support/archive，自动排除 iCloud 备份）
+    public var privateArchiveDir: URL? {
+        guard let url = Self.ensure(privateArchiveDirURL) else { return nil }
+        Self.setExcludedFromBackup(url, excluded: true)
+        return url
+    }
+
+    /// 公开导入压缩包目录（Documents/archive，“文件”App 可见）
+    public var publicArchiveDir: URL? { Self.ensure(publicArchiveDirURL) }
+
+    /// 根据隐私设置返回生效的下载根目录
+    public func downloadDir(hidden: Bool) -> URL? {
+        hidden ? privateDownloadDir : defaultDownloadDir
+    }
+
+    /// 根据隐私设置返回生效的导入压缩包目录
+    public func archiveDir(hidden: Bool) -> URL? {
+        hidden ? privateArchiveDir : publicArchiveDir
+    }
+
+    /// 标记目录是否排除系统（iCloud / 整机）备份
+    public static func setExcludedFromBackup(_ url: URL, excluded: Bool = true) {
+        #if os(iOS) || os(macOS) || os(tvOS) || os(watchOS)
+        var target = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = excluded
+        try? target.setResourceValues(values)
+        #endif
     }
 
     // MARK: - 用户可见目录（对应 getDirInExternalAppDir）

@@ -73,6 +73,10 @@ final class AppModel {
         }
         database = db
         db.maxHistoryCount = settings.historyInfoSize
+        // 选项 A：全新安装默认私有隐藏；检测到老版本 Documents/download 数据时先保持可见，由用户一键迁入
+        DownloadStorageMigrator.initializePrivacyDefaultIfNeeded(
+            settings: settings, directories: dirs, database: db
+        )
         filter = (try? EhFilter(database: db)) ?? { try! EhFilter(database: EhDatabase.inMemory()) }()
 
         let cookieFile = dirs.applicationSupport.appendingPathComponent("cookies.json")
@@ -127,7 +131,8 @@ final class AppModel {
                                       spiderInfoCache: spiderEnv.spiderInfoCache,
                                       downloadOrderAsc: settings.downloadOrderAsc)
         downloads = manager
-        downloadTags = DownloadTagIndex(database: db)
+        let tagIndex = DownloadTagIndex(database: db)
+        downloadTags = tagIndex
         let tempDir = dirs.tempDir ?? FileManager.default.temporaryDirectory
         archiver = ArchiverDownloader(
             provider: DefaultArchiveProvider(client: http, siteProvider: { settingsRef.gallerySite }),
@@ -141,8 +146,14 @@ final class AppModel {
         displayName = settings.displayName
         avatarURL = settings.avatar
         self.startupError = startupError
+        tagIndex.onTagsSaved = { [weak self] gids in
+            self?.syncSidecarMetadata(for: gids)
+        }
 
-        Task { _ = await self.loadTagTranslation() }
+        Task {
+            _ = await self.loadTagTranslation()
+            self.syncMissingSidecarMetadataInBackground()
+        }
         Task { await self.archiver.resumePending() }
         Task.detached(priority: .utility) {
             sharedImageCache?.scan()
@@ -162,12 +173,190 @@ final class AppModel {
         var env = SpiderEnvironment(
             site: settings.gallerySite,
             provider: DefaultGalleryPageProvider(client: http, site: settings.gallerySite, fixThumbUrl: settings.fixThumbUrl),
-            directories: directories, database: database, downloadRoot: nil, settings: settings,
+            directories: directories, database: database,
+            downloadRoot: directories.downloadDir(hidden: settings.hideDownloadFiles),
+            settings: settings,
             imageCache: imageCache
         )
         // 页失败原因、限流暂停、补下轮次写入下载日志
         env.diagnostics = { DownloadLog.write($0) }
         return env
+    }
+
+    // MARK: 隐私存储与伴生元数据
+
+    /// 下载内容当前是否在“文件”App 中隐藏（位于 Application Support 私有存储）
+    var isDownloadHidden: Bool {
+        setting(\.hideDownloadFiles)
+    }
+
+    /// 当前生效的下载根目录（隐藏→Application Support/download，可见→Documents/download）
+    var activeDownloadDir: URL? {
+        directories.downloadDir(hidden: settings.hideDownloadFiles)
+    }
+
+    /// 当前生效的导入压缩包目录
+    var activeArchiveDir: URL? {
+        directories.archiveDir(hidden: settings.hideDownloadFiles)
+    }
+
+    /// 是否在下载页顶部显示“迁入私有存储”提示条（老版本升级后有旧下载且尚未隐藏/关闭）
+    var shouldShowStoragePrivacyBanner: Bool {
+        !isDownloadHidden && !setting(\.hideStorageBannerDismissed) && !downloads.order.isEmpty
+    }
+
+    /// 切换“在‘文件’中隐藏下载”并安全搬迁下载目录与导入压缩包
+    @discardableResult
+    func setDownloadFilesHidden(_ hidden: Bool) async throws -> DownloadStorageMigrator.MigrationResult {
+        guard settings.hideDownloadFiles != hidden else { return DownloadStorageMigrator.MigrationResult() }
+        downloads.stopAllDownload()
+        let dirs = directories
+        let db = database
+        let result = try await Task.detached(priority: .userInitiated) {
+            try DownloadStorageMigrator.migrate(directories: dirs, database: db, toHidden: hidden)
+        }.value
+        settings.hideDownloadFiles = hidden
+        if hidden { settings.hideStorageBannerDismissed = true }
+        downloads.location.root = directories.downloadDir(hidden: hidden)
+        downloads.reloadFromDatabase()
+        settingsDidChange()
+        return result
+    }
+
+    /// 在后台为指定画廊同步落盘 `ComicInfo.xml` 与 `eh-metadata.json`（含中文标签）
+    func syncSidecarMetadata(for gids: [Int64]) {
+        guard !gids.isEmpty else { return }
+        let items: [(DownloadInfo, URL)] = gids.compactMap { gid in
+            guard let info = downloads.downloadInfo(gid),
+                  !DownloadManager.isLocalArchive(info),
+                  let dir = downloads.downloadDirectory(for: gid) else { return nil }
+            return (info, dir)
+        }
+        guard !items.isEmpty else { return }
+        let db = database
+        let site = settings.gallerySite
+        let preferJpn = settings.showJpnTitle
+        let translation = tagTranslation
+        Task.detached(priority: .utility) {
+            let tagRows = (try? db.galleryTags(gids: items.map(\.0.gid))) ?? []
+            let tagsByGid = Dictionary(tagRows.map { ($0.gid, $0) }, uniquingKeysWith: { _, b in b })
+            for (info, dir) in items {
+                _ = try? GalleryMetadataWriter.write(
+                    info: info,
+                    tags: tagsByGid[info.gid],
+                    pages: info.total > 0 ? info.total : nil,
+                    to: dir,
+                    site: site,
+                    preferJapanese: preferJpn,
+                    translation: translation
+                )
+            }
+        }
+    }
+
+    /// 启动后静默为尚未生成伴生元数据的已完成画廊补写 `ComicInfo.xml` 与 `eh-metadata.json`
+    func syncMissingSidecarMetadataInBackground() {
+        let items: [(DownloadInfo, URL)] = downloads.allInfoList.compactMap { info in
+            guard info.state == DownloadInfo.stateFinish,
+                  !DownloadManager.isLocalArchive(info),
+                  let dir = downloads.downloadDirectory(for: info.gid) else { return nil }
+            return (info, dir)
+        }
+        guard !items.isEmpty else { return }
+        let db = database
+        let site = settings.gallerySite
+        let preferJpn = settings.showJpnTitle
+        let translation = tagTranslation
+        Task.detached(priority: .background) {
+            let missing = items.filter { !GalleryMetadataWriter.hasSidecarMetadata(in: $0.1) }
+            guard !missing.isEmpty else { return }
+            let tagRows = (try? db.galleryTags(gids: missing.map(\.0.gid))) ?? []
+            let tagsByGid = Dictionary(tagRows.map { ($0.gid, $0) }, uniquingKeysWith: { _, b in b })
+            for (info, dir) in missing {
+                _ = try? GalleryMetadataWriter.write(
+                    info: info,
+                    tags: tagsByGid[info.gid],
+                    pages: info.total > 0 ? info.total : nil,
+                    to: dir,
+                    site: site,
+                    preferJapanese: preferJpn,
+                    translation: translation
+                )
+            }
+        }
+    }
+
+    /// 全量补齐缺失 Tag（经 gdata，零图片配额）并为所有已有画廊目录重新落盘最新 `ComicInfo.xml` 与 `eh-metadata.json`
+    func backfillAllDownloadMetadata(
+        onProgress: @escaping @MainActor (Int, Int) -> Void = { _, _ in }
+    ) async -> (written: Int, failed: Int) {
+        let allInfos = downloads.allInfoList
+        // 1. 通过 gdata 补齐尚未缓存标签的非本地画廊（不消耗图片配额）
+        let ehInfos = allInfos.filter { !DownloadDisplay.isLocal($0) && !($0.token ?? "").isEmpty }
+        let cachedGids = Set(((try? database.galleryTags(gids: ehInfos.map(\.gid))) ?? []).map(\.gid))
+        let missingTagInfos = ehInfos.filter { !cachedGids.contains($0.gid) }
+        if !missingTagInfos.isEmpty {
+            let targets = missingTagInfos.map { GalleryInfo(gid: $0.gid, token: $0.token ?? "") }
+            var start = 0
+            while start < targets.count {
+                let end = min(start + EhAPI.maxGdataRequestSize, targets.count)
+                let filled = await api.fillGalleryListByApiBestEffort(Array(targets[start..<end]), referer: site.referer)
+                let rows = filled.compactMap { gi -> GalleryTags? in
+                    guard let tags = gi.simpleTags, !tags.isEmpty else { return nil }
+                    return GalleryTags(gid: gi.gid, namespacedTags: tags)
+                }
+                if !rows.isEmpty {
+                    let db = database
+                    await Task.detached(priority: .utility) {
+                        for row in rows { try? db.saveGalleryTags(row) }
+                    }.value
+                }
+                start = end
+                if start < targets.count { try? await Task.sleep(for: .milliseconds(400)) }
+            }
+            downloadTags.refresh(self)
+        }
+
+        // 2. 为所有存在本地目录的画廊写入最新 ComicInfo.xml + eh-metadata.json（含中文标签）
+        let targets: [(DownloadInfo, URL)] = allInfos.compactMap { info in
+            guard !DownloadManager.isLocalArchive(info),
+                  let dir = downloads.downloadDirectory(for: info.gid) else { return nil }
+            return (info, dir)
+        }
+        let total = targets.count
+        guard total > 0 else { return (0, 0) }
+        onProgress(0, total)
+
+        let db = database
+        let currentSite = settings.gallerySite
+        let preferJpn = settings.showJpnTitle
+        let translation = tagTranslation
+
+        return await Task.detached(priority: .userInitiated) {
+            let tagRows = (try? db.galleryTags(gids: targets.map(\.0.gid))) ?? []
+            let tagsByGid = Dictionary(tagRows.map { ($0.gid, $0) }, uniquingKeysWith: { _, b in b })
+            var written = 0
+            var failed = 0
+            for (idx, (info, dir)) in targets.enumerated() {
+                do {
+                    _ = try GalleryMetadataWriter.write(
+                        info: info,
+                        tags: tagsByGid[info.gid],
+                        pages: info.total > 0 ? info.total : nil,
+                        to: dir,
+                        site: currentSite,
+                        preferJapanese: preferJpn,
+                        translation: translation
+                    )
+                    written += 1
+                } catch {
+                    failed += 1
+                }
+                let done = idx + 1
+                await MainActor.run { onProgress(done, total) }
+            }
+            return (written, failed)
+        }.value
     }
 
     // MARK: 设置

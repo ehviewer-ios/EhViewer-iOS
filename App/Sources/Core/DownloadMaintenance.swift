@@ -1,11 +1,12 @@
 import Foundation
 import EhCore
+import EhStorage
 import EhSpider
 
 /// 下载目录维护操作。对应 Android `RestoreDownloadPreference`、`CleanRedundancyPreference`、
 /// `DownloadFragment.CleanInvalidDownloadTask`
 extension AppModel {
-    private var downloadRoot: URL? { directories.defaultDownloadDir }
+    private var downloadRoot: URL? { activeDownloadDir }
 
     private func subdirectories(of root: URL) -> [URL] {
         let fm = FileManager.default
@@ -13,48 +14,88 @@ extension AppModel {
         return items.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
     }
 
-    /// 恢复下载项：扫描下载目录中不在列表里的画廊目录（.ehviewer 或 ComicInfo.xml 中有 gid/token），
-    /// 通过 API 补全信息后加入下载列表。返回恢复数量；nil 表示下载目录不可用
+    /// 恢复下载项：扫描下载目录中不在列表里的画廊目录（.ehviewer、eh-metadata.json 或 ComicInfo.xml 中有 gid/token），
+    /// 优先用本地伴生元数据离线恢复完整信息与标签，缺失时再通过 API 补全。返回恢复数量；nil 表示下载目录不可用
     func restoreDownloadItems() async -> Int? {
         guard let root = downloadRoot else { return nil }
         let known = Set(downloads.order)
-        let candidates: [(gid: Int64, token: String, dirname: String)] = await Task.detached { [self] in
-            var result: [(Int64, String, String)] = []
+        struct Candidate: Sendable {
+            let gid: Int64
+            let token: String
+            let dirname: String
+            let sidecar: GallerySidecarMetadata?
+            let comicInfo: ComicInfo?
+        }
+        let candidates: [Candidate] = await Task.detached { [self] in
+            var result: [Candidate] = []
             for dir in await subdirectories(of: root) {
                 var gid: Int64 = -1
                 var token: String?
+                let meta = GalleryMetadataWriter.read(in: dir)
                 let siURL = dir.appendingPathComponent(SpiderNaming.spiderInfoFilename)
                 if let data = try? Data(contentsOf: siURL), let si = SpiderInfo.readHeader(data),
-                   si.gid >= 0, let t = si.token, !t.isEmpty {
+                   si.gid >= 0, let t = si.token, !t.isEmpty, t != DownloadManager.localToken {
                     gid = si.gid
                     token = t
                 }
-                if gid < 0 || token == nil {
-                    let comic = dir.appendingPathComponent("ComicInfo.xml")
-                    if let data = try? Data(contentsOf: comic), let r = ComicInfoParser.parse(data: data),
-                       r.gid >= 0, !r.token.isEmpty {
-                        gid = r.gid
-                        token = r.token
-                    }
+                if (gid < 0 || token == nil), let sidecar = meta.sidecar, sidecar.hasValidEhIdentity {
+                    gid = sidecar.gid
+                    token = sidecar.token
+                }
+                if (gid < 0 || token == nil), let r = meta.comicInfo?.ehIdentity, r.gid >= 0, !r.token.isEmpty {
+                    gid = r.gid
+                    token = r.token
                 }
                 guard gid >= 0, let token, !known.contains(gid) else { continue }
-                result.append((gid, token, dir.lastPathComponent))
+                result.append(Candidate(gid: gid, token: token, dirname: dir.lastPathComponent,
+                                        sidecar: meta.sidecar, comicInfo: meta.comicInfo))
             }
             return result
         }.value
         guard !candidates.isEmpty else { return 0 }
 
-        let placeholders = candidates.map { GalleryInfo(gid: $0.gid, token: $0.token) }
-        let filled = await api.fillGalleryListByApiBestEffort(placeholders, referer: site.referer)
+        // 仅对本地伴生元数据缺少标题或标签的条目联网补全
+        let needApi = candidates.filter { ($0.sidecar?.title?.isEmpty ?? true) || ($0.sidecar?.tags.isEmpty ?? true) }
+        let placeholders = needApi.map { GalleryInfo(gid: $0.gid, token: $0.token) }
+        let filled = placeholders.isEmpty ? [] : await api.fillGalleryListByApiBestEffort(placeholders, referer: site.referer)
         let byGid = Dictionary(filled.map { ($0.gid, $0) }, uniquingKeysWith: { a, _ in a })
         var count = 0
         for c in candidates {
-            var info = byGid[c.gid] ?? GalleryInfo(gid: c.gid, token: c.token)
+            var info: GalleryInfo
+            if let sidecar = c.sidecar {
+                info = sidecar.toGalleryInfo()
+                if let remote = byGid[c.gid] {
+                    if info.thumb?.isEmpty ?? true { info.thumb = remote.thumb }
+                    if info.title?.isEmpty ?? true { info.title = remote.title }
+                    if info.titleJpn?.isEmpty ?? true { info.titleJpn = remote.titleJpn }
+                    if info.category == .unknown { info.category = remote.category }
+                }
+            } else if let remote = byGid[c.gid] {
+                info = remote
+            } else {
+                info = GalleryInfo(
+                    gid: c.gid,
+                    token: c.token,
+                    title: c.comicInfo?.title,
+                    titleJpn: c.comicInfo?.localizedSeries,
+                    category: c.comicInfo?.inferredCategory ?? .unknown,
+                    posted: c.comicInfo?.formattedDate,
+                    uploader: c.comicInfo?.writer ?? c.comicInfo?.publisher,
+                    rating: c.comicInfo?.communityRating ?? 0
+                )
+            }
             if info.title?.isEmpty ?? true { info.title = c.dirname.isEmpty ? String(c.gid) : c.dirname }
-            downloads.addDownload(info, label: nil)
+            let restoredLabel = c.sidecar?.downloadLabel
+            if let restoredLabel, !restoredLabel.isEmpty { downloads.addLabel(restoredLabel) }
+            downloads.addDownload(info, label: restoredLabel)
             try? database.putDownloadDirname(gid: c.gid, dirname: c.dirname)
+            let localTags = c.sidecar?.namespacedTags ?? c.comicInfo?.extractNamespacedTags() ?? byGid[c.gid]?.simpleTags ?? []
+            if !localTags.isEmpty {
+                try? database.saveGalleryTags(GalleryTags(gid: c.gid, namespacedTags: localTags))
+            }
             count += 1
         }
+        downloadTags.refresh(self)
         return count
     }
 

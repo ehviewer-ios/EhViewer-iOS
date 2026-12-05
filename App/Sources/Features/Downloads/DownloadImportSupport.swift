@@ -49,28 +49,48 @@ enum DownloadImporter {
     static func run(_ kind: DownloadImportKind, urls: [URL], label: String?, model: AppModel) async -> Summary {
         var summary = Summary()
         let manager = model.downloads
+        let restoreOriginalLabel = (label == nil)
+        let archiveDir = DownloadDisplay.importedArchiveDirectory(model)
         for url in urls {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             switch kind {
             case .archive:
                 do {
-                    // 复制进 App（Documents/archive），之后阅读不再依赖外部文件权限
-                    try await manager.importArchive(url, copyInto: DownloadDisplay.importedArchiveDirectory(model),
-                                                    label: label)
+                    // 含 Eh 元数据的 CBZ 直接还原为原生下载项；普通压缩包复制进当前归档目录
+                    try await manager.importArchive(url, copyInto: archiveDir,
+                                                    label: label, restoreOriginalLabel: restoreOriginalLabel)
                     summary.imported += 1
                 } catch {
                     record(error, name: url.lastPathComponent, into: &summary)
                 }
             case .folder:
-                do {
-                    try await manager.importFolder(url, label: label, move: false)
-                    summary.imported += 1
-                } catch {
-                    record(error, name: url.lastPathComponent, into: &summary)
+                // 若文件夹中是批量导出的 .cbz/.zip（含按标签分的子目录）且没有散图/画廊信息，直接批量导入全部压缩包
+                let isArchiveBundle: Bool = await Task.detached {
+                    DownloadManager.isArchiveBundleFolder(url)
+                }.value
+                if isArchiveBundle {
+                    let results = await manager.importArchivesInFolder(url, copyInto: archiveDir,
+                                                                       label: label,
+                                                                       restoreOriginalLabel: restoreOriginalLabel)
+                    for r in results {
+                        switch r {
+                        case .success: summary.imported += 1
+                        case let .failure(error): record(error, name: nil, into: &summary)
+                        }
+                    }
+                } else {
+                    do {
+                        try await manager.importFolder(url, label: label, move: false,
+                                                       restoreOriginalLabel: restoreOriginalLabel)
+                        summary.imported += 1
+                    } catch {
+                        record(error, name: url.lastPathComponent, into: &summary)
+                    }
                 }
             case .downloadRoot:
-                let results = await manager.importDownloadRoot(url, label: label, move: false)
+                let results = await manager.importDownloadRoot(url, label: label, move: false,
+                                                               restoreOriginalLabel: restoreOriginalLabel)
                 for r in results {
                     switch r {
                     case .success: summary.imported += 1
@@ -78,6 +98,9 @@ enum DownloadImporter {
                     }
                 }
             }
+        }
+        if summary.imported > 0 {
+            model.downloadTags.refresh(model)
         }
         return summary
     }
@@ -91,17 +114,21 @@ enum DownloadImporter {
         summary.failures.append(name.map { "\($0)（\(msg)）" } ?? msg)
     }
 
-    /// 删除下载项；deleteFiles 时一并删除导入时复制进 Documents/archive 的压缩包
-    /// （`DownloadManager` 只删除位于下载根目录内的压缩包）
+    /// 删除下载项；deleteFiles 时一并删除导入时复制进当前归档目录（私有或公开）的压缩包
     static func delete(_ gids: [Int64], deleteFiles: Bool, model: AppModel) {
         var copies: [URL] = []
         if deleteFiles {
-            let dir = DownloadDisplay.importedArchiveDirectory(model).standardizedFileURL.path
+            let candidateDirs = [
+                model.directories.privateArchiveDirURL.standardizedFileURL.path,
+                model.directories.publicArchiveDirURL.standardizedFileURL.path,
+            ]
             for gid in gids {
-                guard let info = model.downloads.downloadInfo(gid), DownloadManager.isLocalArchive(info),
-                      let s = info.archiveUri, let u = URL(string: s), u.isFileURL,
-                      u.standardizedFileURL.path.hasPrefix(dir + "/") else { continue }
-                copies.append(u)
+                guard let info = model.downloads.downloadInfo(gid),
+                      let u = DownloadDisplay.resolvedArchiveURL(info, model: model) else { continue }
+                let path = u.standardizedFileURL.path
+                if candidateDirs.contains(where: { path.hasPrefix($0 + "/") }) {
+                    copies.append(u)
+                }
             }
         }
         if gids.count == 1, let gid = gids.first {
