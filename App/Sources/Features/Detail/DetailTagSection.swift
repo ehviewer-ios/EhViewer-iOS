@@ -9,6 +9,7 @@ struct DetailTagSection: View {
     @Environment(\.openURL) private var openURL
     let groups: [GalleryTagGroup]
     let navigate: (Route) -> Void
+    var onRequireSignIn: (String) -> Void = { _ in }
 
     @State private var pendingFilter: String?
 
@@ -28,7 +29,7 @@ struct DetailTagSection: View {
                                 .padding(.horizontal, 8).padding(.vertical, 5)
                                 .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                                 .gridColumnAlignment(.trailing)
-                            DetailFlowLayout(spacing: 6, lineSpacing: 6) {
+                            DetailFlowLayout(spacing: 6, lineSpacing: 10) {
                                 ForEach(group.tags, id: \.self) { tag in
                                     tagChip(group: group.groupName, tag: tag)
                                 }
@@ -38,16 +39,16 @@ struct DetailTagSection: View {
                 }
             }
         }
-        .confirmationDialog(
+        .alert(
             "屏蔽标签“\(pendingFilter ?? "")”？",
-            isPresented: Binding(get: { pendingFilter != nil }, set: { if !$0 { pendingFilter = nil } }),
-            titleVisibility: .visible
+            isPresented: Binding(get: { pendingFilter != nil }, set: { if !$0 { pendingFilter = nil } })
         ) {
             Button("加入过滤器", role: .destructive) {
                 if let tag = pendingFilter { addFilter(tag) }
             }
+            Button("取消", role: .cancel) {}
         } message: {
-            Text("包含此标签的画廊将不会出现在列表中")
+            Text("包含此标签的画廊将不会出现在列表中。")
         }
     }
 
@@ -83,8 +84,8 @@ struct DetailTagSection: View {
                 .lineLimit(1)
                 .padding(.horizontal, 9).padding(.vertical, 5)
                 .background(Color(.tertiarySystemFill), in: Capsule())
-                // 触控区向外扩到约 44pt 高（不改变排版间距）
-                .contentShape(.interaction, DetailExpandedHitShape(dx: 3, dy: 9))
+                // 与 lineSpacing: 10 匹配，上下各扩 5pt，扩大触控区且不与相邻行重叠
+                .contentShape(.interaction, DetailExpandedHitShape(dx: 3, dy: 5))
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(model.displayNamespace(group))：\(shown)")
@@ -103,7 +104,7 @@ struct DetailTagSection: View {
     /// 加入 My Tags（关注 / 隐藏）
     private func watch(_ tag: String, hide: Bool) {
         guard model.isSignedIn else {
-            model.toast.show("请先登录", systemImage: "person.crop.circle.badge.exclamationmark")
+            onRequireSignIn("登录后才能使用 My Tags 关注或隐藏标签。")
             return
         }
         let api = model.api
@@ -113,7 +114,7 @@ struct DetailTagSection: View {
             do {
                 let param = TagPushParam(tagNameNew: tag, tagWatchNew: hide ? nil : "on", tagHiddenNew: hide ? "on" : nil)
                 if try await api.addTag(url: url, param: param) == nil {
-                    toast.show("请先登录", systemImage: "person.crop.circle.badge.exclamationmark")
+                    onRequireSignIn("登录状态已失效，请重新登录后再试。")
                 } else {
                     toast.show(hide ? "已隐藏 \(tag)" : "已关注 \(tag)", systemImage: hide ? "eye.slash" : "eye")
                 }

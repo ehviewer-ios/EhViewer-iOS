@@ -31,13 +31,11 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
     /// 「固定比例」缩放值（相对原始像素）
     private var fixedZoom: CGFloat = 1
 
-    /// 中间区域单击（需等待双击失败）
+    /// 单击（工具栏关闭时等待双击失败，与 Apple Books 一致全屏支持双击缩放；工具栏展开时立即收起）
     private let singleTap = UITapGestureRecognizer()
-    /// 边缘区域单击（立即翻页，不等待双击）
-    private let edgeTap = UITapGestureRecognizer()
     private let doubleTap = UITapGestureRecognizer()
     private let pinch = UIPinchGestureRecognizer()
-    /// 下滑关闭
+    /// 下滑关闭（仅翻页模式启用）
     private let dismissPan = UIPanGestureRecognizer()
     /// 下滑关闭期间被临时停用的滚动手势
     private var suspendedPans: [UIGestureRecognizer] = []
@@ -73,14 +71,13 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
         }
 
         singleTap.addTarget(self, action: #selector(handleSingleTap(_:)))
-        edgeTap.addTarget(self, action: #selector(handleSingleTap(_:)))
         doubleTap.addTarget(self, action: #selector(handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
         singleTap.require(toFail: doubleTap)
         pinch.addTarget(self, action: #selector(handlePinch(_:)))
         dismissPan.addTarget(self, action: #selector(handleDismissPan(_:)))
         dismissPan.maximumNumberOfTouches = 1
-        for g in [singleTap, edgeTap, doubleTap, pinch, dismissPan] as [UIGestureRecognizer] {
+        for g in [singleTap, doubleTap, pinch, dismissPan] as [UIGestureRecognizer] {
             g.delegate = self
             view.addGestureRecognizer(g)
         }
@@ -245,8 +242,10 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
 
     /// 音量上 = 上一页，音量下 = 下一页；「反转音量键」交换
     private func volumeKey(up: Bool) {
+        viewModel.pauseAutoTurnForUserInteraction()
         let previous = up != config.reverseVolumePage
-        if previous { turnPrevious(animated: true) } else { turnNext(animated: true) }
+        let moved = previous ? turnPrevious(animated: true) : turnNext(animated: true)
+        if !moved { viewModel.notifyBoundary(isStart: previous) }
     }
 
     // MARK: - 页 / item 映射
@@ -455,6 +454,9 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
         let cell = collectionView.dequeueReusableCell(withReuseIdentifier: ReaderPagerCell.reuseID, for: indexPath) as! ReaderPagerCell
         cell.configure(page: page, state: state, options: pagerOptions, decoder: decoder)
         cell.onRetry = { [weak self] p in self?.viewModel.retry(p) }
+        cell.onUserZoomBegin = { [weak self] in
+            self?.viewModel.pauseAutoTurnForUserInteraction()
+        }
         cell.onUserZoom = { [weak self] scale in
             guard let self, self.config.scaling == .fixed else { return }
             self.fixedZoom = scale
@@ -522,6 +524,7 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
         guard scrollView === collectionView else { return }
         pendingTargetItem = nil
         pendingTargetY = nil
+        viewModel.pauseAutoTurnForUserInteraction()
     }
 
     func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
@@ -548,10 +551,16 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
         return .menu
     }
 
+    /// 当前页 cell（翻页或条漫模式均支持）
+    var currentPageCell: ReaderPageCell? {
+        guard let cv = collectionView, pageCount > 0 else { return nil }
+        return cv.cellForItem(at: IndexPath(item: currentItem, section: 0)) as? ReaderPageCell
+    }
+
     /// 当前翻页模式 cell
     private var currentPagerCell: ReaderPagerCell? {
-        guard !isVertical, let cv = collectionView, pageCount > 0 else { return nil }
-        return cv.cellForItem(at: IndexPath(item: currentItem, section: 0)) as? ReaderPagerCell
+        guard !isVertical else { return nil }
+        return currentPageCell as? ReaderPagerCell
     }
 
     /// 页面已放大（此时边缘点按不翻页，所有点按都按中间区域处理）
@@ -562,17 +571,12 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         if touch.view is UIControl { return false }
-        guard gestureRecognizer === singleTap || gestureRecognizer === edgeTap || gestureRecognizer === doubleTap else {
-            return true
+        // 工具栏展开时禁用双击，使 singleTap 立即收起工具栏而无需等待双击超时；
+        // 工具栏隐藏时全屏均接受双击缩放（与 Apple Books 一致）
+        if gestureRecognizer === doubleTap {
+            return !viewModel.showChrome
         }
-        // 工具栏展开时单击立刻收起（不等待双击，也不触发双击缩放）
-        if viewModel.showChrome {
-            return gestureRecognizer === edgeTap
-        }
-        // 边缘区域的点按交给 edgeTap（不等待双击），中间区域交给 singleTap / doubleTap
-        let onEdge = !isZoomedIn
-            && Self.tapZone(at: touch.location(in: view), in: view.bounds.size, vertical: isVertical) != .menu
-        return gestureRecognizer === edgeTap ? onEdge : !onEdge
+        return true
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -596,23 +600,27 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
             return
         }
         switch Self.tapZone(at: g.location(in: view), in: view.bounds.size, vertical: isVertical) {
-        case .previous: pageLeft(animated: true)
-        case .next: pageRight(animated: true)
-        case .menu: viewModel.toggleChrome()
+        case .previous:
+            if !pageLeft(animated: true) {
+                viewModel.notifyBoundary(isStart: isVertical || !isRTL)
+            }
+        case .next:
+            if !pageRight(animated: true) {
+                viewModel.notifyBoundary(isStart: !isVertical && isRTL)
+            }
+        case .menu:
+            viewModel.toggleChrome()
         }
     }
 
     // MARK: 下滑关闭
 
     private func shouldBeginDismissPan() -> Bool {
-        guard let cv = collectionView, pageCount > 0 else { return false }
+        // 条漫模式纵向滚动本身与下滑关闭冲突，关闭此手势（通过工具栏关闭按钮退出）
+        guard !isVertical, let cv = collectionView, pageCount > 0 else { return false }
         let v = dismissPan.velocity(in: view)
         // 只接受明显向下的拖动
         guard v.y > 0, v.y > abs(v.x) * 1.5 else { return false }
-        if isVertical {
-            guard (verticalLayout?.zoom ?? 1) <= 1.01 else { return false }
-            return cv.contentOffset.y <= 0.5
-        }
         guard !cv.isDecelerating, let cell = currentPagerCell else { return false }
         return cell.allowsDismissPan
     }
@@ -661,6 +669,7 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
 
     @objc private func handleDoubleTap(_ g: UITapGestureRecognizer) {
         guard let cv = collectionView else { return }
+        viewModel.pauseAutoTurnForUserInteraction()
         if isVertical {
             toggleVerticalZoom(at: g.location(in: cv))
             return
@@ -676,11 +685,13 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
     func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
                                 configurationForMenuAtLocation location: CGPoint) -> UIContextMenuConfiguration? {
         guard let cell = interaction.view as? ReaderPageCell, cell.page >= 0 else { return nil }
+        viewModel.pauseAutoTurnForUserInteraction()
         let page = cell.page
         // 分享弹出框锚点：长按位置（窗口坐标）
         let anchor = cell.convert(CGRect(origin: location, size: CGSize(width: 1, height: 1)), to: nil)
         let image = cell.displayedImage
         let canPlay = cell.canPlayAnimation
+        let isAnimating = cell.isAnimating
         let bounds = view.bounds.size
         return UIContextMenuConfiguration(identifier: nil, previewProvider: {
             image.map { ReaderMenuPreviewController(image: $0, maxSize: bounds) }
@@ -691,6 +702,10 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
                 children.append(UIAction(title: "播放动图", image: UIImage(systemName: "play.circle")) { _ in
                     cell?.playAnimation()
                 })
+            } else if isAnimating {
+                children.append(UIAction(title: "暂停动图", image: UIImage(systemName: "pause.circle")) { _ in
+                    cell?.pauseAnimation()
+                })
             }
             children.append(UIMenu(title: "", options: .displayInline, children: self.pageMenuActions(page, anchor: anchor)))
             return UIMenu(title: "第 \(page + 1) 页", children: children)
@@ -700,10 +715,12 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
     /// 页面操作（与工具栏“更多”菜单一致）
     private func pageMenuActions(_ page: Int, anchor: CGRect?) -> [UIMenuElement] {
         let vm = viewModel
+        let loaded = vm.state(of: page).fileURL != nil
+        let imageAttrs: UIMenuElement.Attributes = loaded ? [] : .disabled
         return [
-            UIAction(title: "分享", image: UIImage(systemName: "square.and.arrow.up")) { _ in vm.share(page, sourceRect: anchor) },
-            UIAction(title: "保存到相册", image: UIImage(systemName: "square.and.arrow.down")) { _ in vm.saveToPhotos(page) },
-            UIAction(title: "复制图片", image: UIImage(systemName: "doc.on.doc")) { _ in vm.copyImage(page) },
+            UIAction(title: "分享", image: UIImage(systemName: "square.and.arrow.up"), attributes: imageAttrs) { _ in vm.share(page, sourceRect: anchor) },
+            UIAction(title: "保存到相册", image: UIImage(systemName: "square.and.arrow.down"), attributes: imageAttrs) { _ in vm.saveToPhotos(page) },
+            UIAction(title: "复制图片", image: UIImage(systemName: "doc.on.doc"), attributes: imageAttrs) { _ in vm.copyImage(page) },
             UIAction(title: "刷新本页", image: UIImage(systemName: "arrow.clockwise")) { _ in vm.refresh(page) },
         ]
     }
@@ -758,6 +775,7 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
         let locInView = CGPoint(x: loc.x - cv.contentOffset.x, y: loc.y - cv.contentOffset.y)
         switch g.state {
         case .began:
+            viewModel.pauseAutoTurnForUserInteraction()
             // 捏合期间停用滚动手势，避免两者同时修改 contentOffset
             cv.panGestureRecognizer.isEnabled = false
             pinchStartZoom = layout.zoom
@@ -801,16 +819,22 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
     override var canBecomeFirstResponder: Bool { true }
 
     override var keyCommands: [UIKeyCommand]? {
-        let defs: [(String, UIKeyModifierFlags, Selector, String)] = [
-            (UIKeyCommand.inputLeftArrow, [], #selector(keyLeft), "向左翻页"),
-            (UIKeyCommand.inputRightArrow, [], #selector(keyRight), "向右翻页"),
-            (UIKeyCommand.inputUpArrow, [], #selector(keyPrevious), "上一页"),
-            (UIKeyCommand.inputDownArrow, [], #selector(keyNext), "下一页"),
-            (UIKeyCommand.inputPageUp, [], #selector(keyPrevious), "上一页"),
-            (UIKeyCommand.inputPageDown, [], #selector(keyNext), "下一页"),
-            (" ", [], #selector(keyNext), "下一页"),
-            (" ", .shift, #selector(keyPrevious), "上一页"),
+        var defs: [(String, UIKeyModifierFlags, Selector, String)] = []
+        if !isVertical {
+            defs += [
+                (UIKeyCommand.inputLeftArrow, [], #selector(keyLeft), "向左翻页"),
+                (UIKeyCommand.inputRightArrow, [], #selector(keyRight), "向右翻页"),
+            ]
+        }
+        defs += [
+            (UIKeyCommand.inputUpArrow, [], #selector(keyPrevious), isVertical ? "向上一屏" : "上一页"),
+            (UIKeyCommand.inputDownArrow, [], #selector(keyNext), isVertical ? "向下一屏" : "下一页"),
+            (UIKeyCommand.inputPageUp, [], #selector(keyPrevious), isVertical ? "向上一屏" : "上一页"),
+            (UIKeyCommand.inputPageDown, [], #selector(keyNext), isVertical ? "向下一屏" : "下一页"),
+            (" ", [], #selector(keyNext), isVertical ? "向下一屏" : "下一页"),
+            (" ", .shift, #selector(keyPrevious), isVertical ? "向上一屏" : "上一页"),
             ("\r", [], #selector(keyMenu), "显示 / 隐藏工具栏"),
+            (UIKeyCommand.inputEscape, [], #selector(keyClose), "关闭阅读器"),
         ]
         return defs.map { input, modifiers, action, title in
             let c = UIKeyCommand(input: input, modifierFlags: modifiers, action: action)
@@ -820,11 +844,24 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
         }
     }
 
-    @objc private func keyLeft() { pageLeft(animated: true) }
-    @objc private func keyRight() { pageRight(animated: true) }
-    @objc private func keyNext() { turnNext(animated: true) }
-    @objc private func keyPrevious() { turnPrevious(animated: true) }
+    @objc private func keyLeft() {
+        viewModel.pauseAutoTurnForUserInteraction()
+        if !pageLeft(animated: true) { viewModel.notifyBoundary(isStart: isVertical || !isRTL) }
+    }
+    @objc private func keyRight() {
+        viewModel.pauseAutoTurnForUserInteraction()
+        if !pageRight(animated: true) { viewModel.notifyBoundary(isStart: !isVertical && isRTL) }
+    }
+    @objc private func keyNext() {
+        viewModel.pauseAutoTurnForUserInteraction()
+        if !turnNext(animated: true) { viewModel.notifyBoundary(isStart: false) }
+    }
+    @objc private func keyPrevious() {
+        viewModel.pauseAutoTurnForUserInteraction()
+        if !turnPrevious(animated: true) { viewModel.notifyBoundary(isStart: true) }
+    }
     @objc private func keyMenu() { viewModel.toggleChrome() }
+    @objc private func keyClose() { viewModel.requestClose() }
 
     // MARK: - 分享
 

@@ -8,6 +8,8 @@ struct CommentRow<MenuContent: View>: View {
     var compact = false
     /// 正在处理（例如拉取评论原文），在操作菜单位置显示进度
     var isBusy = false
+    /// 正在提交赞/踩投票，防止双击重复请求
+    var isVoting = false
     var onVote: ((Int) -> Void)?
     /// 行尾“更多”菜单内容（复制、编辑、投票详情、拉黑等）
     @ViewBuilder var menu: () -> MenuContent
@@ -64,6 +66,8 @@ struct CommentRow<MenuContent: View>: View {
                                 .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Rectangle())
                         }
+                        .disabled(isVoting)
+                        .opacity(isVoting ? 0.45 : 1)
                         .accessibilityLabel(comment.voteUpEd ? "取消赞" : "赞")
                     }
                     Text(CommentFormat.scoreText(comment.score))
@@ -76,6 +80,8 @@ struct CommentRow<MenuContent: View>: View {
                                 .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Rectangle())
                         }
+                        .disabled(isVoting)
+                        .opacity(isVoting ? 0.45 : 1)
                         .accessibilityLabel(comment.voteDownEd ? "取消踩" : "踩")
                     }
                 }

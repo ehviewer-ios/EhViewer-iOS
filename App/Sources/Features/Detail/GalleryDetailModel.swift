@@ -27,7 +27,9 @@ final class GalleryDetailModel {
 
     /// 阅读进度（从 0 开始的页码）；0 或 nil 表示没有进度
     private(set) var readProgress: Int?
-    private var isSearchingCover = false
+    private(set) var isSearchingCover = false
+    /// 已同步到的全局评论更新版本号（防止下拉刷新详情后被旧评论覆盖）
+    @ObservationIgnored private var appliedCommentRevision = 0
 
     private var historyWritten = false
     private var didSetup = false
@@ -92,6 +94,7 @@ final class GalleryDetailModel {
             detail = d
             token = d.token.isEmpty ? token : d.token
             error = nil
+            appliedCommentRevision = app.commentUpdatesRevision
             writeHistory(d.info, app)
             app.downloadTags.record(gid: d.gid, groups: d.tags, isDownloaded: app.downloads.containDownloadInfo(d.gid))
             refreshLocalState(app)
@@ -191,6 +194,7 @@ final class GalleryDetailModel {
                 try app.database.putLocalFavorite(gi)
                 isLocalFavorite = true
                 detail?.info.favoriteSlot = -1
+                app.recordFavoriteChange(gid: gid, slot: -1, name: nil)
                 Haptics.success()
                 return nil
             } catch {
@@ -215,27 +219,24 @@ final class GalleryDetailModel {
             detail?.isFavorited = true
             detail?.info.favoriteSlot = slot
             detail?.info.favoriteName = name
+            app.recordFavoriteChange(gid: gid, slot: slot, name: name)
             Haptics.success()
             return nil
         } catch {
             if Self.isCancellation(error) { return error }
             Haptics.error()
             if showErrorToast {
-                app.toast.show("收藏失败：\(error.localizedDescription)", systemImage: "exclamationmark.circle")
+                app.toast.showError("收藏失败：\(error.localizedDescription)")
             }
             return error
         }
     }
 
-    func removeFavorite(_ app: AppModel) async {
-        guard !isModifyingFavorite else { return }
+    @discardableResult
+    func removeFavorite(_ app: AppModel, showErrorToast: Bool = true) async -> Error? {
+        guard !isModifyingFavorite else { return CancellationError() }
         isModifyingFavorite = true
         defer { isModifyingFavorite = false }
-        if isLocalFavorite {
-            try? app.database.removeLocalFavorites(gid: gid)
-            isLocalFavorite = false
-            if !cloudFavorited { detail?.info.favoriteSlot = -2 }
-        }
         if cloudFavorited {
             do {
                 try await app.api.addFavorites(gid: gid, token: token, dstCat: -1)
@@ -243,17 +244,25 @@ final class GalleryDetailModel {
                 cloudSlot = nil
                 cloudFavName = nil
                 detail?.isFavorited = false
-                detail?.info.favoriteSlot = -2
                 detail?.info.favoriteName = nil
             } catch {
                 if !Self.isCancellation(error) {
                     Haptics.error()
-                    app.toast.show("移除收藏失败：\(error.localizedDescription)", systemImage: "exclamationmark.circle")
+                    if showErrorToast {
+                        app.toast.showError("移除收藏失败：\(error.localizedDescription)")
+                    }
                 }
-                return
+                return error
             }
         }
+        if isLocalFavorite {
+            try? app.database.removeLocalFavorites(gid: gid)
+            isLocalFavorite = false
+        }
+        detail?.info.favoriteSlot = -2
+        app.recordFavoriteChange(gid: gid, slot: -2, name: nil)
         Haptics.success()
+        return nil
     }
 
     /// 当前收藏的显示名
@@ -275,14 +284,23 @@ final class GalleryDetailModel {
         detail?.info.rating = r.rating
         detail?.ratingCount = r.ratingCount
         detail?.info.rated = true
+        app.recordRatingChange(gid: gid, rating: r.rating, rated: true)
         Haptics.success()
     }
 
     // MARK: - 其他
 
-    /// 评论页返回后同步评论（评论页可能有新评论）
-    func updateComments(_ list: GalleryCommentList) {
-        detail?.comments = list
+    /// 评论页返回后同步评论（新评论、投票或黑名单过滤）
+    func syncCommentsIfNeeded(_ app: AppModel) {
+        guard app.commentUpdatesRevision != appliedCommentRevision else { return }
+        appliedCommentRevision = app.commentUpdatesRevision
+        guard let updated = app.commentUpdates[gid], detail != nil else { return }
+        var filtered = updated
+        filtered.comments.removeAll { c in
+            guard let user = c.user else { return false }
+            return app.filter.isBlacklisted(user)
+        }
+        detail?.comments = filtered
     }
 
     /// 对应 `showSimilarGalleryList`：标题关键词 → 作者 tag → 上传者

@@ -7,70 +7,101 @@ struct GalleryPreviewsView: View {
     @Environment(AppModel.self) private var model
     @State private var vm: GalleryPreviewsModel
     @State private var showJump = false
-    @State private var jumpText = ""
+    /// 跳页完成后需要定位到的预览序号
+    @State private var scrollTarget: Int?
 
     init(detail: GalleryDetail) {
         _vm = State(initialValue: GalleryPreviewsModel(detail: detail))
     }
 
+    private var jumpByImagePage: Bool { vm.detail.info.pages > 1 }
+    private var maxJumpValue: Int { jumpByImagePage ? vm.detail.info.pages : max(vm.totalPages, 1) }
+
     var body: some View {
-        ScrollView {
-            if vm.firstPage > 0 {
-                Button {
-                    Task { await vm.loadPrevious(model) }
-                } label: {
-                    if vm.loadingPrevious {
-                        ProgressView()
-                    } else {
-                        Label("加载上一分页（\(vm.firstPage)/\(vm.totalPages)）", systemImage: "arrow.up")
-                    }
-                }
-                .buttonStyle(.bordered)
-                .padding(.top, 8)
-            }
+        ScrollViewReader { proxy in
+            ScrollView {
+                Color.clear.frame(height: 0).id("preview-top")
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: vm.isLarge ? 140 : 96), spacing: 10)], spacing: 14) {
-                ForEach(vm.items, id: \.position) { preview in
+                if vm.firstPage > 0 {
                     Button {
-                        model.openReader(vm.detail.info, page: preview.position)
+                        let anchor = vm.items.first?.position
+                        Task {
+                            await vm.loadPrevious(model)
+                            if let anchor {
+                                proxy.scrollTo(anchor, anchor: .top)
+                            }
+                        }
                     } label: {
-                        DetailPreviewCell(preview: preview, referer: model.site.referer)
+                        if vm.loadingPrevious {
+                            ProgressView()
+                        } else {
+                            Label("加载上一分页（\(vm.firstPage)/\(vm.totalPages)）", systemImage: "arrow.up")
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("第 \(preview.position + 1) 页")
+                    .buttonStyle(.bordered)
+                    .padding(.top, 8)
+                }
+
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: vm.isLarge ? 140 : 96), spacing: 10)], spacing: 14) {
+                    ForEach(vm.items, id: \.position) { preview in
+                        Button {
+                            model.openReader(vm.detail.info, page: preview.position)
+                        } label: {
+                            DetailPreviewCell(preview: preview, referer: model.site.referer)
+                        }
+                        .buttonStyle(.plain)
+                        .id(preview.position)
+                        .accessibilityLabel("第 \(preview.position + 1) 页")
+                    }
+                }
+                .padding(.horizontal)
+                .padding(.top, 8)
+
+                footer.padding(.bottom, 20)
+            }
+            .onChange(of: scrollTarget) { _, target in
+                guard let target else { return }
+                scrollTarget = nil
+                withAnimation {
+                    if target >= 0 {
+                        proxy.scrollTo(target, anchor: .top)
+                    } else {
+                        proxy.scrollTo("preview-top", anchor: .top)
+                    }
                 }
             }
-            .padding(.horizontal)
-            .padding(.top, 8)
-
-            footer.padding(.bottom, 20)
         }
         .navigationTitle(vm.detail.info.pages > 0 ? "预览（\(vm.detail.info.pages)）" : "预览")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    jumpText = ""
                     showJump = true
                 } label: {
                     Label("跳页", systemImage: "arrow.right.to.line")
                 }
-                .disabled(vm.totalPages <= 1)
+                .disabled(vm.totalPages <= 1 && vm.detail.info.pages <= 1)
             }
         }
-        .alert("跳转到预览分页", isPresented: $showJump) {
-            TextField("1 - \(vm.totalPages)", text: $jumpText)
-                .keyboardType(.numberPad)
-            Button("取消", role: .cancel) {}
-            Button("跳转") {
-                if let p = Int(jumpText), (1...max(vm.totalPages, 1)).contains(p) {
-                    Task { await vm.jump(to: p - 1, model) }
-                } else {
-                    model.toast.show("页码无效", systemImage: "exclamationmark.circle")
+        .sheet(isPresented: $showJump) {
+            PreviewJumpSheet(
+                title: jumpByImagePage ? "跳转到页码" : "跳转到预览分页",
+                maxNumber: maxJumpValue,
+                unit: jumpByImagePage ? "页" : "个预览分页"
+            ) { value in
+                Task {
+                    if jumpByImagePage {
+                        let target = await vm.jumpToImage(position: value - 1, model)
+                        scrollTarget = target ?? -1
+                    } else {
+                        await vm.jump(to: value - 1, model)
+                        scrollTarget = -1
+                    }
                 }
             }
-        } message: {
-            Text("共 \(vm.totalPages) 个预览分页")
+        }
+        .onChange(of: model.router.dismissSheetsTick) { _, _ in
+            showJump = false
         }
         .refreshable { await vm.jump(to: vm.firstPage, model) }
         .task { await vm.loadInitial(model) }
@@ -222,5 +253,95 @@ final class GalleryPreviewsModel {
             guard gen == generation else { return }
             if !GalleryDetailModel.isCancellation(error) { app.toast.error(error) }
         }
+    }
+
+    /// 按画廊真实页码（从 0 开始）跳转并定位到对应缩略图；返回最终应滚动到的 position
+    func jumpToImage(position: Int, _ app: AppModel) async -> Int? {
+        // 已加载列表中直接命中，无需额外请求
+        if items.contains(where: { $0.position == position }) {
+            return position
+        }
+        let perPage: Int = {
+            if let c = pages[0]?.count, c > 0 { return c }
+            if let c = pages.values.first(where: { !$0.isEmpty })?.count, c > 0 { return c }
+            if totalPages > 0, detail.info.pages > 0 {
+                return max(1, (detail.info.pages + totalPages - 1) / totalPages)
+            }
+            return isLarge ? 20 : 40
+        }()
+        let maxPage = max(totalPages - 1, 0)
+        var targetPage = min(max(position / perPage, 0), maxPage)
+        await jump(to: targetPage, app)
+        if items.contains(where: { $0.position == position }) { return position }
+        // 若服务器每页数量与估算略有偏差，向邻近一页修正一次
+        if let firstPos = items.first?.position, position < firstPos, targetPage > 0 {
+            targetPage -= 1
+            await jump(to: targetPage, app)
+        } else if let lastPos = items.last?.position, position > lastPos, targetPage < maxPage {
+            targetPage += 1
+            await jump(to: targetPage, app)
+        }
+        if items.contains(where: { $0.position == position }) { return position }
+        return items.first?.position
+    }
+}
+
+/// 预览跳页表：输入无效时禁用确认，保留输入并就地提示
+private struct PreviewJumpSheet: View {
+    let title: String
+    let maxNumber: Int
+    let unit: String
+    let onJump: (Int) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    private var trimmed: String { text.trimmingCharacters(in: .whitespaces) }
+
+    private var parsedValue: Int? {
+        guard let n = Int(trimmed), (1...max(maxNumber, 1)).contains(n) else { return nil }
+        return n
+    }
+
+    private var validationError: String? {
+        guard !trimmed.isEmpty, parsedValue == nil else { return nil }
+        return "请输入 1 到 \(maxNumber) 之间的整数"
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("1 - \(maxNumber)", text: $text)
+                        .keyboardType(.numberPad)
+                        .focused($focused)
+                    if let validationError {
+                        Text(validationError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                } footer: {
+                    Text("共 \(maxNumber) \(unit)")
+                }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .keyboardDoneButton { focused = false }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("跳转") {
+                        guard let value = parsedValue else { return }
+                        focused = false
+                        dismiss()
+                        onJump(value)
+                    }
+                    .disabled(parsedValue == nil)
+                }
+            }
+        }
+        .presentationDetents([.height(230), .medium])
+        .onAppear { focused = true }
     }
 }

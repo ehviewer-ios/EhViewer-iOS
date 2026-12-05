@@ -1,5 +1,5 @@
 import SwiftUI
-import UniformTypeIdentifiers
+import UIKit
 import EhCore
 import EhNetwork
 
@@ -13,6 +13,14 @@ struct TorrentListView: View {
     @State private var error: Error?
     @State private var loaded = false
     @State private var showNoMagnetApp = false
+    /// 正在下载以便分享的种子 URL
+    @State private var downloadingURL: String?
+    @State private var sharedFile: SharedTorrentFile?
+
+    private struct SharedTorrentFile: Identifiable {
+        let id = UUID()
+        let url: URL
+    }
 
     var body: some View {
         content
@@ -20,6 +28,12 @@ struct TorrentListView: View {
             .navigationBarTitleDisplayMode(.inline)
             .refreshable { await load() }
             .task { if !loaded { await load() } }
+            .sheet(item: $sharedFile) { item in
+                TorrentShareSheet(fileURL: item.url)
+            }
+            .onChange(of: model.router.dismissSheetsTick) { _, _ in
+                sharedFile = nil
+            }
             .alert("无法打开磁力链接", isPresented: $showNoMagnetApp) {
                 Button("好", role: .cancel) {}
             } message: {
@@ -47,11 +61,13 @@ struct TorrentListView: View {
                             row(t)
                         }
                         .buttonStyle(.plain)
+                        .disabled(downloadingURL != nil)
                     }
                 } footer: {
-                    Text("点击条目复制磁力链接或分享 .torrent 文件（分享时下载）到其他 BT 客户端。")
+                    Text("点击条目复制磁力链接或下载并分享 .torrent 文件到其他 BT 客户端。")
                 }
             }
+            .readableListWidth()
         }
     }
 
@@ -73,9 +89,13 @@ struct TorrentListView: View {
                 }
             }
             Spacer(minLength: 0)
-            Image(systemName: "ellipsis.circle")
-                .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
+            if downloadingURL == t.url {
+                ProgressView()
+            } else {
+                Image(systemName: "ellipsis")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
         }
         .padding(.vertical, 4)
         .contentShape(Rectangle())
@@ -96,12 +116,36 @@ struct TorrentListView: View {
                 Label("用其他应用打开磁力链接", systemImage: "arrow.up.forward.app")
             }
         }
-        ShareLink(item: TorrentFile(url: t.url, name: t.name, client: model.http, referer: model.site.referer),
-                  preview: SharePreview(t.name)) {
+        Button {
+            Task { await downloadAndShare(t) }
+        } label: {
             Label("分享 .torrent 文件", systemImage: "square.and.arrow.up")
         }
+        .disabled(downloadingURL != nil)
         Button { DetailClipboard.copy(t.url, model, message: "已复制种子链接") } label: {
             Label("复制种子链接", systemImage: "doc.on.doc")
+        }
+    }
+
+    private func downloadAndShare(_ t: TorrentInfo) async {
+        guard downloadingURL == nil else { return }
+        downloadingURL = t.url
+        defer { downloadingURL = nil }
+        do {
+            let data = try await model.http.fetchData(t.url, referer: model.site.referer, timeout: 60)
+            let name = Self.sanitize(t.name)
+            let file = try await Task.detached { () throws -> URL in
+                let dir = FileManager.default.temporaryDirectory.appendingPathComponent("torrents", isDirectory: true)
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let file = dir.appendingPathComponent(name + ".torrent")
+                try data.write(to: file, options: .atomic)
+                return file
+            }.value
+            sharedFile = SharedTorrentFile(url: file)
+        } catch {
+            if !GalleryDetailModel.isCancellation(error) {
+                model.toast.showError("下载种子失败：\(error.localizedDescription)")
+            }
         }
     }
 
@@ -136,23 +180,13 @@ struct TorrentListView: View {
     }
 }
 
-/// 分享时才下载的 .torrent 文件（对应 DownloadTorrentManager.download）
-struct TorrentFile: Transferable {
-    let url: String
-    let name: String
-    let client: EhHTTPClient
-    let referer: String
+/// 弹出系统分享表分享已下载的 .torrent 文件
+private struct TorrentShareSheet: UIViewControllerRepresentable {
+    let fileURL: URL
 
-    static let contentType = UTType(filenameExtension: "torrent") ?? .data
-
-    static var transferRepresentation: some TransferRepresentation {
-        FileRepresentation(exportedContentType: contentType) { item in
-            let data = try await item.client.fetchData(item.url, referer: item.referer, timeout: 60)
-            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("torrents", isDirectory: true)
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let file = dir.appendingPathComponent(TorrentListView.sanitize(item.name) + ".torrent")
-            try data.write(to: file, options: .atomic)
-            return SentTransferredFile(file)
-        }
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
     }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

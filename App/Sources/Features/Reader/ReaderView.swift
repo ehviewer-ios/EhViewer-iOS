@@ -55,7 +55,11 @@ struct ReaderView: View {
         .onChange(of: config, initial: true) { _, new in vm.apply(new) }
         .onChange(of: scenePhase) { _, phase in vm.scenePhaseChanged(phase) }
         .onChange(of: showSettings) { _, shown in
-            if !shown { vm.controller?.becomeFirstResponder() }
+            if shown {
+                vm.pauseAutoTurnForUserInteraction()
+            } else {
+                vm.controller?.becomeFirstResponder()
+            }
         }
         .sheet(isPresented: $showSettings) {
             ReaderSettingsSheet()
@@ -91,7 +95,6 @@ struct ReaderView: View {
                 if vm.isGallery {
                     Button("重试") { vm.retryLoad() }.buttonStyle(.borderedProminent)
                 }
-                Button("关闭", action: close)
             }
         } else if vm.pageCount > 0 {
             ReaderContainer(vm: vm, config: config)
@@ -101,13 +104,9 @@ struct ReaderView: View {
                 ProgressView().controlSize(.large)
                 Text("正在加载…").foregroundStyle(.secondary)
             }
-            .contentShape(Rectangle())
-            .onTapGesture { vm.toggleChrome() }
         } else {
             ContentUnavailableView {
                 Label("没有图片", systemImage: "photo.on.rectangle.angled")
-            } actions: {
-                Button("关闭", action: close)
             }
         }
     }
@@ -141,9 +140,20 @@ private struct ReaderPageActions: View {
     let page: Int
 
     var body: some View {
+        let loaded = vm.state(of: page).fileURL != nil
+        if let cell = vm.controller?.currentPageCell, cell.page == page {
+            if cell.canPlayAnimation {
+                Button { cell.playAnimation() } label: { Label("播放动图", systemImage: "play.circle") }
+            } else if cell.isAnimating {
+                Button { cell.pauseAnimation() } label: { Label("暂停动图", systemImage: "pause.circle") }
+            }
+        }
         Button { vm.share(page, sourceRect: vm.moreButtonFrame) } label: { Label("分享", systemImage: "square.and.arrow.up") }
+            .disabled(!loaded)
         Button { vm.saveToPhotos(page) } label: { Label("保存到相册", systemImage: "square.and.arrow.down") }
+            .disabled(!loaded)
         Button { vm.copyImage(page) } label: { Label("复制图片", systemImage: "doc.on.doc") }
+            .disabled(!loaded)
         Button { vm.refresh(page) } label: { Label("刷新本页", systemImage: "arrow.clockwise") }
     }
 }
@@ -178,14 +188,30 @@ private struct ReaderChrome: View {
             }
             if vm.showChrome {
                 bottomBar.transition(barTransition(.bottom))
-            } else if vm.pageCount > 0, config.showClock || config.showProgress || config.showBattery {
-                HStack {
+            } else if vm.pageCount > 0 {
+                HStack(alignment: .bottom, spacing: 8) {
+                    if vm.isAutoPaging {
+                        Button {
+                            vm.stopAutoPaging()
+                        } label: {
+                            Label("自动翻页中 · 暂停", systemImage: "pause.circle.fill")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(.black.opacity(0.6), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("自动翻页中，轻点暂停")
+                    }
                     Spacer()
-                    ReaderStatusBadge(config: config, page: vm.currentPage, count: vm.pageCount)
+                    if config.showClock || config.showProgress || config.showBattery {
+                        ReaderStatusBadge(config: config, page: vm.currentPage, count: vm.pageCount)
+                            .allowsHitTesting(false)
+                    }
                 }
                 .padding(.horizontal, 12)
                 .padding(.bottom, 4)
-                .allowsHitTesting(false)
             }
         }
         .animation(.easeInOut(duration: 0.15), value: dragPage == nil)
@@ -221,8 +247,7 @@ private struct ReaderChrome: View {
                 Menu {
                     ReaderPageActions(vm: vm, page: vm.currentPage)
                 } label: {
-                    // iOS 26 起 ellipsis.circle 在玻璃按钮中会出现双圆圈
-                    Image(systemName: "ellipsis")
+                    Image(systemName: MoreMenuIcon.systemName)
                         .font(.title3)
                         .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
@@ -248,21 +273,22 @@ private struct ReaderChrome: View {
                 Menu {
                     Picker("阅读方向", selection: model.binding(\.readingDirection)) {
                         ForEach(EhSettings.ReadingDirection.allCases, id: \.self) {
-                            Label($0.readerLabel, systemImage: $0.readerSymbol).tag($0)
+                            Label($0.title, systemImage: $0.readerSymbol).tag($0)
                         }
                     }
                 } label: {
                     toolbarIcon(config.direction.readerSymbol, "方向")
                 }
-                Spacer()
-                Menu {
-                    Picker("缩放方式", selection: model.binding(\.pageScaling)) {
-                        ForEach(EhSettings.PageScaling.allCases, id: \.self) { Text($0.readerLabel).tag($0) }
+                if config.direction != .topToBottom {
+                    Spacer()
+                    Menu {
+                        Picker("缩放方式", selection: model.binding(\.pageScaling)) {
+                            ForEach(EhSettings.PageScaling.allCases, id: \.self) { Text($0.title).tag($0) }
+                        }
+                    } label: {
+                        toolbarIcon("arrow.up.left.and.arrow.down.right", "缩放")
                     }
-                } label: {
-                    toolbarIcon("arrow.up.left.and.arrow.down.right", "缩放")
                 }
-                .disabled(config.direction == .topToBottom)
                 Spacer()
                 Button { vm.toggleAutoPaging() } label: {
                     toolbarIcon(vm.isAutoPaging ? "pause.circle.fill" : "play.circle", vm.isAutoPaging ? "暂停" : "自动")
@@ -476,17 +502,25 @@ private struct ReaderTapGuide: View {
     private func zone(_ title: String, systemImage: String, tint: Color, extra: Bool = false) -> some View {
         ZStack {
             tint.opacity(0.35)
-            VStack(spacing: 10) {
-                Image(systemName: systemImage).font(.title)
-                Text(title).font(.headline).multilineTextAlignment(.center)
+            VStack(spacing: 8) {
+                Image(systemName: systemImage).font(.title2)
+                Text(title)
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+                    .minimumScaleFactor(0.8)
                 if extra {
                     VStack(spacing: 4) {
-                        Text("双击缩放 · 长按页面查看更多操作")
-                        Text("向下轻扫关闭阅读器")
-                        Text("轻点任意处开始阅读").fontWeight(.semibold).padding(.top, 8)
+                        Text("双击任意处缩放 · 长按页面查看更多操作")
+                        if direction == .topToBottom {
+                            Text("轻点中间呼出工具栏关闭阅读器")
+                        } else {
+                            Text("向下轻扫关闭阅读器")
+                        }
+                        Text("轻点任意处开始阅读").fontWeight(.semibold).padding(.top, 6)
                     }
                     .font(.footnote)
                     .multilineTextAlignment(.center)
+                    .minimumScaleFactor(0.8)
                 }
             }
             .foregroundStyle(.white)
