@@ -16,10 +16,12 @@ enum BrowseGalleryActions {
             } else {
                 try await model.api.addFavorites(gid: info.gid, token: info.token, dstCat: slot)
             }
+            let name = favoriteName(slot, model: model)
+            model.recordFavoriteChange(gid: info.gid, slot: slot, name: name)
             Haptics.success()
             return true
         } catch {
-            model.toast.show("收藏失败：\(error.localizedDescription)", systemImage: "exclamationmark.circle")
+            model.toast.showError("收藏失败：\(error.localizedDescription)")
             return false
         }
     }
@@ -32,10 +34,11 @@ enum BrowseGalleryActions {
             } else {
                 try await model.api.addFavorites(gid: info.gid, token: info.token, dstCat: -1)
             }
+            model.recordFavoriteChange(gid: info.gid, slot: -2, name: nil)
             Haptics.success()
             return true
         } catch {
-            model.toast.show("取消收藏失败：\(error.localizedDescription)", systemImage: "exclamationmark.circle")
+            model.toast.showError("取消收藏失败：\(error.localizedDescription)")
             return false
         }
     }
@@ -115,21 +118,29 @@ struct GalleryContextMenu: View {
 
     @ViewBuilder
     private var favoriteMenu: some View {
-        if GalleryCellStyle.isFavorited(info) {
+        let resolved = model.resolved(info)
+        if GalleryCellStyle.isFavorited(resolved) {
             // 可逆操作：不标红（菜单中唯一的红色项留给真正的删除）
             Button {
                 Task {
-                    if await BrowseGalleryActions.removeFavorite(info, model: model) {
+                    if await BrowseGalleryActions.removeFavorite(resolved, model: model) {
                         onFavoriteChanged(-2, nil)
                     }
                 }
             } label: {
                 Label {
                     Text("取消收藏")
-                    Text(info.favoriteName ?? BrowseGalleryActions.favoriteName(info.favoriteSlot, model: model))
+                    Text(resolved.favoriteName ?? BrowseGalleryActions.favoriteName(resolved.favoriteSlot, model: model))
                 } icon: {
                     Image(systemName: "heart.slash")
                 }
+            }
+        } else if !model.isSignedIn {
+            // 未登录只有一个选项，直接作为一级按钮，避免单选项二级子菜单
+            Button {
+                add(slot: -1)
+            } label: {
+                Label("本地收藏", systemImage: "heart")
             }
         } else {
             Menu {
@@ -138,14 +149,12 @@ struct GalleryContextMenu: View {
                 } label: {
                     Label("本地收藏", systemImage: "iphone")
                 }
-                if model.isSignedIn {
-                    let names = model.setting(\.favCat)
-                    ForEach(0..<10, id: \.self) { slot in
-                        Button {
-                            add(slot: slot)
-                        } label: {
-                            Label(names.indices.contains(slot) ? names[slot] : "Favorites \(slot)", systemImage: "heart")
-                        }
+                let names = model.setting(\.favCat)
+                ForEach(0..<10, id: \.self) { slot in
+                    Button {
+                        add(slot: slot)
+                    } label: {
+                        Label(names.indices.contains(slot) ? names[slot] : "Favorites \(slot)", systemImage: "heart")
                     }
                 }
             } label: {
@@ -169,16 +178,17 @@ struct GalleryContextPreview: View {
     let info: GalleryInfo
 
     var body: some View {
+        let resolved = model.resolved(info)
         VStack(alignment: .leading, spacing: 8) {
-            ThumbnailImage(url: info.thumb, referer: model.site.referer, contentMode: .fit)
+            ThumbnailImage(url: resolved.thumb, referer: model.site.referer, contentMode: .fit)
                 .frame(width: 280, height: 280 / GalleryCellStyle.coverAspect)
             VStack(alignment: .leading, spacing: 4) {
-                Text(model.title(of: info)).font(.headline).lineLimit(3)
+                Text(model.title(of: resolved)).font(.headline).lineLimit(3)
                 HStack {
-                    CategoryBadge(category: info.category)
-                    RatingView(rating: info.rating)
+                    CategoryBadge(category: resolved.category)
+                    RatingView(rating: resolved.rating, color: resolved.rated ? .blue : .orange, userRated: resolved.rated)
                     Spacer()
-                    Text(GalleryCellStyle.metaText(info)).font(.caption).foregroundStyle(.secondary)
+                    Text(GalleryCellStyle.metaText(resolved)).font(.caption).foregroundStyle(.secondary)
                 }
             }
             .padding([.horizontal, .bottom], 12)

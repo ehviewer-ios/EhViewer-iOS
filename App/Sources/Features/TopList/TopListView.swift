@@ -28,14 +28,16 @@ struct TopListView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                // 菜单样式的 Picker 直接显示当前类别
-                Picker("类别", selection: $type) {
-                    ForEach(EhTopListDetail.ListType.allCases, id: \.self) { t in
-                        Text(Self.typeTitle(t)).tag(t)
+                // 使用紧凑图标菜单避免与左侧“排行榜 ⌄”标题菜单形成双文字下拉撞车
+                Menu {
+                    Picker("类别", selection: $type) {
+                        ForEach(EhTopListDetail.ListType.allCases, id: \.self) { t in
+                            Text(Self.typeTitle(t)).tag(t)
+                        }
                     }
+                } label: {
+                    Label("排行榜类别", systemImage: FilterMenuIcon.systemName(active: type != .gallery))
                 }
-                .pickerStyle(.menu)
-                .accessibilityLabel(Text("排行榜类别"))
                 .accessibilityValue(Text(Self.typeTitle(type)))
             }
         }
@@ -80,17 +82,18 @@ struct TopListView: View {
                 }
             } header: {
                 Text(info.title ?? Self.typeTitle(type))
-            } footer: {
-                if type == .gallery {
+            }
+
+            if type == .gallery {
+                Section {
                     NavigationLink(value: Route.list(Self.fullListBuilder(range), title: "排行榜 · \(Self.rangeTitle(range))")) {
                         Label("查看完整榜单", systemImage: "list.number")
-                            .font(.footnote)
                     }
-                    .padding(.top, 4)
                 }
             }
         }
         .listStyle(.insetGrouped)
+        .readableListWidth()
         .refreshable { await load() }
     }
 
@@ -144,8 +147,8 @@ struct TopListView: View {
     static func rangeTitle(_ i: Int) -> String {
         switch i {
         case 0: return "昨日"
-        case 1: return "过去一月"
-        case 2: return "过去一年"
+        case 1: return "近一月"
+        case 2: return "近一年"
         default: return "总榜"
         }
     }

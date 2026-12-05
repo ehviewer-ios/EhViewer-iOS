@@ -47,6 +47,7 @@ struct QuickSearchView: View {
     @State private var editing: QuickSearch?
     @State private var editName = ""
     @State private var editMode: EditMode = .inactive
+    @State private var failure: String?
 
     private var isEditing: Bool { editMode.isEditing }
 
@@ -58,6 +59,13 @@ struct QuickSearchView: View {
                                    message: addBlockedReason ?? "搜索后点击右上角的“+”即可把当前搜索条件保存为快速搜索。")
                 } else {
                     List {
+                        if let addBlockedReason, !isEditing {
+                            Section {
+                                Label(addBlockedReason, systemImage: "info.circle")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                         Section {
                             ForEach(list, id: \.id) { q in
                                 row(q)
@@ -66,8 +74,6 @@ struct QuickSearchView: View {
                                 for i in offsets { delete(list[i]) }
                             }
                             .onMove(perform: move)
-                        } footer: {
-                            if let addBlockedReason, !isEditing { Text(addBlockedReason) }
                         }
                     }
                 }
@@ -76,16 +82,23 @@ struct QuickSearchView: View {
             .navigationBarTitleDisplayMode(.inline)
             .environment(\.editMode, $editMode)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    if isEditing || !list.isEmpty {
-                        Button(isEditing ? "完成" : "编辑") {
-                            withAnimation { editMode = isEditing ? .inactive : .active }
+                ToolbarItem(placement: .cancellationAction) {
+                    if isEditing {
+                        Button("完成编辑") {
+                            withAnimation { editMode = .inactive }
                         }
-                        .fontWeight(isEditing ? .semibold : .regular)
+                        .fontWeight(.semibold)
+                    } else {
+                        SheetCloseButton { dismiss() }
                     }
                 }
-                ToolbarItemGroup(placement: .confirmationAction) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
                     if !isEditing {
+                        if !list.isEmpty {
+                            Button("编辑") {
+                                withAnimation { editMode = .active }
+                            }
+                        }
                         Button {
                             newName = suggestedName
                             showAdd = true
@@ -93,9 +106,13 @@ struct QuickSearchView: View {
                             Label("添加当前搜索", systemImage: "plus")
                         }
                         .disabled(addBlockedReason != nil)
-                        closeButton
                     }
                 }
+            }
+            .alert("操作失败", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text(failure ?? "")
             }
             .alert("添加快速搜索", isPresented: $showAdd) {
                 TextField("名称", text: $newName)
@@ -117,19 +134,14 @@ struct QuickSearchView: View {
         }
     }
 
-    @ViewBuilder
-    private var closeButton: some View {
-        if #available(iOS 26, *) {
-            Button(role: .close) { dismiss() }
-        } else {
-            Button("完成") { dismiss() }
-        }
-    }
-
     private func row(_ q: QuickSearch) -> some View {
         Button {
-            onSelect(ListUrlBuilder(quickSearch: q))
-            dismiss()
+            if isEditing {
+                beginRename(q)
+            } else {
+                onSelect(ListUrlBuilder(quickSearch: q))
+                dismiss()
+            }
         } label: {
             VStack(alignment: .leading, spacing: 2) {
                 Text(q.name ?? q.keyword ?? "未命名").foregroundStyle(.primary)
@@ -142,7 +154,7 @@ struct QuickSearchView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .swipeActions(edge: .trailing) {
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) { delete(q) } label: { Label("删除", systemImage: "trash") }
             Button {
                 beginRename(q)
@@ -189,7 +201,7 @@ struct QuickSearchView: View {
             try model.database.insertQuickSearch(current.toQuickSearch(name: name))
             reload()
         } catch {
-            model.toast.error(error)
+            failure = error.localizedDescription
         }
     }
 
@@ -203,7 +215,7 @@ struct QuickSearchView: View {
             try model.database.updateQuickSearch(q)
             reload()
         } catch {
-            model.toast.error(error)
+            failure = error.localizedDescription
         }
     }
 
@@ -212,7 +224,7 @@ struct QuickSearchView: View {
             try model.database.deleteQuickSearch(q)
             reload()
         } catch {
-            model.toast.error(error)
+            failure = error.localizedDescription
         }
     }
 
@@ -224,7 +236,7 @@ struct QuickSearchView: View {
         do {
             try model.database.moveQuickSearch(from: from, to: to)
         } catch {
-            model.toast.error(error)
+            failure = error.localizedDescription
         }
         reload()
     }

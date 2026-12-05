@@ -12,7 +12,7 @@ enum BrowseSource: String, CaseIterable, Hashable {
         case .subscription: return "订阅"
         case .popular: return "热门"
         case .topList: return "排行榜"
-        case .news: return "News"
+        case .news: return "资讯"
         }
     }
 
@@ -41,6 +41,14 @@ struct BrowseTab: View {
     @State private var path = NavigationPath()
     @State private var source: BrowseSource?
     @State private var showSignIn = false
+    /// 按数据源缓存列表状态，切换 首页 / 订阅 / 热门 / 排行榜 / 资讯 后再切回时保留已加载内容与筛选条件
+    @State private var homeModel = GalleryListModel(builder: .home)
+    @State private var subscriptionModel = GalleryListModel(builder: ListUrlBuilder(mode: .subscription))
+    @State private var popularModel = GalleryListModel(builder: ListUrlBuilder(mode: .whatsHot))
+
+    private var activeSource: BrowseSource {
+        source ?? BrowseSource(launchPage: model.setting(\.launchPage))
+    }
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -55,30 +63,32 @@ struct BrowseTab: View {
                 .withAppRoutes()
         }
         .navigate(appendingTo: $path)
+        .popToRoot(for: .browse, path: $path)
         .onAppear {
             if source == nil { source = BrowseSource(launchPage: model.setting(\.launchPage)) }
         }
-        // 外部链接 / 剪贴板等请求打开的页面
+        // 外部链接请求打开的页面
         .onChange(of: model.router.pendingRoute, initial: true) { _, route in
             guard let route else { return }
+            showSignIn = false
             path.append(route)
             model.router.pendingRoute = nil
         }
     }
 
     private var sourceBinding: Binding<BrowseSource> {
-        Binding(get: { source ?? .home }, set: { source = $0 })
+        Binding(get: { activeSource }, set: { source = $0 })
     }
 
     @ViewBuilder
     private var root: some View {
-        switch source ?? BrowseSource(launchPage: model.setting(\.launchPage)) {
+        switch activeSource {
         case .home:
-            GalleryListView(builder: .home, title: BrowseSource.home.title)
+            GalleryListView(viewModel: homeModel, title: BrowseSource.home.title)
                 .id(BrowseSource.home)
         case .subscription:
             if model.isSignedIn {
-                GalleryListView(builder: ListUrlBuilder(mode: .subscription), title: BrowseSource.subscription.title)
+                GalleryListView(viewModel: subscriptionModel, title: BrowseSource.subscription.title)
                     .id(BrowseSource.subscription)
             } else {
                 ContentUnavailableView {
@@ -94,7 +104,7 @@ struct BrowseTab: View {
                     .navigationBarTitleDisplayMode(.inline)
             }
         case .popular:
-            GalleryListView(builder: ListUrlBuilder(mode: .whatsHot), title: BrowseSource.popular.title)
+            GalleryListView(viewModel: popularModel, title: BrowseSource.popular.title)
                 .id(BrowseSource.popular)
         case .topList:
             TopListView()

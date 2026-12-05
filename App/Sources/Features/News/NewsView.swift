@@ -13,6 +13,7 @@ struct NewsView: View {
     @State private var news: EhNewsDetail?
     @State private var error: Error?
     @State private var loading = false
+    @State private var resolvingLink = false
     @State private var safariTarget: NewsSafariTarget?
 
     private var displayHTML: String? {
@@ -30,7 +31,6 @@ struct NewsView: View {
                 NewsWebView(html: html, baseURL: URL(string: EhURL.news)) { url in
                     open(url)
                 }
-                .ignoresSafeArea(edges: .bottom)
             } else if let error {
                 ErrorStateView(error: error) { Task { await load() } }
             } else if news != nil {
@@ -39,14 +39,14 @@ struct NewsView: View {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .navigationTitle("News")
+        .navigationTitle("资讯")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     Task { await load() }
                 } label: {
-                    if loading {
+                    if loading, displayHTML != nil {
                         ProgressView()
                     } else {
                         Label("刷新", systemImage: "arrow.clockwise")
@@ -85,7 +85,11 @@ struct NewsView: View {
         case let .galleryList(b)?:
             navigate(.list(b, title: nil))
         case let .galleryPage(gid, pToken, page)?:
+            guard !resolvingLink else { return }
+            resolvingLink = true
+            model.toast.show("正在解析画廊链接…", systemImage: "link")
             Task {
+                defer { resolvingLink = false }
                 do {
                     let token = try await model.api.getGalleryToken(gid: gid, gtoken: pToken, page: page)
                     navigate(.galleryToken(gid: gid, token: token))

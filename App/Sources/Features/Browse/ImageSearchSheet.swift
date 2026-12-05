@@ -32,6 +32,23 @@ struct ImageSearchSheet: View {
                                     .scaledToFit()
                                     .frame(maxHeight: 240)
                                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .overlay(alignment: .bottom) {
+                                        if !loading {
+                                            Label("更换图片", systemImage: "photo.badge.arrow.down")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.white)
+                                                .padding(.horizontal, 10).padding(.vertical, 5)
+                                                .background(.black.opacity(0.6), in: Capsule())
+                                                .padding(8)
+                                        }
+                                    }
+                                    .overlay {
+                                        if loading {
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .fill(.black.opacity(0.4))
+                                                .overlay { ProgressView().tint(.white) }
+                                        }
+                                    }
                             } else {
                                 VStack(spacing: 8) {
                                     if loading {
@@ -66,6 +83,7 @@ struct ImageSearchSheet: View {
                     Text("相似扫描可以找到经过缩放或轻微修改的图片。")
                 }
             }
+            .interactiveDismissDisabled(imageData != nil || loading)
             .navigationTitle("以图搜图")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
