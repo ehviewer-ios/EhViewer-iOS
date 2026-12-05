@@ -54,7 +54,10 @@ public final class EhAPI: Sendable {
         req.followRedirects = false
         let (resp, body) = try await send(req)
         if (300..<400).contains(resp.status) { return false }
-        if resp.status == 200 { return !body.contains("bounce_login") }
+        try EhEngineErrors.check(resp, body: body)
+        if resp.status == 200 {
+            return !body.isEmpty && !body.contains("bounce_login") && body.contains("<")
+        }
         throw mapError(EhError.http(status: resp.status), resp, body)
     }
 
@@ -85,8 +88,7 @@ public final class EhAPI: Sendable {
             result = try GalleryListParser.parse(body, thumbResolution: env.thumbResolution,
                                                  isLocalFavorite: hooks.isLocalFavorite)
         } catch {
-            // Java 的意图：里站首页返回空白页 = igneous 错误。但 Java 中空页面会先在解析阶段抛错，
-            // 下面的 customErrorString 永远走不到；这里在解析失败时直接给出该提示
+            // 与 Android 一致：里站首页返回空白页 = igneous 错误
             if resp.status == 200, url == "https://exhentai.org/", body.isEmpty {
                 throw EhError.server(EhEngineErrors.igneousWrongMessage)
             }
@@ -104,7 +106,11 @@ public final class EhAPI: Sendable {
     /// Java 使用图片 client（不跟随重定向、20s 超时），302 时手动 GET Location
     public func imageSearch(imageData: Data, fileName: String, uss: Bool, osc: Bool, se: Bool) async throws -> GalleryListParser.Result {
         let env = environment
-        let name = fileName.contains(".") ? fileName : fileName + ".jpg"
+        let safeName = fileName
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\"", with: "_")
+        let name = safeName.contains(".") ? safeName : safeName + ".jpg"
         var parts: [OkHttpMultipart.Part] = [
             .init(disposition: "form-data; name=\"sfile\"; filename=\"\(name)\"; size=\"40\"", data: imageData),
         ]
@@ -377,7 +383,7 @@ public final class EhAPI: Sendable {
 
     /// 逐个调用 addFavorites（note 为空）。对应 `addFavoritesRange`
     public func addFavoritesRange(gids: [Int64], tokens: [String], dstCat: Int) async throws {
-        precondition(gids.count == tokens.count, "gids 与 tokens 数量不一致")
+        guard gids.count == tokens.count else { throw EhError.other("gids 与 tokens 数量不一致") }
         for (gid, token) in zip(gids, tokens) {
             try await addFavorites(gid: gid, token: token, dstCat: dstCat, note: nil)
         }
@@ -457,13 +463,16 @@ public final class EhAPI: Sendable {
         let origin = environment.site.origin
         let req = try formRequest(url, fields: [("dltype", dltype), ("dlcheck", dlcheck)], referer: referer, origin: origin)
         let (resp, body) = try await send(req)
+        try EhEngineErrors.check(resp, body: body)
         guard let continueUrl = ArchiveParser.parseArchiverContinueUrl(body) else { return nil }
         // Java：EhRequestBuilder(continueUrl, origin, null)，即 Referer 为 Origin
         let req2: EhHTTPRequest
         do { req2 = try request(continueUrl, referer: origin) } catch { throw mapError(error, resp, body) }
         let (resp2, body2) = try await send(req2)
+        try EhEngineErrors.check(resp2, body: body2)
         guard let host = resp2.url.host else { return nil }
-        return ArchiveParser.archiverDownloadUrl(host: host, body: body2)
+        let hostWithPort = resp2.url.port.map { "\($0)" }.map { "\(host):\($0)" } ?? host
+        return ArchiveParser.archiverDownloadUrl(host: hostWithPort, body: body2)
     }
 
     // MARK: - 图片页

@@ -287,13 +287,22 @@ public final class EhCookieStore: @unchecked Sendable {
         return (id, hash, ig)
     }
 
-    /// iOS 补充（Android 无对应自动逻辑）：把 e-hentai.org 的登录 cookie 复制到 exhentai.org（已存在的不覆盖）。
-    /// 账号密码登录只拿到 .e-hentai.org 的 cookie，需要访问里站时可调用
-    public func copyLoginCookiesToEx() {
+    /// iOS 补充（Android 无对应自动逻辑）：把 e-hentai.org 的登录 cookie 复制到 exhentai.org。
+    /// - Parameter overwrite: 为 true 时覆盖 exhentai.org 上已有凭证（换号登录用），且若 memberId 变更则清除旧 igneous
+    public func copyLoginCookiesToEx(overwrite: Bool = false) {
         let e = cookies(for: Self.hostE)
-        let ex = Set(cookies(for: Self.hostEx).map(\.name))
+        let exCookies = cookies(for: Self.hostEx)
+        let exNames = Set(exCookies.map(\.name))
         let names = [Self.keyMemberId, Self.keyPassHash, Self.keyIgneous]
-        let toAdd = e.filter { names.contains($0.name) && !ex.contains($0.name) }
+        if overwrite {
+            let newMemberId = e.first(where: { $0.name == Self.keyMemberId })?.value
+            let oldMemberId = exCookies.first(where: { $0.name == Self.keyMemberId })?.value
+            if let newMemberId, let oldMemberId, newMemberId != oldMemberId,
+               !e.contains(where: { $0.name == Self.keyIgneous }) {
+                remove(name: Self.keyIgneous, domain: Self.domainEx)
+            }
+        }
+        let toAdd = e.filter { names.contains($0.name) && (overwrite || !exNames.contains($0.name)) }
             .map { Self.newCookie($0, domain: Self.domainEx, forcePersistent: true, forceLongLive: true, forceNotHostOnly: true) }
         if !toAdd.isEmpty { add(toAdd) }
     }

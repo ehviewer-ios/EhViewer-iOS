@@ -1,7 +1,10 @@
 import Foundation
+#if canImport(zlib)
+import zlib
+#endif
 
 /// Content-Encoding 解码（gzip / deflate）。
-/// Apple 平台优先用 Foundation 的 `NSData.decompressed(using: .zlib)`（底层 Compression 框架，处理裸 DEFLATE）；
+/// Apple 平台使用系统 `zlib` 解压裸 DEFLATE（精确返回已消耗输入字节数，支持多 member gzip）；
 /// 其他平台或失败时回落到纯 Swift 的 `Inflate`。gzip/zlib 头尾由这里手动剥离。
 public enum ContentDecoding {
     public static func decode(_ data: Data, contentEncoding: String?) throws -> Data {
@@ -29,6 +32,9 @@ public enum ContentDecoding {
         repeat {
             let start = try gzipHeaderLength(bytes, at: offset)
             let (raw, consumed) = try inflateRaw(bytes, from: start, trailer: 8)
+            guard start + consumed + 8 <= bytes.count else {
+                throw EhTransportError.protocolError("gzip 尾部截断")
+            }
             out.append(raw)
             offset = start + consumed + 8 // CRC32 + ISIZE
         } while offset + 18 <= bytes.count && bytes[offset] == 0x1f && bytes[offset + 1] == 0x8b
@@ -62,26 +68,68 @@ public enum ContentDecoding {
     /// HTTP 的 "deflate" 本应是 zlib 包装（RFC 1950），但不少服务器直接发裸 DEFLATE，两者都支持
     public static func inflateZlibOrRaw(_ data: Data) throws -> Data {
         let b = [UInt8](data)
-        if b.count >= 2, b[0] & 0x0f == 8, (Int(b[0]) << 8 | Int(b[1])) % 31 == 0, b[1] & 0x20 == 0 {
-            return try inflateRaw(b, from: 2, trailer: 4).data
+        if b.count >= 6, b[0] & 0x0f == 8, (Int(b[0]) << 8 | Int(b[1])) % 31 == 0, b[1] & 0x20 == 0 {
+            if let d = try? inflateRaw(b, from: 2, trailer: 4).data {
+                return d
+            }
         }
         return try inflateRaw(b, from: 0, trailer: 0).data
     }
 
-    /// 裸 DEFLATE。返回解压数据与消耗的输入字节数（纯 Swift 路径能精确给出；系统路径按 count - trailer 估算）
+    /// 裸 DEFLATE。返回解压数据与精确消耗的输入字节数（支持多 member gzip）
     static func inflateRaw(_ b: [UInt8], from start: Int, trailer: Int) throws -> (data: Data, consumed: Int) {
-        #if canImport(Compression)
+        #if canImport(zlib)
         let end = max(start, b.count - trailer)
-        if end > start {
-            if let d = try? (Data(b[start..<end]) as NSData).decompressed(using: .zlib) as Data {
-                return (d, end - start)
-            }
+        if end > start, let res = inflateRawZlib(b, start: start, end: end) {
+            return res
         }
         #endif
         var inf = Inflate(input: b, position: start)
         let out = try inf.run()
         return (Data(out), inf.consumedBytes - start)
     }
+
+    #if canImport(zlib)
+    /// 使用系统 zlib 解压单个裸 DEFLATE 流，精确取得消耗的输入字节数
+    private static func inflateRawZlib(_ b: [UInt8], start: Int, end: Int) -> (data: Data, consumed: Int)? {
+        let count = end - start
+        guard count > 0, count <= Int(UInt32.max) else { return nil }
+        var stream = z_stream()
+        guard inflateInit2_(&stream, -MAX_WBITS, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else {
+            return nil
+        }
+        defer { inflateEnd(&stream) }
+
+        let chunkSize = 64 * 1024
+        let dstBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+        defer { dstBuf.deallocate() }
+
+        var out = Data()
+        let consumed: Int? = b.withUnsafeBufferPointer { buf -> Int? in
+            guard let base = buf.baseAddress else { return nil }
+            stream.next_in = UnsafeMutablePointer(mutating: base.advanced(by: start))
+            stream.avail_in = uInt(count)
+            while true {
+                stream.next_out = dstBuf
+                stream.avail_out = uInt(chunkSize)
+                let status = zlib.inflate(&stream, Z_NO_FLUSH)
+                let produced = chunkSize - Int(stream.avail_out)
+                if produced > 0 { out.append(dstBuf, count: produced) }
+                if status == Z_STREAM_END {
+                    return Int(stream.total_in)
+                }
+                if status != Z_OK {
+                    return nil
+                }
+                if produced == 0 && stream.avail_in == 0 {
+                    return nil
+                }
+            }
+        }
+        guard let consumed else { return nil }
+        return (out, consumed)
+    }
+    #endif
 }
 
 /// 纯 Swift DEFLATE 解码（RFC 1951，参考 zlib 的 puff.c）

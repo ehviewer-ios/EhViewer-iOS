@@ -9,11 +9,16 @@ public final class EhHTTPClient: @unchecked Sendable {
     public let cookieStore: EhCookieStore
     public let resolver: EhResolver
     /// Set-Cookie 回调（对应 Android 把 Set-Cookie 同步给 WebView CookieManager 的拦截器）
-    public var onSetCookies: (@Sendable (_ url: URL, _ headers: [String]) -> Void)?
+    public var onSetCookies: (@Sendable (_ url: URL, _ headers: [String]) -> Void)? {
+        get { lock.withLock { _onSetCookies } }
+        set { lock.withLock { _onSetCookies = newValue } }
+    }
 
     private let lock = NSLock()
+    private var _onSetCookies: (@Sendable (_ url: URL, _ headers: [String]) -> Void)?
     private var _config: EhNetworkConfig
     private var _transport: HTTPTransport
+    private var configUpdateChain: Task<Void, Never>?
     /// 注入的固定传输（测试用）
     private let fixedTransport: HTTPTransport?
 
@@ -36,20 +41,34 @@ public final class EhHTTPClient: @unchecked Sendable {
         return _config
     }
 
-    /// 更新配置（重建传输层，解析器清缓存）
+    /// 更新配置（串行化防并发覆盖；重建传输层并释放旧空闲连接，解析器清缓存）
     public func updateConfig(_ newConfig: EhNetworkConfig) async {
-        await resolver.update(options: newConfig.resolverOptions)
-        let t = fixedTransport ?? RoutingTransport(config: newConfig, resolver: resolver, timeout: newConfig.timeout)
-        lock.withLock {
-            _config = newConfig
-            _transport = t
-        }
+        await updateConfig { $0 = newConfig }
     }
 
-    public func updateConfig(_ transform: (inout EhNetworkConfig) -> Void) async {
-        var c = config
-        transform(&c)
-        await updateConfig(c)
+    public func updateConfig(_ transform: @escaping @Sendable (inout EhNetworkConfig) -> Void) async {
+        let task: Task<Void, Never> = lock.withLock {
+            let previous = configUpdateChain
+            let next = Task { [self] in
+                await previous?.value
+                var updated = self.config
+                transform(&updated)
+                await self.resolver.update(options: updated.resolverOptions)
+                let newTransport = self.fixedTransport ?? RoutingTransport(config: updated, resolver: self.resolver, timeout: updated.timeout)
+                let oldTransport: HTTPTransport = self.lock.withLock {
+                    let old = self._transport
+                    self._config = updated
+                    self._transport = newTransport
+                    return old
+                }
+                if self.fixedTransport == nil, let routing = oldTransport as? RoutingTransport {
+                    await routing.evictIdleConnections()
+                }
+            }
+            configUpdateChain = next
+            return next
+        }
+        await task.value
     }
 
     private var transport: HTTPTransport { lock.lock(); defer { lock.unlock() }; return _transport }
@@ -106,7 +125,17 @@ public final class EhHTTPClient: @unchecked Sendable {
                     try EhResponseValidator.validate(withBody)
                     throw EhError.http(status: resp.status)
                 }
-                try EhResponseValidator.validate(resp)
+                // HTTP 200 但返回的是文本错误页（如 IP 封禁 / kokomade）时也做校验
+                if let ct = resp.headers["Content-Type"]?.lowercased(), ct.hasPrefix("text/"),
+                   let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+                   let size = (attrs[.size] as? NSNumber)?.int64Value, size > 0, size < 64 * 1024,
+                   let d = try? Data(contentsOf: fileURL) {
+                    var withBody = resp
+                    withBody.body = d
+                    try EhResponseValidator.validate(withBody)
+                } else {
+                    try EhResponseValidator.validate(resp)
+                }
             }
             return resp
         } catch {
@@ -168,8 +197,15 @@ public final class EhHTTPClient: @unchecked Sendable {
                 r.headers.remove("Transfer-Encoding")
             }
         }
-        if req.url.host?.lowercased() != next.host?.lowercased() {
+        let sameOrigin = req.url.scheme?.lowercased() == next.scheme?.lowercased()
+            && req.url.host?.lowercased() == next.host?.lowercased()
+            && (req.url.port ?? (req.url.scheme?.lowercased() == "https" ? 443 : 80))
+                == (next.port ?? (next.scheme?.lowercased() == "https" ? 443 : 80))
+        if !sameOrigin {
             r.headers.remove("Authorization")
+        }
+        if req.url.host?.lowercased() != next.host?.lowercased() {
+            r.headers.remove("Cookie")
         }
         return r
     }
@@ -304,14 +340,19 @@ public struct MultipartPart: Sendable, Hashable {
     }
 
     public static func encode(_ parts: [MultipartPart], boundary: String) -> Data {
+        func sanitizeHeader(_ s: String) -> String {
+            s.replacingOccurrences(of: "\r", with: "")
+                .replacingOccurrences(of: "\n", with: "")
+                .replacingOccurrences(of: "\"", with: "_")
+        }
         var body = Data()
         func line(_ s: String) { body.append(Data((s + "\r\n").utf8)) }
         for p in parts {
             line("--\(boundary)")
-            var disp = "Content-Disposition: form-data; name=\"\(p.name)\""
-            if let f = p.filename { disp += "; filename=\"\(f)\"" }
+            var disp = "Content-Disposition: form-data; name=\"\(sanitizeHeader(p.name))\""
+            if let f = p.filename { disp += "; filename=\"\(sanitizeHeader(f))\"" }
             line(disp)
-            if let ct = p.contentType { line("Content-Type: \(ct)") }
+            if let ct = p.contentType { line("Content-Type: \(sanitizeHeader(ct))") }
             line("")
             body.append(p.data)
             line("")

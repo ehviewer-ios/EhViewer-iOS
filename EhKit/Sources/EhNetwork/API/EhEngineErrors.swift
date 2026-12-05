@@ -79,6 +79,9 @@ public enum EhEngineErrors {
            h["Content-Length"] == EhResponseValidator.sadPandaLength {
             throw EhError.server("Sad Panda")
         }
+        if EhResponseValidator.isCloudflareChallenge(response) {
+            throw EhError.cloudflareChallenge(response.url.host ?? "站点")
+        }
         if body.contains(EhResponseValidator.kokomadeURL) {
             throw EhError.server("今回はここまで\n\n" + kokomadeTip)
         }

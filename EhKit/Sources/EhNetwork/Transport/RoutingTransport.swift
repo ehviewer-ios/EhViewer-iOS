@@ -54,11 +54,13 @@ public final class RoutingTransport: HTTPTransport, @unchecked Sendable {
 
     /// 路由决策（纯函数，可测）
     public static func route(for url: URL, config: EhNetworkConfig, vpnActive: Bool,
-                             networkFrameworkAvailable: Bool = RoutingTransport.networkFrameworkAvailable) -> Route {
+                             networkFrameworkAvailable: Bool = RoutingTransport.networkFrameworkAvailable,
+                             systemProxyActive: Bool = false) -> Route {
         guard networkFrameworkAvailable,
               let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
               let host = url.host?.lowercased(), !host.isEmpty, !EhIPAddress.isIPLiteral(host),
-              !config.proxy.isExplicit else {
+              !config.proxy.isExplicit,
+              !(config.proxy == .system && systemProxyActive) else {
             return .urlSession
         }
         if scheme == "https", config.domainFronting, !(config.disableDFWhenVPN && vpnActive),
@@ -72,7 +74,12 @@ public final class RoutingTransport: HTTPTransport, @unchecked Sendable {
     }
 
     public func route(for url: URL) -> Route {
-        Self.route(for: url, config: config, vpnActive: config.domainFronting && config.disableDFWhenVPN ? isVPNActive() : false)
+        let sysProxy = config.proxy == .system ? VPNDetector.hasSystemHTTPProxy() : false
+        return Self.route(
+            for: url, config: config,
+            vpnActive: config.domainFronting && config.disableDFWhenVPN ? isVPNActive() : false,
+            systemProxyActive: sysProxy
+        )
     }
 
     private func transport(for url: URL) -> HTTPTransport {
@@ -113,6 +120,17 @@ public enum VPNDetector {
         return scoped.keys.contains { key in
             ["tap", "tun", "ppp", "ipsec"].contains { key.contains($0) }
         }
+        #else
+        return false
+        #endif
+    }
+
+    /// 检测系统 Wi-Fi / 网络设置中是否启用了 HTTP/HTTPS/PAC/SOCKS 代理
+    public static func hasSystemHTTPProxy() -> Bool {
+        #if canImport(CFNetwork) && canImport(Darwin)
+        guard let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else { return false }
+        let keys = ["HTTPEnable", "HTTPSEnable", "ProxyAutoConfigEnable", "SOCKSEnable"]
+        return keys.contains { (settings[$0] as? NSNumber)?.intValue == 1 }
         #else
         return false
         #endif

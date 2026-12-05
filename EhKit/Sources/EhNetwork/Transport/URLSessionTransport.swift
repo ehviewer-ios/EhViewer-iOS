@@ -95,11 +95,15 @@ public final class URLSessionTransport: HTTPTransport, @unchecked Sendable {
         let state = TaskState(sink: sink, progress: progress, url: request.url)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<EhHTTPResponse, Error>) in
-                state.continuation = cont
-                delegate.register(task.taskIdentifier, state)
-                task.resume()
+                if delegate.registerOrCancel(task.taskIdentifier, state: state, continuation: cont) {
+                    task.resume()
+                } else {
+                    task.cancel()
+                    cont.resume(throwing: CancellationError())
+                }
             }
         } onCancel: {
+            delegate.markCancelled(task.taskIdentifier, state: state)
             task.cancel()
         }
     }
@@ -120,9 +124,10 @@ public final class URLSessionTransport: HTTPTransport, @unchecked Sendable {
     }
 }
 
-/// 单个 task 的状态，只在 delegate 串行队列上访问
+/// 单个 task 的状态；continuation / cancelled 受 SessionDelegate.lock 保护，其余字段只在 delegate 串行队列访问
 final class TaskState: @unchecked Sendable {
     var continuation: CheckedContinuation<EhHTTPResponse, Error>?
+    var cancelled = false
     var response: HTTPURLResponse?
     var data = Data()
     let sink: FileHandle?
@@ -142,22 +147,32 @@ final class SessionDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendab
     private let lock = NSLock()
     private var states: [Int: TaskState] = [:]
 
-    func register(_ id: Int, _ state: TaskState) {
-        lock.lock()
-        states[id] = state
-        lock.unlock()
+    /// 注册并绑定 continuation；若 onCancel 已先到达则返回 false，由调用方直接以 CancellationError 结束
+    func registerOrCancel(_ id: Int, state: TaskState, continuation: CheckedContinuation<EhHTTPResponse, Error>) -> Bool {
+        lock.withLock {
+            if state.cancelled { return false }
+            state.continuation = continuation
+            states[id] = state
+            return true
+        }
+    }
+
+    func markCancelled(_ id: Int, state: TaskState) {
+        lock.withLock {
+            state.cancelled = true
+        }
     }
 
     private func state(_ id: Int) -> TaskState? {
-        lock.lock()
-        defer { lock.unlock() }
-        return states[id]
+        lock.withLock { states[id] }
     }
 
-    private func remove(_ id: Int) -> TaskState? {
-        lock.lock()
-        defer { lock.unlock() }
-        return states.removeValue(forKey: id)
+    private func takeContinuation(_ id: Int) -> (TaskState, CheckedContinuation<EhHTTPResponse, Error>)? {
+        lock.withLock {
+            guard let s = states.removeValue(forKey: id), let cont = s.continuation else { return nil }
+            s.continuation = nil
+            return (s, cont)
+        }
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
@@ -194,8 +209,7 @@ final class SessionDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendab
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let s = remove(task.taskIdentifier), let cont = s.continuation else { return }
-        s.continuation = nil
+        guard let (s, cont) = takeContinuation(task.taskIdentifier) else { return }
         if let w = s.writeError {
             cont.resume(throwing: EhTransportError.io(String(describing: w)))
             return

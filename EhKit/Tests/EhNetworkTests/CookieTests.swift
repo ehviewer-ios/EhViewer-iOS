@@ -216,6 +216,16 @@ final class RecordingPersistence: EhCookiePersistence, @unchecked Sendable {
         store.copyLoginCookiesToEx()
         let ex = Dictionary(uniqueKeysWithValues: store.cookies(for: self.ex).map { ($0.name, $0.value) })
         #expect(ex == ["ipb_member_id": "1", "ipb_pass_hash": "keep"])
+
+        // 切换账号后 overwrite: true 覆盖旧凭据并清除旧账号的 igneous
+        store.add(EhCookie.longLived(name: "igneous", value: "old_ig", domain: "exhentai.org"))
+        store.store(setCookieHeaders: [
+            "ipb_member_id=99; domain=.e-hentai.org; path=/; max-age=1000",
+            "ipb_pass_hash=new_hash; domain=.e-hentai.org; path=/; max-age=1000",
+        ], for: forums)
+        store.copyLoginCookiesToEx(overwrite: true)
+        let exAfter = Dictionary(uniqueKeysWithValues: store.cookies(for: self.ex).map { ($0.name, $0.value) })
+        #expect(exAfter == ["ipb_member_id": "99", "ipb_pass_hash": "new_hash"])
     }
 
     @Test func persistenceOnlyPersistent() {
