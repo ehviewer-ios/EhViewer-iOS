@@ -30,7 +30,8 @@ final class WebProfileFetcher: NSObject, WKNavigationDelegate {
             webView = nil
         }
         for _ in 0..<timeout {
-            try? await Task.sleep(for: .seconds(1))
+            do { try await Task.sleep(for: .seconds(1)) } catch { return nil }
+            if Task.isCancelled { return nil }
             let html = (try? await wv.evaluateJavaScript(
                 "document.getElementById('userlinks') ? document.documentElement.outerHTML : ''") as? String) ?? ""
             if !html.isEmpty, let r = try? ProfileParser.parseNew(html), r.displayName?.isEmpty == false {

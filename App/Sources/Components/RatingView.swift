@@ -34,21 +34,23 @@ struct RatingView: View {
 struct RatingPicker: View {
     @Binding var rating: Float
     var size: CGFloat = 34
+    @ScaledMetric(relativeTo: .caption) private var scale: CGFloat = 1
 
     var body: some View {
+        let scaledSize = size * scale
         GeometryReader { geo in
             RatingView(rating: rating, size: size)
                 .frame(maxWidth: .infinity, alignment: .center)
                 .contentShape(Rectangle())
                 .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                    let starsWidth = size * 5 + 4
+                    let starsWidth = min(scaledSize * 5 + 4, geo.size.width)
                     let originX = (geo.size.width - starsWidth) / 2
                     let x = min(max(value.location.x - originX, 0), starsWidth)
-                    let raw = Float(x / starsWidth * 5)
+                    let raw = Float(x / max(starsWidth, 1) * 5)
                     rating = max(0.5, (raw * 2).rounded(.up) / 2)
                 })
         }
-        .frame(height: size + 8)
+        .frame(height: scaledSize + 8)
         .accessibilityRepresentation {
             Slider(value: Binding(get: { Double(rating) }, set: { rating = Float($0) }), in: 0.5...5, step: 0.5) {
                 Text("评分")

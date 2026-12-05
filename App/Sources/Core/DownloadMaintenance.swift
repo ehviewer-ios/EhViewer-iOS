@@ -76,10 +76,12 @@ extension AppModel {
         }.value
     }
 
-    /// 清理无效下载：删除空目录；.ehviewer 缺失/无效、或图片数与页数不符的目录记为无效，
-    /// 页数不符时删除其中图片并把下载项重置为未下载（与 Android 一致）。返回无效数量与日志
+    /// 清理无效下载：跳过正在下载或排队的画廊；删除空目录；.ehviewer 缺失/无效、或图片数与页数不符的目录记为无效，
+    /// 页数不符时仅删除其中图片文件（保留 ComicInfo.xml 等附属文件）并把下载项重置为未下载。返回无效数量与日志
     func cleanInvalidDownloads() async -> (count: Int, logs: [String]) {
         guard let root = downloadRoot else { return (0, []) }
+        let activeGids = Set([downloads.currentGid].compactMap { $0 } + downloads.waitList)
+        let activeDirnames: Set<String> = Set(activeGids.compactMap { downloads.location.findDownloadDirname(gid: $0) })
         let result: (Int, [String], [Int64]) = await Task.detached {
             let fm = FileManager.default
             var invalid = 0
@@ -88,11 +90,16 @@ extension AppModel {
             let items = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
             for dir in items where (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
                 let name = dir.lastPathComponent
+                let dirGid = Int64(name.split(separator: "-").first ?? "")
+                if activeDirnames.contains(name) || (dirGid.map { activeGids.contains($0) } ?? false) {
+                    continue
+                }
                 let sub = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
                 if sub.isEmpty {
                     logs.append("空目录：\(name)")
                     invalid += 1
                     try? fm.removeItem(at: dir)
+                    if let dirGid { resetGids.append(dirGid) }
                     continue
                 }
                 let siURL = dir.appendingPathComponent(SpiderNaming.spiderInfoFilename)
@@ -104,14 +111,16 @@ extension AppModel {
                 guard let si = SpiderInfo.read(contentsOf: siURL, includePTokens: false), si.pages > 0 else {
                     logs.append("无效的 .ehviewer：\(name)")
                     invalid += 1
-                    if let gid = Int64(name.split(separator: "-").first ?? "") { resetGids.append(gid) }
+                    if let dirGid { resetGids.append(dirGid) }
                     continue
                 }
-                let images = sub.filter { !$0.lastPathComponent.hasPrefix(".") }
+                if activeGids.contains(si.gid) { continue }
+                // 只统计规范命名的图片文件（%08d.ext），避免把 ComicInfo.xml 等附属文件计入页数导致误删
+                let images = sub.filter { SpiderNaming.imageIndex(fromFilename: $0.lastPathComponent) != nil }
                 if images.count != si.pages {
                     logs.append("文件数不一致：\(name)，应为 \(si.pages)，实际 \(images.count)")
                     invalid += 1
-                    for f in images where f.lastPathComponent != SpiderNaming.spiderInfoFilename {
+                    for f in images {
                         try? fm.removeItem(at: f)
                     }
                     resetGids.append(si.gid)

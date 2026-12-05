@@ -122,8 +122,14 @@ struct TransferView: View {
                 Task { await transfer.connect(model: model, address: text) }
             }
         }
-        .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
-        .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
+        .onChange(of: transfer.isActive, initial: true) { _, active in
+            if active { UIApplication.shared.isIdleTimerDisabled = true }
+        }
+        .onDisappear {
+            if !transfer.isActive && model.readerRequest == nil {
+                UIApplication.shared.isIdleTimerDisabled = false
+            }
+        }
     }
 
     private func openSettings() {
@@ -210,7 +216,7 @@ struct TransferView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .submitLabel(.go)
-                        .onSubmit(connectManual)
+                        .onSubmit { if !transfer.isBusy { connectManual() } }
                     Button("连接", action: connectManual)
                         .disabled(manualAddress.trimmingCharacters(in: .whitespaces).isEmpty || transfer.isBusy)
                 }
@@ -481,7 +487,10 @@ final class TransferViewModel {
         let kinds = TransferDataKind.allCases.filter { selectedKinds.contains($0) }
         guard !kinds.isEmpty, !isSending else { return }
         isSending = true
-        defer { isSending = false }
+        defer {
+            isSending = false
+            progress = nil
+        }
         for kind in kinds {
             do {
                 if let server {
@@ -502,7 +511,6 @@ final class TransferViewModel {
                 if case .disconnected = te { return }
             }
         }
-        progress = nil
     }
 
     func cancelSending() async {
@@ -554,10 +562,12 @@ final class TransferViewModel {
                 client = nil
             }
         case let .progress(p):
-            progress = p
             if p.direction == .receiving, p.total > 0, p.current >= p.total, p.kind != .downloadDir {
+                progress = nil
                 append("已接收\(p.kind.title)")
                 if p.kind == .download { app?.downloads.reloadFromDatabase() }
+            } else {
+                progress = p
             }
         case let .sendFinished(kind, s):
             var text = "已发送\(kind.title)：\(s.items) 条"
@@ -575,6 +585,10 @@ final class TransferViewModel {
         case .downloadLocationUnavailable:
             append("本机下载目录不可用", error: true)
         case let .directoryCompleted(_, dirname):
+            if progress?.direction == .receiving, progress?.kind == .downloadDir,
+               let p = progress, p.total > 0, p.current >= p.total {
+                progress = nil
+            }
             append("已接收目录：\(dirname)")
             app?.downloads.reloadFromDatabase()
         case let .spiderInfoInvalid(gid, dirname):
@@ -652,7 +666,17 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ vc: DataScannerViewController, context: Context) {
-        if !vc.isScanning { try? vc.startScanning() }
+        guard !context.coordinator.fired else { return }
+        if !vc.isScanning {
+            if vc.view.window != nil {
+                try? vc.startScanning()
+            } else {
+                DispatchQueue.main.async { [weak vc] in
+                    guard let vc, !context.coordinator.fired, vc.view.window != nil, !vc.isScanning else { return }
+                    try? vc.startScanning()
+                }
+            }
+        }
     }
 
     static func dismantleUIViewController(_ vc: DataScannerViewController, coordinator: Coordinator) {
@@ -661,7 +685,7 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
 
     final class Coordinator: NSObject, DataScannerViewControllerDelegate {
         let onScan: (String) -> Void
-        private var fired = false
+        var fired = false
 
         init(onScan: @escaping (String) -> Void) { self.onScan = onScan }
 

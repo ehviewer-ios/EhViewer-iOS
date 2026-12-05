@@ -53,7 +53,7 @@ struct ReadSettingsView: View {
                 Toggle("自定义亮度", isOn: model.binding(\.customScreenLightness))
                 if model.setting(\.customScreenLightness) {
                     Slider(value: model.binding(\.screenLightness, get: { Double($0) }, set: { Int($0.rounded()) }),
-                           in: 0...100, step: 1) {
+                           in: 0...200, step: 1) {
                         Text("亮度")
                     } minimumValueLabel: {
                         Image(systemName: "sun.min").accessibilityLabel("较暗")

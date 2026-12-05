@@ -105,11 +105,13 @@ struct AdvancedSettingsView: View {
     private func clearCache() {
         AppImagePipeline.clearCaches()
         URLCache.shared.removeAllCachedResponses()
-        let dirs = [model.directories.imageCacheDir, model.directories.thumbCacheDir, model.directories.tempDir,
+        let imageCache = model.imageCache
+        let dirs = [model.directories.thumbCacheDir, model.directories.tempDir,
                     model.directories.httpCacheDir].compactMap { $0 }
         cacheSize = nil
         Task {
             await Task.detached {
+                imageCache?.clear()
                 let fm = FileManager.default
                 for dir in dirs {
                     for item in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] {
@@ -130,7 +132,7 @@ struct AdvancedSettingsView: View {
         } header: {
             Text("调试")
         } footer: {
-            Text("页面解析失败时把 HTML 保存到 文件 › EhViewer › parse_error，便于反馈问题（7 天后自动删除）。")
+            Text("页面解析失败时把 HTML 保存到 文件 › EhViewer › parse_error，便于反馈问题（3 天后自动删除）。")
         }
     }
 
@@ -220,16 +222,22 @@ struct AdvancedSettingsView: View {
     }
 
     private func importPreferences(_ url: URL) {
-        let access = url.startAccessingSecurityScopedResource()
-        defer { if access { url.stopAccessingSecurityScopedResource() } }
-        do {
-            let data = try Data(contentsOf: url)
-            let n = try model.settings.importAndroidPreferences(xml: data)
-            model.settingsDidChange(network: true)
-            CustomHostsStore.apply(to: model)
-            importResult = ImportResult(title: "导入完成", message: "已导入 \(n) 项设置。部分设置需要重启应用后生效。")
-        } catch {
-            importResult = ImportResult(title: "导入失败", message: error.localizedDescription)
+        importing = true
+        Task {
+            defer { importing = false }
+            do {
+                let data: Data = try await Task.detached {
+                    let access = url.startAccessingSecurityScopedResource()
+                    defer { if access { url.stopAccessingSecurityScopedResource() } }
+                    return try Data(contentsOf: url)
+                }.value
+                let n = try model.settings.importAndroidPreferences(xml: data)
+                model.lock.isEnabled = model.settings.enableFingerprint
+                model.settingsDidChange(network: true)
+                importResult = ImportResult(title: "导入完成", message: "已导入 \(n) 项设置。部分设置需要重启应用后生效。")
+            } catch {
+                importResult = ImportResult(title: "导入失败", message: error.localizedDescription)
+            }
         }
     }
 

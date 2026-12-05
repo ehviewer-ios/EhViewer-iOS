@@ -70,7 +70,7 @@ final class SignInDraft {
 @MainActor
 enum SignInFlow {
     static func didSignIn(model: AppModel, displayName: String?) async {
-        model.cookieStore.copyLoginCookiesToEx()
+        model.cookieStore.copyLoginCookiesToEx(overwrite: true)
         model.settings.needSignIn = false
         model.refreshSignInState()
         if let displayName, !displayName.isEmpty {
@@ -99,6 +99,7 @@ private struct PasswordSignInForm: View {
 
     @State private var loading = false
     @State private var error: String?
+    @State private var signInTask: Task<Void, Never>?
     @FocusState private var focus: Field?
 
     enum Field { case username, password }
@@ -161,6 +162,7 @@ private struct PasswordSignInForm: View {
             try? await Task.sleep(for: .milliseconds(400))
             if focus == nil { focus = .username }
         }
+        .onDisappear { signInTask?.cancel() }
     }
 
     private func signIn() {
@@ -168,20 +170,27 @@ private struct PasswordSignInForm: View {
         focus = nil
         loading = true
         error = nil
-        Task {
-            defer { loading = false }
+        signInTask?.cancel()
+        signInTask = Task {
             do {
                 let name = try await model.api.signIn(username: draft.username, password: draft.password)
+                guard !Task.isCancelled else { loading = false; return }
                 if model.cookieStore.hasSignedIn {
+                    // 保持 loading 状态直到外层 finish() 关闭页面，防止重复点击
                     onSuccess(name)
                 } else {
+                    loading = false
                     fail("登录失败：未能获取登录信息，请改用其他登录方式。")
                 }
             } catch EhError.cloudflareChallenge {
+                loading = false
                 // 论坛开启了 Cloudflare 人机验证：改在网页中自动填表登录
                 onNeedWebSignIn()
             } catch {
-                fail(error.localizedDescription)
+                loading = false
+                if !(error is CancellationError) {
+                    fail(error.localizedDescription)
+                }
             }
         }
     }
@@ -202,6 +211,8 @@ private struct CookieSignInForm: View {
     @State private var confirmWrong = false
     @State private var loading = false
     @State private var error: String?
+    @State private var verifyTask: Task<Void, Never>?
+    @State private var verifying = false
     /// 验证请求失败（非 Cookie 无效）时允许跳过验证
     @State private var canSkipVerification = false
     @FocusState private var focus: Field?
@@ -296,6 +307,13 @@ private struct CookieSignInForm: View {
         } message: {
             Text("ipb_member_id 应为纯数字，ipb_pass_hash 应为 32 位小写字母与数字。")
         }
+        .onDisappear {
+            if verifying {
+                verifyTask?.cancel()
+                model.cookieStore.signOut()
+                verifying = false
+            }
+        }
     }
 
     private func apply(clipboard text: String?) {
@@ -326,21 +344,32 @@ private struct CookieSignInForm: View {
                            igneous: draft.igneous.trimmed.isEmpty ? nil : draft.igneous, in: model.cookieStore)
     }
 
-    /// 写入 Cookie 后读取一次个人资料，成功才算登录；失败时撤销写入并就地显示错误
+    /// 写入 Cookie 后读取一次个人资料，成功才算登录；失败或取消时撤销写入并就地显示错误
     private func verifyAndStore() {
         focus = nil
         loading = true
+        verifying = true
         error = nil
         canSkipVerification = false
         store()
-        Task {
+        verifyTask?.cancel()
+        verifyTask = Task {
             do {
                 // 论坛被 Cloudflare 拦截，改用主站 home.php 校验登录状态；显示名之后由 fetchProfile 获取
                 guard try await model.api.checkSignedIn() else { throw EhError.notSignedIn }
+                guard !Task.isCancelled else {
+                    model.cookieStore.signOut()
+                    verifying = false
+                    loading = false
+                    return
+                }
+                verifying = false
                 onSuccess(nil)
             } catch {
                 model.cookieStore.signOut()
+                verifying = false
                 loading = false
+                if error is CancellationError || (error as? EhError) == .cancelled { return }
                 let invalid: Bool
                 if let e = error as? EhError {
                     switch e {

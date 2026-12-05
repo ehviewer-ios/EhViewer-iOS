@@ -30,20 +30,13 @@ struct GeneralSettingsView: View {
             } label: {
                 LabeledContent("默认分类") { Text(categoriesSummary) }
             }
-            NavigationLink {
-                ExcludedNamespacesView()
-            } label: {
-                LabeledContent("排除的标签命名空间") { Text(namespacesSummary) }
-            }
-            NavigationLink {
-                ExcludedLanguagesView()
-            } label: {
-                LabeledContent("排除的语言") { Text(languagesSummary) }
+            if model.isSignedIn {
+                NavigationLink("站点偏好（排除语言 / 标签）") { UConfigView() }
             }
         } header: {
             Text("浏览")
         } footer: {
-            Text("默认分类用于快速搜索与高级搜索。排除的命名空间与语言在登录后生效。")
+            Text("默认分类用于高级搜索初始选项。排除语言、命名空间与图片分辨率由站点账号管理，可在“站点设置”中修改。")
         }
     }
 
@@ -112,23 +105,12 @@ struct GeneralSettingsView: View {
         return n == 0 ? "无" : "\(n) 项"
     }
 
-    private var namespacesSummary: String {
-        let mask = model.setting(\.excludedTagNamespaces)
-        let n = ExcludedNamespacesView.items.filter { mask & $0.mask != 0 }.count
-        return n == 0 ? "无" : "\(n) 项"
-    }
-
-    private var languagesSummary: String {
-        let n = ExcludedLanguagesView.parse(model.setting(\.excludedLanguages)).count
-        return n == 0 ? "无" : "\(n) 项"
-    }
-
     private func updateTranslation() {
         updatingTranslation = true
         Task {
-            await model.loadTagTranslation()
+            let ok = await model.loadTagTranslation()
             updatingTranslation = false
-            if model.tagTranslation != nil {
+            if ok {
                 model.toast.show("翻译库已更新", systemImage: "checkmark.circle")
             } else {
                 model.toast.show("翻译库更新失败", systemImage: "exclamationmark.circle")

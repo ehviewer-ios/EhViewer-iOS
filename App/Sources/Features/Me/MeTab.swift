@@ -27,10 +27,10 @@ struct MeTab: View {
         }
         .navigate(appendingTo: $path)
         .sheet(isPresented: $showSignIn) { SignInSheet() }
-        .task(id: model.isSignedIn) {
+        .task(id: "\(model.isSignedIn)-\(model.setting(\.showEhLimits))") {
             if model.isSignedIn {
                 if model.displayName == nil { await model.fetchProfile() }
-                await limits.load(model: model)
+                if model.setting(\.showEhLimits) { await limits.load(model: model) }
             } else {
                 limits = LimitsState()
             }
@@ -40,7 +40,7 @@ struct MeTab: View {
     private func refresh() async {
         guard model.isSignedIn else { return }
         await model.fetchProfile()
-        await limits.load(model: model)
+        if model.setting(\.showEhLimits) { await limits.load(model: model) }
     }
 
     // MARK: 账号卡片

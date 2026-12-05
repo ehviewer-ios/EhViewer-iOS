@@ -15,6 +15,8 @@ final class SubmittedSearchState {
     @ObservationIgnored fileprivate var programmaticText: String?
     /// 本次编辑中搜索框最后的文字。系统退出编辑时清空文字（此时已不在编辑状态），不计入
     @ObservationIgnored fileprivate var editedText = ""
+    /// 开始编辑时搜索框是否原本就有已提交搜索词（用于区分“用户主动清空后取消”与“仅筛选无搜索词时打开再取消”）
+    @ObservationIgnored fileprivate var startedWithCommittedText = false
     /// 本次退出编辑是因为提交了搜索或打开了页面，而不是取消
     @ObservationIgnored fileprivate var endedBySubmit = false
     @ObservationIgnored fileprivate var syncID = 0
@@ -88,6 +90,7 @@ private struct SubmittedSearchModifier: ViewModifier {
     /// 点搜索历史时系统直接提交，文字的变化在收起之后才送达（editedText 还是空的），所以要先排除提交
     private func presentationChanged(_ active: Bool) {
         if active {
+            state.startedWithCommittedText = !committed().trimmingCharacters(in: .whitespaces).isEmpty
             state.editedText = state.text
             state.endedBySubmit = false
             onEdit(state.text)
@@ -96,7 +99,7 @@ private struct SubmittedSearchModifier: ViewModifier {
         onEndEditing()
         let cancelled = !state.endedBySubmit
         state.endedBySubmit = false
-        if cancelled, state.editedText.trimmingCharacters(in: .whitespaces).isEmpty {
+        if cancelled, state.startedWithCommittedText, state.editedText.trimmingCharacters(in: .whitespaces).isEmpty {
             onClear()
         }
         scheduleSync(force: true)
@@ -135,7 +138,12 @@ private struct SubmittedSearchModifier: ViewModifier {
             if force, !state.text.isEmpty, state.text == committed() {
                 Self.setText("", state)
                 try? await Task.sleep(for: .milliseconds(50))
-                guard id == state.syncID, !state.isPresented else { return }
+                if state.isPresented {
+                    // 若 50ms 延迟内用户重新打开了搜索框，写回已提交搜索词避免输入框被清空
+                    if state.text.isEmpty { Self.setText(committed(), state) }
+                    return
+                }
+                guard id == state.syncID else { return }
             }
             Self.setText(committed(), state)
             onSync()
