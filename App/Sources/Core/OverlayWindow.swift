@@ -21,9 +21,6 @@ final class OverlayWindowController {
         let activity = SceneActivity(scene: scene)
         let root = OverlayRoot(model: model, lock: model.lock, toast: model.toast, activity: activity) { [weak window] interactive in
             window?.isUserInteractionEnabled = interactive
-            if interactive {
-                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-            }
         }
         let host = UIHostingController(rootView: root)
         host.view.backgroundColor = .clear
@@ -126,7 +123,10 @@ private struct OverlayRoot: View {
         .onAppear { lock.isEnabled = lockEnabled }
         .onChange(of: lockEnabled) { _, v in lock.isEnabled = v }
         .onChange(of: lock.isLocked) { _, locked in
-            if !locked, let pending = model.pendingOpenURL {
+            if locked {
+                // 仅在真正锁屏时收起键盘，避免拉通知/控制中心等短暂 inactive 遮罩打断输入
+                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            } else if let pending = model.pendingOpenURL {
                 model.pendingOpenURL = nil
                 model.handleOpenURL(pending)
             }

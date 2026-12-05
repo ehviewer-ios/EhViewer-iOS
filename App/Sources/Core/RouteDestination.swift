@@ -62,4 +62,23 @@ extension View {
     func navigate(appendingTo path: Binding<NavigationPath>) -> some View {
         environment(\.navigate, NavigateAction { path.wrappedValue.append($0) })
     }
+
+    /// 监听重复点击当前标签页，清空导航栈退回根视图
+    func popToRoot(for tab: RootView.AppTab, path: Binding<NavigationPath>) -> some View {
+        modifier(PopToRootModifier(tab: tab, path: path))
+    }
+}
+
+private struct PopToRootModifier: ViewModifier {
+    @Environment(AppModel.self) private var model
+    let tab: RootView.AppTab
+    @Binding var path: NavigationPath
+
+    func body(content: Content) -> some View {
+        content.onChange(of: model.router.popToRootTick) { _, _ in
+            if model.router.popToRootTab == tab, !path.isEmpty {
+                path = NavigationPath()
+            }
+        }
+    }
 }

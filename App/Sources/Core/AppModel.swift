@@ -44,8 +44,22 @@ final class AppModel {
     var readerRequest: ReaderRequest?
     /// 锁屏状态下收到的外部链接，解锁后处理
     @ObservationIgnored var pendingOpenURL: URL?
+    /// 外部 `/s/` 链接解析去重标记
+    @ObservationIgnored var resolvingPageURL = false
     /// 登出后正在进行的 WebView Cookie 清理任务（网页登录前等待其完成，避免串回旧号）
     @ObservationIgnored var webSignOutTask: Task<Void, Never>?
+
+    /// 跨页面同步的画廊状态补丁（详情页/收藏页/长按菜单改收藏或评分后，浏览与历史列表实时刷新）
+    struct GalleryPatch: Equatable {
+        var favoriteSlot: Int?
+        var favoriteName: String??
+        var rating: Float?
+        var rated: Bool?
+    }
+    private(set) var galleryPatches: [Int64: GalleryPatch] = [:]
+    /// 评论页更新后的最新评论列表（按 gid 同步回画廊详情页）
+    private(set) var commentUpdates: [Int64: GalleryCommentList] = [:]
+    private(set) var commentUpdatesRevision = 0
 
     var site: EhSite {
         get { _ = settingsRevision; return settings.gallerySite }
@@ -450,10 +464,61 @@ final class AppModel {
         settings.favCloudCount = 0
         displayName = nil
         avatarURL = nil
+        // 登出后清除云端收藏/评分状态补丁，仅保留本地收藏补丁
+        for (gid, patch) in galleryPatches {
+            if let slot = patch.favoriteSlot, slot >= 0 {
+                var p = patch
+                p.favoriteSlot = -2
+                p.favoriteName = .some(nil)
+                p.rated = false
+                galleryPatches[gid] = p
+            } else if patch.rated == true {
+                var p = patch
+                p.rated = false
+                galleryPatches[gid] = p
+            }
+        }
         if settings.gallerySite == .ex {
             settings.gallerySite = .e
         }
         refreshSignInState()
+    }
+
+    // MARK: 跨页面状态同步
+
+    func recordFavoriteChange(gid: Int64, slot: Int, name: String?) {
+        var p = galleryPatches[gid] ?? GalleryPatch()
+        p.favoriteSlot = slot
+        p.favoriteName = .some(name)
+        galleryPatches[gid] = p
+    }
+
+    func recordRatingChange(gid: Int64, rating: Float, rated: Bool) {
+        var p = galleryPatches[gid] ?? GalleryPatch()
+        p.rating = rating
+        p.rated = rated
+        galleryPatches[gid] = p
+    }
+
+    func recordCommentsChange(gid: Int64, comments: GalleryCommentList) {
+        commentUpdates[gid] = comments
+        commentUpdatesRevision &+= 1
+    }
+
+    /// 合并运行时状态补丁后的画廊信息（供列表行、网格、长按菜单保持最新收藏与评分状态）
+    func resolved(_ info: GalleryInfo) -> GalleryInfo {
+        var result = info
+        if !isSignedIn, result.favoriteSlot >= 0 {
+            result.favoriteSlot = -2
+            result.favoriteName = nil
+        }
+        if let p = galleryPatches[info.gid] {
+            if let slot = p.favoriteSlot { result.favoriteSlot = slot }
+            if let name = p.favoriteName { result.favoriteName = name }
+            if let rating = p.rating { result.rating = rating }
+            if let rated = p.rated { result.rated = rated }
+        }
+        return result
     }
 
     // MARK: 标签翻译
@@ -501,6 +566,16 @@ final class Router {
     var pendingRoute: Route?
     /// 请求切换到某个标签页（由根视图监听并清空）
     var requestedTab: RootView.AppTab?
+    /// 重复点击当前标签页时，通知对应 Tab 退回根视图
+    private(set) var popToRootTab: RootView.AppTab?
+    private(set) var popToRootTick = 0
+    /// 外部路由触发时通知收起当前展示中的 Sheet
+    var dismissSheetsTick = 0
+
+    func requestPopToRoot(_ tab: RootView.AppTab) {
+        popToRootTab = tab
+        popToRootTick &+= 1
+    }
 }
 
 extension AppModel {

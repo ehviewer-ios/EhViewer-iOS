@@ -19,9 +19,13 @@ final class ToastCenter {
         present(Toast(message: message, systemImage: systemImage, isError: false), duration: duration)
     }
 
+    /// 以错误样式展示自定义错误文案（红色图标 + 错误触感 + 较长停留时间）
+    func showError(_ message: String, duration: Duration = .seconds(3)) {
+        present(Toast(message: message, systemImage: "exclamationmark.circle", isError: true), duration: duration)
+    }
+
     func error(_ error: Error) {
-        present(Toast(message: error.localizedDescription, systemImage: "exclamationmark.circle", isError: true),
-                duration: .seconds(3))
+        showError(error.localizedDescription)
     }
 
     func dismiss() {
@@ -58,7 +62,7 @@ struct ToastView: View {
                     Text(toast.message).font(.subheadline).lineLimit(3)
                 }
                 .padding(.horizontal, 16).padding(.vertical, 10)
-                .background(.regularMaterial, in: Capsule())
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                 .shadow(color: .black.opacity(0.15), radius: 8, y: 2)
                 .padding(.horizontal, 24)
                 .padding(.top, 8)

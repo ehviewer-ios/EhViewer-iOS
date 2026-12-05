@@ -67,7 +67,10 @@ struct RootView: View {
             }
         }
         .onChange(of: model.router.pendingRoute) { _, route in
-            if route != nil { tab = .browse }
+            if route != nil {
+                model.router.dismissSheetsTick &+= 1
+                tab = .browse
+            }
         }
         .sheet(isPresented: $debugWebSignIn) {
             NavigationStack { WebSignInView(onSuccess: { _ in debugWebSignIn = false }) }
@@ -76,6 +79,7 @@ struct RootView: View {
             ReaderView(request: request)
                 .environment(model)
                 .environment(model.lock)
+                .presentationBackground(.clear)
         }
         .alert("数据初始化异常", isPresented: Binding(
             get: { model.startupError != nil && !startupAlertDismissed },
@@ -87,10 +91,23 @@ struct RootView: View {
         }
     }
 
+    private var tabSelection: Binding<AppTab> {
+        Binding(
+            get: { tab },
+            set: { next in
+                if next == tab {
+                    model.router.requestPopToRoot(next)
+                } else {
+                    tab = next
+                }
+            }
+        )
+    }
+
     /// iOS 18+ 使用新 Tab API：iPhone 为标签栏，iPad 可切换为侧边栏
     @ViewBuilder private var tabs: some View {
         if #available(iOS 18, *) {
-            TabView(selection: $tab) {
+            TabView(selection: tabSelection) {
                 Tab("浏览", systemImage: "square.grid.2x2", value: AppTab.browse) { BrowseTab() }
                 Tab("收藏", systemImage: "heart", value: AppTab.favorites) { FavoritesTab() }
                 Tab("下载", systemImage: "arrow.down.circle", value: AppTab.downloads) { DownloadsTab() }
@@ -99,7 +116,7 @@ struct RootView: View {
             }
             .tabViewStyle(.sidebarAdaptable)
         } else {
-            TabView(selection: $tab) {
+            TabView(selection: tabSelection) {
                 BrowseTab()
                     .tabItem { Label("浏览", systemImage: "square.grid.2x2") }
                     .tag(AppTab.browse)
