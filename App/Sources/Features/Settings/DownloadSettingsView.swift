@@ -18,21 +18,33 @@ struct DownloadSettingsView: View {
 
             Section("下载") {
                 SettingsPicker("同时下载的图片数", selection: model.binding(\.multiThreadDownload),
-                               options: EhSettings.multiThreadDownloadOptions) { "\($0)" }
+                               options: EhSettings.multiThreadDownloadOptions) { "\($0) 张" }
                 Toggle("下载原图", isOn: model.binding(\.downloadOriginImage))
                 SettingsPicker("超时", selection: model.binding(\.downloadTimeout),
                                options: EhSettings.downloadTimeoutOptions, style: .navigationLink) { $0 == 0 ? "默认" : "\($0) 秒" }
+                Toggle("优先下载较早加入的画廊", isOn: model.binding(\.downloadOrderAsc))
                 labelPicker
             }
 
-            if #available(iOS 26, *) {
-                Section {
+            Section {
+                if #available(iOS 26, *) {
                     Toggle("切到后台后继续下载", isOn: $continueInBackground)
                         .onChange(of: continueInBackground) { _, on in
-                            if !on { BackgroundDownloads.stopContinuedProcessing() }
+                            if on {
+                                BackgroundDownloads.startContinuedProcessingIfNeeded()
+                            } else {
+                                BackgroundDownloads.stopContinuedProcessing()
+                            }
                         }
-                } footer: {
-                    Text("下载时系统会显示进度，可以在锁屏或灵动岛上取消。低电量模式或系统资源紧张时可能提前停止，回到 App 后会继续下载。")
+                }
+                Toggle("锁屏与通知隐藏画廊标题", isOn: hideLockScreenTitlesBinding)
+            } header: {
+                Text("后台与通知")
+            } footer: {
+                if #available(iOS 26, *) {
+                    Text("切到后台时系统会在锁屏与灵动岛展示队列进度、速率与预计剩余时间（低电量或资源紧张时可能提前暂停，回到应用后自动继续）。开启“隐藏画廊标题”后仅显示数值进度；未手动修改时随应用锁、隐私遮罩或隐藏下载自动开启。")
+                } else {
+                    Text("开启“隐藏画廊标题”后，后台下载通知仅显示进度与结果，不暴露画廊名称；未手动修改时随应用锁、隐私遮罩或隐藏下载自动开启。")
                 }
             }
 
@@ -46,9 +58,12 @@ struct DownloadSettingsView: View {
                 Text("“阅读时同步下载”：在线阅读已加入下载的画廊时，加载的图片同时写入下载目录。")
             }
 
-            Section("列表") {
-                Toggle("按时间升序排列", isOn: model.binding(\.downloadOrderAsc))
-                Toggle("删除下载时同时删除图片", isOn: model.binding(\.removeImageFiles))
+            Section {
+                Toggle("删除下载时默认同时删除图片", isOn: model.binding(\.removeImageFiles))
+            } header: {
+                Text("删除")
+            } footer: {
+                Text("决定在下载页删除画廊时，确认菜单中的首要删除选项。")
             }
 
             maintenanceSection
@@ -78,7 +93,14 @@ struct DownloadSettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             } else {
-                LabeledContent("下载位置") { Text("文件 › 我的 \(UIDevice.current.model) › EhViewer › download") }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("下载位置")
+                        .font(.subheadline)
+                    Text("文件 › 我的 \(UIDevice.current.model) › EhViewer › download")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 2)
                 if let dir = model.activeDownloadDir {
                     Button {
                         openInFiles(dir)
@@ -94,6 +116,18 @@ struct DownloadSettingsView: View {
                  ? "下载文件保存在 App 私有目录中，“文件”App 与 Finder 不可见，且不计入 iCloud 备份。需要拷出或归档时可在下载页导出 CBZ，或随时关闭此开关切回可见。注意：卸载应用会清除私有目录中的数据。"
                  : "下载的内容可在“文件”App 中浏览、拷贝或删除。开启“在‘文件’中隐藏下载”可将其毫秒级迁入私有存储以保护隐私。")
         }
+    }
+
+    private var hideLockScreenTitlesBinding: Binding<Bool> {
+        Binding(
+            get: {
+                _ = model.settingsRevision
+                return BackgroundDownloads.shouldHideTitlesOnLockScreen(model: model)
+            },
+            set: { newValue in
+                BackgroundDownloads.setHideTitlesOnLockScreen(newValue)
+            }
+        )
     }
 
     private var hideDownloadsBinding: Binding<Bool> {
@@ -114,7 +148,7 @@ struct DownloadSettingsView: View {
                 let reason = hidden ? "将下载内容移至私有存储" : "在“文件”App 中显示下载内容"
                 let auth = await AppLockModel.evaluate(reason: reason)
                 if case let .failure(msg) = auth {
-                    if let msg { model.toast.show(msg, systemImage: "exclamationmark.circle") }
+                    if let msg { model.toast.showError(msg) }
                     return
                 }
             }
@@ -172,7 +206,7 @@ struct DownloadSettingsView: View {
         )
         Picker("默认下载标签", selection: binding) {
             Text("使用上次的标签").tag(LabelChoice.ask)
-            Text("默认").tag(LabelChoice.none)
+            Text("未分类（默认）").tag(LabelChoice.none)
             ForEach(labels, id: \.self) { Text($0).tag(LabelChoice.label($0)) }
         }
         .pickerStyle(.navigationLink)
@@ -185,11 +219,11 @@ struct DownloadSettingsView: View {
             Button("更新画廊元数据") {
                 run("更新画廊元数据") { await backfillMetadata() }
             }
-            .disabled(maintenanceRunning != nil || model.downloads.order.isEmpty)
+            .disabled(maintenanceRunning != nil || isMigratingStorage || model.downloads.order.isEmpty)
             Button("恢复下载项") { run("恢复下载项") { await restore() } }
-                .disabled(maintenanceRunning != nil)
+                .disabled(maintenanceRunning != nil || isMigratingStorage)
             Button("清理冗余文件") { confirmRedundancy = true }
-                .disabled(maintenanceRunning != nil)
+                .disabled(maintenanceRunning != nil || isMigratingStorage)
                 .confirmationDialog("清理冗余文件？", isPresented: $confirmRedundancy,
                                     titleVisibility: .visible) {
                     Button("清理", role: .destructive) {
@@ -202,7 +236,7 @@ struct DownloadSettingsView: View {
                     Text("将删除下载目录中不属于任何下载项的文件夹。")
                 }
             Button("清理无效下载") { confirmInvalid = true }
-                .disabled(maintenanceRunning != nil)
+                .disabled(maintenanceRunning != nil || isMigratingStorage)
                 .confirmationDialog("清理无效下载？", isPresented: $confirmInvalid,
                                     titleVisibility: .visible) {
                     Button("清理", role: .destructive) {

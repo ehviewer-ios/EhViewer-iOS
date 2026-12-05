@@ -173,38 +173,43 @@ struct DownloadTagSuggestion: Identifiable, Sendable, Hashable {
     var id: String { tag }
 }
 
-/// 下载列表的标签建议面板（编辑搜索框时盖在列表上）：点按只补全搜索框，不提交（同浏览页）
+/// 下载列表的紧凑横向标签建议条（固定在搜索框下方，不遮挡下方实时过滤结果）：点按填入搜索框
 struct DownloadTagSuggestionList: View {
     let suggestions: [DownloadTagSuggestion]
     var onFill: (DownloadTagSuggestion) -> Void
 
     var body: some View {
-        List(suggestions) { s in
-            Button {
-                onFill(s)
-            } label: {
+        VStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        if let zh = s.translation {
-                            Text(zh).foregroundStyle(.primary)
-                            Text(s.tag).font(.caption).foregroundStyle(.secondary)
-                        } else {
-                            Text(s.tag).foregroundStyle(.primary)
+                    ForEach(suggestions) { s in
+                        Button {
+                            onFill(s)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(s.translation ?? s.tag)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                Text("\(s.count)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                            .overlay(Capsule().strokeBorder(.quaternary, lineWidth: 0.5))
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(s.translation.map { "\($0)，\(s.tag)，\(s.count) 个画廊" } ?? "\(s.tag)，\(s.count) 个画廊")
+                        .accessibilityHint("填入搜索框")
+                        .accessibilityIdentifier("download-tag-suggestion")
                     }
-                    Spacer(minLength: 8)
-                    Text("\(s.count)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .accessibilityLabel(Text("\(s.count) 个画廊"))
                 }
-                .contentShape(Rectangle())
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
             }
-            .accessibilityHint("填入搜索框")
-            .accessibilityIdentifier("download-tag-suggestion")
+            Divider()
         }
-        .listStyle(.plain)
-        .scrollDismissesKeyboard(.immediately)
-        .background(Color(.systemBackground))
+        .background(.bar)
     }
 }

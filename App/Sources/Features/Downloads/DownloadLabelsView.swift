@@ -5,6 +5,7 @@ import EhSpider
 /// 下载标签管理：新增 / 重命名 / 删除 / 拖动排序。对应 Android `DownloadLabelsScene`
 struct DownloadLabelsView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.editMode) private var editMode
     @AppStorage("downloads_label_filter") private var labelFilterRaw = ""
 
     fileprivate enum EditorKind: Identifiable {
@@ -36,11 +37,13 @@ struct DownloadLabelsView: View {
             }
 
             Section("标签") {
-                if downloads.labelList.isEmpty {
+                let labels = downloads.labelList.compactMap(\.label)
+                if labels.isEmpty {
                     Text("还没有标签").foregroundStyle(.secondary)
                 }
-                ForEach(downloads.labelList.compactMap(\.label), id: \.self) { label in
+                ForEach(labels, id: \.self) { label in
                     Button {
+                        guard editMode?.wrappedValue.isEditing != true else { return }
                         beginRename(label)
                     } label: {
                         HStack {
@@ -78,6 +81,11 @@ struct DownloadLabelsView: View {
                         }
                     }
                 }
+                .onDelete { offsets in
+                    if let idx = offsets.first, labels.indices.contains(idx) {
+                        pendingDelete = labels[idx]
+                    }
+                }
                 .onMove { source, destination in
                     guard let from = source.first else { return }
                     let to = destination > from ? destination - 1 : destination
@@ -85,6 +93,7 @@ struct DownloadLabelsView: View {
                 }
             }
         }
+        .readableListWidth()
         .navigationTitle("下载标签")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -101,7 +110,7 @@ struct DownloadLabelsView: View {
             LabelEditorSheet(kind: kind, validate: { validate($0, original: kind.original) }) { name in
                 commit(kind, name: name)
             }
-            .presentationDetents([.medium])
+            .presentationDetents([.medium, .large])
         }
         .confirmationDialog("删除标签“\(pendingDelete ?? "")”？", isPresented: Binding(
             get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }

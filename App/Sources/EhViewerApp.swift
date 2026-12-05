@@ -10,6 +10,7 @@ struct EhViewerApp: App {
         let model = AppModel()
         _model = State(initialValue: model)
         BackgroundDownloads.register(model: model)
+        DownloadNotifier.shared.start(model)
         SearchFieldCaret.install()
     }
 
