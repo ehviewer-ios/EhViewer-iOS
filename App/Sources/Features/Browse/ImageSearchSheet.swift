@@ -1,6 +1,7 @@
 import SwiftUI
 import PhotosUI
 import UIKit
+import ImageIO
 import EhCore
 
 /// 以图搜图：从相册选图 + 选项，生成 `.imageSearch` 模式的列表条件。对应 Android `ImageSearchLayout`
@@ -13,6 +14,7 @@ struct ImageSearchSheet: View {
     @State private var image: UIImage?
     @State private var imageData: Data?
     @State private var loading = false
+    @State private var loadTask: Task<Void, Never>?
     @State private var errorText: String?
     @State private var similarityScan = true
     @State private var onlyCovers = false
@@ -76,8 +78,10 @@ struct ImageSearchSheet: View {
                 }
             }
             .onChange(of: item) { _, newItem in
-                Task { await load(newItem) }
+                loadTask?.cancel()
+                loadTask = Task { await load(newItem) }
             }
+            .onDisappear { loadTask?.cancel() }
         }
     }
 
@@ -85,19 +89,52 @@ struct ImageSearchSheet: View {
         guard let item else { return }
         loading = true
         errorText = nil
-        defer { loading = false }
+        defer { if !Task.isCancelled { loading = false } }
         do {
-            guard let data = try await item.loadTransferable(type: Data.self),
-                  let ui = UIImage(data: data) else {
+            guard let data = try await item.loadTransferable(type: Data.self) else {
+                guard !Task.isCancelled else { return }
+                errorText = "无法读取图片"
+                return
+            }
+            guard !Task.isCancelled else { return }
+            let encoded = await Task.detached(priority: .userInitiated) { () -> (UIImage, Data)? in
+                Self.prepareSearchImage(from: data)
+            }.value
+            guard !Task.isCancelled else { return }
+            guard let (ui, jpeg) = encoded else {
                 errorText = "无法读取图片"
                 return
             }
             image = ui
-            // 站点不一定支持 HEIC 等格式，统一转为 JPEG
-            imageData = ui.jpegData(compressionQuality: 0.9) ?? data
+            imageData = jpeg
         } catch {
+            guard !Task.isCancelled else { return }
             errorText = "无法读取图片：\(error.localizedDescription)"
         }
+    }
+
+    /// 后台解码并限制长边至 2048px 后转为 JPEG，避免高像素照片卡顿、内存峰值过高或超出上传限制
+    private nonisolated static func prepareSearchImage(from data: Data) -> (UIImage, Data)? {
+        let ui: UIImage
+        if let src = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) {
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 2048,
+            ]
+            if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+                ui = UIImage(cgImage: cg)
+            } else if let fallback = UIImage(data: data) {
+                ui = fallback
+            } else {
+                return nil
+            }
+        } else if let fallback = UIImage(data: data) {
+            ui = fallback
+        } else {
+            return nil
+        }
+        return (ui, ui.jpegData(compressionQuality: 0.85) ?? data)
     }
 
     private func submit() {

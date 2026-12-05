@@ -22,14 +22,24 @@ struct AdvancedSearchSheet: View {
 
     /// 打开时的条件，用于判断是否有未应用的改动
     private let initial: ListUrlBuilder
+    /// 设置中的默认分类集合
+    private let defaultCats: Set<Int>
 
-    init(builder: ListUrlBuilder, onApply: @escaping (ListUrlBuilder) -> Void) {
+    init(builder: ListUrlBuilder, defaultCategories: Int = EhCategory.all.rawValue,
+         onApply: @escaping (ListUrlBuilder) -> Void) {
         self.onApply = onApply
         _draft = State(initialValue: builder)
         let all = EhCategory.ordered.map(\.rawValue)
+        let configuredDefaults: Set<Int>
+        if defaultCategories == EhUtils.NONE || defaultCategories & EhUtils.ALL_CATEGORY == 0 {
+            configuredDefaults = Set(all)
+        } else {
+            configuredDefaults = Set(all.filter { defaultCategories & $0 != 0 })
+        }
+        defaultCats = configuredDefaults
         let cats: Set<Int>
         if builder.category == EhUtils.NONE || builder.category & EhUtils.ALL_CATEGORY == 0 {
-            cats = Set(all)
+            cats = configuredDefaults
         } else {
             cats = Set(all.filter { builder.category & $0 != 0 })
         }
@@ -117,7 +127,7 @@ struct AdvancedSearchSheet: View {
 
                 Section {
                     Button("恢复默认") {
-                        categories = Set(EhCategory.ordered.map(\.rawValue))
+                        categories = defaultCats
                         advanced = false
                         flags = ListUrlBuilder.DEFAULT_ADVANCE
                         minRating = -1
@@ -149,7 +159,7 @@ struct AdvancedSearchSheet: View {
 
     /// 是否已是默认条件
     private var isDefault: Bool {
-        categories.count == EhCategory.ordered.count && !advanced && flags == ListUrlBuilder.DEFAULT_ADVANCE
+        categories == defaultCats && !advanced && flags == ListUrlBuilder.DEFAULT_ADVANCE
             && minRating <= 0 && pageFrom.isEmpty && pageTo.isEmpty
     }
 

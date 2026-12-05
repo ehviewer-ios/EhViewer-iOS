@@ -133,7 +133,9 @@ struct FavoriteSheet: View {
             let error = await vm.addFavorite(slot: slot, note: note, model, showErrorToast: false)
             saving = false
             if let error {
-                failure = error.localizedDescription
+                if !GalleryDetailModel.isCancellation(error) {
+                    failure = error.localizedDescription
+                }
             } else {
                 dismiss()
             }

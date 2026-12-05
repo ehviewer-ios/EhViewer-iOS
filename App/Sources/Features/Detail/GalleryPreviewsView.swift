@@ -133,6 +133,7 @@ final class GalleryPreviewsModel {
     private(set) var isLoading = false
     private(set) var loadingPrevious = false
     private(set) var error: Error?
+    @ObservationIgnored private var generation = 0
 
     init(detail: GalleryDetail) {
         self.detail = detail
@@ -155,55 +156,70 @@ final class GalleryPreviewsModel {
         if lastPage < 0 { await loadNext(app) }
     }
 
-    private func fetch(_ page: Int, _ app: AppModel) async throws -> [GalleryPreview] {
+    private func fetch(_ page: Int, _ app: AppModel) async throws -> (items: [GalleryPreview], previewPages: Int, isLarge: Bool) {
         let url = EhURL.galleryDetail(app.site, gid: detail.gid, token: detail.token, page: page)
         let r = try await app.api.getPreviewSet(url: url)
-        if r.previewPages > 0 { totalPages = r.previewPages }
-        isLarge = r.previewSet.isLarge
-        return r.previewSet.items
+        return (r.previewSet.items, r.previewPages, r.previewSet.isLarge)
     }
 
     func loadNext(_ app: AppModel) async {
         guard !isLoading else { return }
         let page = lastPage + 1
         guard totalPages == 0 || page < totalPages else { return }
+        let gen = generation
         isLoading = true
-        defer { isLoading = false }
+        defer { if gen == generation { isLoading = false } }
         do {
-            let list = try await fetch(page, app)
-            pages[page] = list
+            let r = try await fetch(page, app)
+            guard gen == generation else { return }
+            if r.previewPages > 0 { totalPages = r.previewPages }
+            isLarge = r.isLarge
+            pages[page] = r.items
             lastPage = page
             error = nil
         } catch {
+            guard gen == generation else { return }
             if !GalleryDetailModel.isCancellation(error) { self.error = error }
         }
     }
 
     func loadPrevious(_ app: AppModel) async {
         guard !loadingPrevious, firstPage > 0 else { return }
+        let gen = generation
+        let page = firstPage - 1
         loadingPrevious = true
-        defer { loadingPrevious = false }
+        defer { if gen == generation { loadingPrevious = false } }
         do {
-            let page = firstPage - 1
-            pages[page] = try await fetch(page, app)
+            let r = try await fetch(page, app)
+            guard gen == generation else { return }
+            if r.previewPages > 0 { totalPages = r.previewPages }
+            isLarge = r.isLarge
+            pages[page] = r.items
             firstPage = page
         } catch {
+            guard gen == generation else { return }
             if !GalleryDetailModel.isCancellation(error) { app.toast.error(error) }
         }
     }
 
-    /// 跳到指定页（从 0 开始），丢弃已加载范围
+    /// 跳到指定页（从 0 开始），使在途分页失效并丢弃旧范围
     func jump(to page: Int, _ app: AppModel) async {
-        guard !isLoading else { return }
+        generation += 1
+        let gen = generation
         isLoading = true
-        defer { isLoading = false }
+        loadingPrevious = false
+        defer { if gen == generation { isLoading = false } }
         do {
-            let list = try await fetch(page, app)
-            pages = [page: list]
+            let r = try await fetch(page, app)
+            guard gen == generation else { return }
+            if r.previewPages > 0 { totalPages = r.previewPages }
+            isLarge = r.isLarge
+            pages = [page: r.items]
             firstPage = page
             lastPage = page
             error = nil
         } catch {
+            guard gen == generation else { return }
             if !GalleryDetailModel.isCancellation(error) { app.toast.error(error) }
         }
     }

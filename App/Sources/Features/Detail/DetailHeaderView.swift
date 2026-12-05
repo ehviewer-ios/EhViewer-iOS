@@ -224,7 +224,7 @@ struct DetailActionBar: View {
                 Button { onRead(nil) } label: {
                     VStack(spacing: 2) {
                         Label(readTitle, systemImage: "book.fill").font(.body.weight(.semibold))
-                        if let p = vm.readProgress, info.pages > 0 {
+                        if model.setting(\.showReadProgress), let p = vm.readProgress, info.pages > 0 {
                             Text("第 \(p + 1) / \(info.pages) 页").font(.caption2).opacity(0.85)
                         }
                     }
@@ -242,6 +242,9 @@ struct DetailActionBar: View {
                 downloadControl
                     .buttonStyle(.bordered)
                     .controlSize(.large)
+                    .confirmationDialog("删除下载", isPresented: $confirmDeleteDownload, titleVisibility: .visible) {
+                        deleteDownloadActions
+                    }
             }
 
             HStack(spacing: 0) {
@@ -274,7 +277,6 @@ struct DetailActionBar: View {
             } label: {
                 downloadLabel(downloadingTitle(state), icon: "arrow.down.circle.dotted")
             }
-            .confirmationDialog("删除下载", isPresented: $confirmDeleteDownload) { deleteDownloadActions }
         case DownloadInfo.stateFinish?:
             Menu {
                 Button { model.startDownload(info) } label: {
@@ -284,7 +286,6 @@ struct DetailActionBar: View {
             } label: {
                 downloadLabel("已下载", icon: "checkmark.circle")
             }
-            .confirmationDialog("删除下载", isPresented: $confirmDeleteDownload) { deleteDownloadActions }
         default:
             // 已暂停 / 失败
             let failed = state == DownloadInfo.stateFailed
@@ -296,7 +297,6 @@ struct DetailActionBar: View {
             } label: {
                 downloadLabel(failed ? "下载失败" : "已暂停", icon: failed ? "exclamationmark.circle" : "pause.circle")
             }
-            .confirmationDialog("删除下载", isPresented: $confirmDeleteDownload) { deleteDownloadActions }
         }
     }
 
@@ -328,13 +328,24 @@ struct DetailActionBar: View {
 
     @ViewBuilder
     private var deleteDownloadActions: some View {
-        Button("删除下载及文件", role: .destructive) {
-            model.deleteDownload(gid: info.gid, deleteFiles: true)
-            Haptics.success()
-        }
-        Button("仅从下载列表移除") {
-            model.deleteDownload(gid: info.gid, deleteFiles: false)
-            Haptics.success()
+        if model.setting(\.removeImageFiles) {
+            Button("删除下载及文件", role: .destructive) {
+                model.deleteDownload(gid: info.gid, deleteFiles: true)
+                Haptics.success()
+            }
+            Button("仅从下载列表移除") {
+                model.deleteDownload(gid: info.gid, deleteFiles: false)
+                Haptics.success()
+            }
+        } else {
+            Button("仅从下载列表移除", role: .destructive) {
+                model.deleteDownload(gid: info.gid, deleteFiles: false)
+                Haptics.success()
+            }
+            Button("同时删除图片文件", role: .destructive) {
+                model.deleteDownload(gid: info.gid, deleteFiles: true)
+                Haptics.success()
+            }
         }
         Button("取消", role: .cancel) {}
     }
@@ -362,7 +373,7 @@ struct DetailActionBar: View {
         .buttonStyle(.plain)
         .disabled(vm.isModifyingFavorite || vm.info == nil)
         .contextMenu {
-            if (-1...9).contains(defaultSlot) {
+            if (-1...9).contains(defaultSlot), defaultSlot == -1 || model.isSignedIn {
                 Button { onQuickFavorite(defaultSlot) } label: {
                     Label("快速收藏到「\(slotName(defaultSlot))」", systemImage: "bolt.heart")
                 }

@@ -73,8 +73,11 @@ struct GalleryListView: View {
             .toolbar { toolbarContent }
             .sheet(item: $sheet) { kind in sheetView(kind) }
             .task { vm.start(model) }
+            .onChange(of: scope) { _, _ in
+                if search.isPresented { updateTagSuggestions(search.text) }
+            }
             .onChange(of: model.site) { _, _ in
-                Task { await vm.refresh() }
+                vm.apply(vm.builder)
             }
     }
 
@@ -101,9 +104,17 @@ struct GalleryListView: View {
                 ScrollView {
                     VStack {
                         headerBar
-                        emptyResultView
+                        if vm.footer == .loading {
+                            ProgressView().padding(.top, 60)
+                        } else if case let .failed(msg) = vm.footer {
+                            ErrorStateView(error: EhError.other(msg)) {
+                                vm.retryLoadMore()
+                            }
                             .padding(.top, 60)
-                        if vm.footer == .loading { ProgressView() }
+                        } else {
+                            emptyResultView
+                                .padding(.top, 60)
+                        }
                     }
                 }
                 .refreshable { await vm.refresh() }
@@ -130,6 +141,10 @@ struct GalleryListView: View {
         } description: {
             if isSearch { Text("请检查拼写，或调整筛选条件后重试。") }
         } actions: {
+            if vm.hasMore {
+                Button("继续加载") { vm.loadMore() }
+                    .buttonStyle(.borderedProminent)
+            }
             if vm.isModified {
                 Button("重置条件") { resetConditions() }
                     .buttonStyle(.borderedProminent)
@@ -400,7 +415,8 @@ struct GalleryListView: View {
     private func sheetView(_ kind: SheetKind) -> some View {
         switch kind {
         case .filter:
-            AdvancedSearchSheet(builder: vm.keywordSearchBase()) { b in
+            AdvancedSearchSheet(builder: vm.keywordSearchBase(),
+                                defaultCategories: model.setting(\.defaultCategories)) { b in
                 vm.apply(b)
             }
             .environment(model)
@@ -464,6 +480,10 @@ struct GalleryListView: View {
 
     private func updateTagSuggestions(_ text: String) {
         suggestTask?.cancel()
+        guard scope != .uploader else {
+            tagSuggestions = []
+            return
+        }
         let keyword = scope == .keyword ? TagSuggestionHelper.pendingKeyword(in: text) : text.trimmingCharacters(in: .whitespaces)
         guard !keyword.isEmpty, let translation = model.tagTranslation else {
             tagSuggestions = []

@@ -106,6 +106,7 @@ struct TorrentListView: View {
     }
 
     private func load() async {
+        guard !isLoading else { return }
         isLoading = true
         defer { isLoading = false; loaded = true }
         do {
@@ -114,7 +115,8 @@ struct TorrentListView: View {
             torrents = try await model.api.getTorrentList(url: url, gid: detail.gid, token: detail.token)
             error = nil
         } catch {
-            if !GalleryDetailModel.isCancellation(error) { self.error = error }
+            if GalleryDetailModel.isCancellation(error) { return }
+            if torrents.isEmpty { self.error = error } else { model.toast.error(error) }
         }
     }
 

@@ -37,6 +37,7 @@ final class GalleryListModel {
     @ObservationIgnored private var app: AppModel?
     @ObservationIgnored private var gids: Set<Int64> = []
     @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var isRefreshing = false
     @ObservationIgnored private var loadingMore = false
     @ObservationIgnored private var started = false
 
@@ -137,8 +138,16 @@ final class GalleryListModel {
             b.pageTo = source.pageTo
             b.keyword = q.isEmpty ? nil : q
         case .uploader:
+            if q.isEmpty {
+                reset()
+                return
+            }
             b = .uploader(q)
         case .tag:
+            if q.isEmpty {
+                reset()
+                return
+            }
             b = .tag(q)
         }
         apply(b)
@@ -165,7 +174,7 @@ final class GalleryListModel {
 
     /// 滚动到底部附近时调用
     func loadMore() {
-        guard phase == .loaded, !loadingMore, hasMore else { return }
+        guard phase == .loaded, !isRefreshing, !loadingMore, hasMore else { return }
         if case .failed = footer { return }
         loadingMore = true
         footer = .loading
@@ -179,7 +188,7 @@ final class GalleryListModel {
     }
 
     func loadPrevious() {
-        guard phase == .loaded, !isLoadingPrevious, canLoadPrevious, let app else { return }
+        guard phase == .loaded, !isRefreshing, !isLoadingPrevious, canLoadPrevious, let app else { return }
         isLoadingPrevious = true
         let gen = generation
         Task {
@@ -255,6 +264,7 @@ final class GalleryListModel {
         phase = .idle
         footer = .idle
         resultCount = nil
+        isRefreshing = false
         loadingMore = false
         isLoadingPrevious = false
     }
@@ -268,7 +278,9 @@ final class GalleryListModel {
         guard let app else { return }
         generation += 1
         let gen = generation
+        isRefreshing = true
         loadingMore = false
+        isLoadingPrevious = false
         if items.isEmpty { phase = .loading }
         do {
             let r: GalleryListParser.Result
@@ -281,6 +293,7 @@ final class GalleryListModel {
                 r = try await app.api.getGalleryList(url: url ?? builder.build(site: app.site))
             }
             guard gen == generation else { return }
+            isRefreshing = false
             apply(result: r, kind: .replace, page: page)
             // 第一页被过滤器全部滤掉时自动加载后续页面
             if items.isEmpty, hasMore {
@@ -289,7 +302,9 @@ final class GalleryListModel {
                 await loadNext(gen: gen, autoContinue: 1)
             }
         } catch {
-            guard gen == generation, !(error is CancellationError) else { return }
+            guard gen == generation else { return }
+            isRefreshing = false
+            guard !(error is CancellationError) else { return }
             lastError = error
             if items.isEmpty {
                 phase = .failed
@@ -315,8 +330,8 @@ final class GalleryListModel {
             guard gen == generation else { return }
             let added = apply(result: r, kind: .append, page: page)
             loadingMore = false
-            if r.galleryInfoList.isEmpty, pages != -1 {
-                // 旧版分页返回空页，视为结束
+            if r.galleryInfoList.isEmpty, pages != -1, r.pages == 0 {
+                // 旧版分页服务端确实返回空页（而非本地过滤后为空），视为结束
                 pages = lastPage + 1
                 footer = .end
             }

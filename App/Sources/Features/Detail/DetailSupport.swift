@@ -421,7 +421,7 @@ enum CommentHTMLRenderer {
                 stack.append(Frame(tag: name))
             case "a":
                 var f = Frame(tag: name)
-                if let href = attrs["href"].map(decodeEntities), let url = URL(string: href.trimmingCharacters(in: .whitespaces)) {
+                if let href = attrs["href"].map(decodeEntities), let url = makeURL(href) {
                     f.link = url
                 }
                 stack.append(f)
@@ -444,15 +444,20 @@ enum CommentHTMLRenderer {
                 ))
             case "img":
                 var c = container()
-                if c.link == nil, let src = attrs["src"].map(decodeEntities), let url = URL(string: src) {
+                if c.link == nil, let src = attrs["src"].map(decodeEntities), let url = makeURL(src) {
                     c.link = url
                 }
                 out.append(AttributedString("[图片]", attributes: c))
             default:
                 break
             }
-            // 自闭合标签不入栈（br/img 已处理）
-            if attrText.hasSuffix("/"), let last = stack.last, last.tag == name { stack.removeLast() }
+            // 自闭合标签不入栈（br/img 已处理），避免把无引号 URL 末尾的 `/` 误判为自闭合
+            let trimmedAttr = attrText.trimmingCharacters(in: .whitespaces)
+            let isSelfClosing = trimmedAttr == "/"
+                || trimmedAttr.hasSuffix(" /")
+                || trimmedAttr.hasSuffix("\"/")
+                || trimmedAttr.hasSuffix("'/")
+            if isSelfClosing, let last = stack.last, last.tag == name { stack.removeLast() }
         }
         if cursor < ns.length {
             appendText(ns.substring(from: cursor))
@@ -461,6 +466,13 @@ enum CommentHTMLRenderer {
             out.characters.removeLast()
         }
         return out
+    }
+
+    private static func makeURL(_ raw: String) -> URL? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        if let url = URL(string: s) { return url }
+        return s.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:))
     }
 
     private static func parseAttributes(_ s: String) -> [String: String] {
