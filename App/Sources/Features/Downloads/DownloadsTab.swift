@@ -32,6 +32,7 @@ struct DownloadsTab: View {
     @State private var importKind: DownloadImportKind?
     @State private var showImporter = false
     @State private var isImporting = false
+    @State private var importFailureDetails: String?
     @State private var exportRequest: CBZExportRequest?
     @State private var sharedCBZ: SharedCBZFile?
     @State private var isPreparingShare = false
@@ -47,16 +48,18 @@ struct DownloadsTab: View {
     var body: some View {
         NavigationStack(path: $path) {
             content
-                .overlay {
+                .safeAreaInset(edge: .top, spacing: 0) {
                     if search.isPresented, !tagSuggestions.isEmpty {
                         DownloadTagSuggestionList(suggestions: tagSuggestions) { s in
                             search.text = TagSuggestionHelper.completion(of: search.text, withTag: s.tag)
                         }
                     }
                 }
-                .navigationTitle(labelTitle(labelFilter))
+                .navigationTitle(navigationTitleText)
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbarTitleMenu { labelMenu }
+                .toolbarTitleMenu {
+                    if !isEditing { labelMenu }
+                }
                 .toolbar { toolbarContent }
                 .toolbar(isEditing ? .hidden : .automatic, for: .tabBar)
                 .submittedSearch(search, committed: { committedQuery }, prompt: "搜索标题或标签",
@@ -73,11 +76,11 @@ struct DownloadsTab: View {
                         Button("删除下载及文件", role: .destructive) { performDelete(deleteFiles: true) }
                         Button("仅从列表中移除") { performDelete(deleteFiles: false) }
                     } else {
-                        Button("仅从列表中移除", role: .destructive) { performDelete(deleteFiles: false) }
+                        Button("仅从列表中移除") { performDelete(deleteFiles: false) }
                         Button("同时删除图片文件", role: .destructive) { performDelete(deleteFiles: true) }
                     }
                 } message: {
-                    Text("删除文件会同时移除已下载的图片，无法恢复。")
+                    Text(deleteMessage)
                 }
                 .confirmationDialog("重置所有下载的阅读进度？", isPresented: $confirmResetProgress,
                                     titleVisibility: .visible) {
@@ -87,6 +90,11 @@ struct DownloadsTab: View {
                             model.toast.show("阅读进度已重置", systemImage: "arrow.counterclockwise")
                         }
                     }
+                }
+                .alert("部分文件导入失败", isPresented: Binding(get: { importFailureDetails != nil }, set: { if !$0 { importFailureDetails = nil } })) {
+                    Button("好", role: .cancel) {}
+                } message: {
+                    Text(importFailureDetails ?? "")
                 }
                 .fileImporter(isPresented: $showImporter,
                               allowedContentTypes: importKind?.contentTypes ?? [.zip],
@@ -111,6 +119,11 @@ struct DownloadsTab: View {
                 .withAppRoutes()
         }
         .navigate(appendingTo: $path)
+        .popToRoot(for: .downloads, path: $path)
+        .onChange(of: model.router.dismissSheetsTick) { _, _ in
+            exportRequest = nil
+            sharedCBZ = nil
+        }
         .task {
             DownloadNotifier.shared.start(model)
             await archiveTasks.run(model)
@@ -123,6 +136,13 @@ struct DownloadsTab: View {
 
     private var isEditing: Bool { editMode.isEditing }
 
+    private var navigationTitleText: String {
+        if isEditing {
+            return selection.isEmpty ? "选择项目" : "已选择 \(selection.count) 项"
+        }
+        return labelTitle(labelFilter)
+    }
+
     // MARK: 筛选与排序
 
     private var labelFilter: DownloadLabelFilter {
@@ -133,8 +153,12 @@ struct DownloadsTab: View {
 
     private var sortOrder: DownloadSortOrder { DownloadSortOrder(rawValue: sortRaw) ?? .default }
 
+    private var hasNonTextFilters: Bool {
+        stateFilter != .all || categoryFilter != nil
+    }
+
     private var isFiltered: Bool {
-        stateFilter != .all || categoryFilter != nil || sortOrder != .default || !committedQuery.isEmpty
+        hasNonTextFilters || !committedQuery.isEmpty
     }
 
     /// 生效的搜索词：编辑中为输入内容（实时筛选），否则为已提交的搜索词
@@ -269,20 +293,30 @@ struct DownloadsTab: View {
 
     private func listView(_ list: [DownloadInfo]) -> some View {
         List(selection: selectionBinding) {
+            queueSummaryRow
             ArchiveTasksSection(tasks: archiveTasks)
             Section {
                 privacyMigrationBanner
                 filterHeader
-                ForEach(list) { info in
-                    row(info)
-                        .tag(info.gid)
+                if list.isEmpty {
+                    emptyView
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 40)
+                        .listRowSeparator(.hidden)
+                        .selectionDisabled()
+                } else {
+                    ForEach(list) { info in
+                        row(info)
+                            .tag(info.gid)
+                    }
+                    .onMove(perform: moveAction)
                 }
-                .onMove(perform: moveAction)
             } header: {
                 if !archiveTasks.items.isEmpty, !list.isEmpty { Text("画廊") }
             }
         }
         .listStyle(.plain)
+        .readableListWidth()
     }
 
     @ViewBuilder
@@ -317,6 +351,14 @@ struct DownloadsTab: View {
         let minWidth = GalleryCellStyle.gridMinimumWidth(for: model.setting(\.thumbSize).rawValue)
         return ScrollView {
             VStack(alignment: .leading, spacing: 8) {
+                if !isEditing, hasActiveQueue {
+                    DownloadQueueSummaryCard(
+                        archiveTasks: archiveTasks,
+                        onPauseAll: pauseAllDownloads,
+                        onResumeAll: startAllDownloads
+                    )
+                    .padding(.top, 4)
+                }
                 if !archiveTasks.items.isEmpty {
                     Label("归档下载", systemImage: "archivebox").font(.footnote.weight(.semibold))
                         .foregroundStyle(.secondary)
@@ -329,25 +371,31 @@ struct DownloadsTab: View {
                 filterHeader
             }
             .padding(.horizontal, 16)
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: minWidth), spacing: 10)], spacing: 14) {
-                ForEach(list) { info in
-                    gridCell(info)
+            if list.isEmpty {
+                emptyView
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 40)
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: minWidth), spacing: 10)], spacing: 14) {
+                    ForEach(list) { info in
+                        gridCell(info)
+                    }
                 }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 12)
             }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 12)
         }
     }
 
     @ViewBuilder
     private func gridCell(_ info: DownloadInfo) -> some View {
-        let cell = DownloadGridItem(info: info).contentShape(Rectangle())
+        let selected = selection.contains(info.gid)
+        let cell = DownloadGridItem(info: info, isEditing: isEditing, isSelected: selected)
+            .contentShape(Rectangle())
         if isEditing {
-            Button { toggle(info.gid) } label: {
-                cell.gridSelectionOverlay(isEditing: true, selected: selection.contains(info.gid))
-            }
-            .buttonStyle(.plain)
-            .accessibilityAddTraits(selection.contains(info.gid) ? .isSelected : [])
+            Button { toggle(info.gid) } label: { cell }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
         } else {
             Button { open(info) } label: { cell }
                 .buttonStyle(.plain)
@@ -355,6 +403,40 @@ struct DownloadsTab: View {
                     GalleryContextPreview(info: DownloadDisplay.galleryInfo(for: info, model: model)).environment(model)
                 }
         }
+    }
+
+    private var hasActiveQueue: Bool {
+        downloads.hasActiveDownloads
+            || downloads.isSuspended
+            || archiveTasks.items.contains { $0.error == nil }
+    }
+
+    @ViewBuilder
+    private var queueSummaryRow: some View {
+        if !isEditing, hasActiveQueue {
+            Section {
+                DownloadQueueSummaryCard(
+                    archiveTasks: archiveTasks,
+                    onPauseAll: pauseAllDownloads,
+                    onResumeAll: startAllDownloads
+                )
+                .listRowSeparator(.hidden)
+                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 4, trailing: 16))
+                .selectionDisabled()
+            }
+        }
+    }
+
+    private func startAllDownloads() {
+        DownloadNotifier.shared.requestAuthorizationIfNeeded()
+        model.warnCellularIfNeeded()
+        downloads.startAllDownload()
+        controlTick += 1
+    }
+
+    private func pauseAllDownloads() {
+        downloads.stopAllDownload()
+        controlTick += 1
     }
 
     @ViewBuilder
@@ -406,41 +488,38 @@ struct DownloadsTab: View {
     @ViewBuilder
     private var filterHeader: some View {
         if isFiltered {
-            HStack(spacing: 8) {
-                Image(systemName: "line.3.horizontal.decrease.circle").foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(filterSummary).font(.footnote).lineLimit(2)
-                    if !committedQuery.isEmpty {
-                        Text("\(items.count) 项").font(.caption).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 6) {
+                if hasNonTextFilters {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            if stateFilter != .all {
+                                FilterChip(title: stateFilter.title, systemImage: stateFilter.systemImage) {
+                                    stateFilter = .all
+                                }
+                            }
+                            if let c = categoryFilter {
+                                FilterChip(title: EhCategory(rawValue: c).displayName, systemImage: "square.grid.3x3") {
+                                    categoryFilter = nil
+                                }
+                            }
+                        }
                     }
                 }
-                Spacer()
-                ConditionBarButton(title: "清除筛选", action: clearFilters)
+                ResultSummaryBar(
+                    text: "\(items.count) 项",
+                    resetTitle: hasNonTextFilters ? "清除筛选" : "清除搜索",
+                    onReset: clearFilters
+                )
             }
-            .padding(.leading, 12)
-            .padding(.trailing, 4)
-            .padding(.vertical, 2)
-            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .listRowSeparator(.hidden)
-            .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+            .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 2, trailing: 16))
             .selectionDisabled()
         }
-    }
-
-    private var filterSummary: String {
-        var parts: [String] = []
-        if !committedQuery.isEmpty { parts.append("“\(committedQuery)”") }
-        if stateFilter != .all { parts.append(stateFilter.title) }
-        if let c = categoryFilter { parts.append(EhCategory(rawValue: c).displayName) }
-        if sortOrder != .default { parts.append("排序：\(sortOrder.title)") }
-        return parts.joined(separator: " · ")
     }
 
     private func clearFilters() {
         stateFilter = .all
         categoryFilter = nil
-        sortRaw = DownloadSortOrder.default.rawValue
         committedQuery = ""
     }
 
@@ -449,11 +528,19 @@ struct DownloadsTab: View {
     @ViewBuilder
     private func rowMenu(_ info: DownloadInfo) -> some View {
         let local = DownloadDisplay.isLocal(info)
-        if isReadable(info) {
-            Button { open(info) } label: { Label("阅读", systemImage: "book") }
+        if !local || isReadable(info) {
+            Button {
+                commitActiveSearchIfNeeded()
+                if local {
+                    open(info)
+                } else {
+                    model.openReader(info.galleryInfo)
+                }
+            } label: { Label("阅读", systemImage: "book") }
         }
         if !local {
             Button {
+                commitActiveSearchIfNeeded()
                 path.append(Route.gallery(info.galleryInfo))
             } label: {
                 Label("详情", systemImage: "info.circle")
@@ -526,17 +613,26 @@ struct DownloadsTab: View {
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         ToolbarItem(placement: .topBarLeading) {
-            if isEditing || !items.isEmpty {
-                Button(isEditing ? "完成" : "选择") {
-                    withAnimation {
-                        if isEditing { exitEditing() } else { editMode = .active }
-                    }
+            if isEditing {
+                let visible = items
+                let allSelected = !visible.isEmpty && visible.allSatisfy { selection.contains($0.gid) }
+                Button(allSelected ? "取消全选" : "全选") {
+                    selection = allSelected ? [] : Set(visible.map(\.gid))
                 }
-                .fontWeight(isEditing ? .semibold : .regular)
+                .disabled(visible.isEmpty)
+            } else if !items.isEmpty {
+                Button("选择") {
+                    withAnimation { editMode = .active }
+                }
             }
         }
         ToolbarItemGroup(placement: .topBarTrailing) {
-            if !isEditing {
+            if isEditing {
+                Button("完成") {
+                    withAnimation { exitEditing() }
+                }
+                .fontWeight(.semibold)
+            } else {
                 if isImporting || isPreparingShare {
                     ProgressView()
                         .accessibilityLabel(Text(isImporting ? "正在导入" : "正在打包 CBZ"))
@@ -545,25 +641,24 @@ struct DownloadsTab: View {
                 }
                 moreMenu
                 ListSearchButton { search.present() }
+                    .disabled(downloads.order.isEmpty)
             }
         }
         if isEditing {
             ToolbarItemGroup(placement: .bottomBar) {
                 let visible = items
-                let selected = visible.map(\.gid).filter { selection.contains($0) }
-                let allSelected = !visible.isEmpty && selected.count == visible.count
-                Button(allSelected ? "取消全选" : "全选") {
-                    selection = allSelected ? [] : Set(visible.map(\.gid))
-                }
-                .disabled(visible.isEmpty)
-                Spacer()
+                let selectedInfos = visible.filter { selection.contains($0.gid) }
+                let selected = selectedInfos.map(\.gid)
+                let canStartAny = selectedInfos.contains(where: DownloadDisplay.canStart)
+                let canStopAny = selectedInfos.contains(where: DownloadDisplay.canStop)
+                let canExportAny = selectedInfos.contains { DownloadCBZExportHelper.canExport($0, model: model) }
                 Button {
                     start(selected)
                     exitEditing()
                 } label: {
                     Label("开始", systemImage: "play")
                 }
-                .disabled(selected.isEmpty)
+                .disabled(!canStartAny)
                 Spacer()
                 Button {
                     stop(selected)
@@ -571,19 +666,18 @@ struct DownloadsTab: View {
                 } label: {
                     Label("暂停", systemImage: "pause")
                 }
-                .disabled(selected.isEmpty)
+                .disabled(!canStopAny)
                 Spacer()
                 moveLabelMenu(selected)
                     .disabled(selected.isEmpty)
                 Spacer()
                 Button {
-                    let chosen = selected.compactMap { downloads.downloadInfo($0) }
-                    beginBatchExport(chosen)
+                    beginBatchExport(selectedInfos)
                     exitEditing()
                 } label: {
                     Label("导出", systemImage: "square.and.arrow.up")
                 }
-                .disabled(selected.isEmpty)
+                .disabled(!canExportAny)
                 Spacer()
                 Button(role: .destructive) {
                     pendingDelete = selected
@@ -621,15 +715,13 @@ struct DownloadsTab: View {
         Menu {
             Section {
                 Button {
-                    downloads.startAllDownload()
-                    controlTick += 1
+                    startAllDownloads()
                 } label: {
                     Label("全部开始", systemImage: "play")
                 }
                 .disabled(!downloads.allInfoList.contains(where: DownloadDisplay.canStart))
                 Button {
-                    downloads.stopAllDownload()
-                    controlTick += 1
+                    pauseAllDownloads()
                 } label: {
                     Label("全部暂停", systemImage: "pause")
                 }
@@ -667,8 +759,10 @@ struct DownloadsTab: View {
                     Label("列表", systemImage: "list.bullet").tag(EhSettings.ListMode.detail)
                     Label("网格", systemImage: "square.grid.2x2").tag(EhSettings.ListMode.thumb)
                 }
-                Toggle(isOn: $showSize) {
-                    Label("显示页数与大小", systemImage: "internaldrive")
+                if model.setting(\.listMode) == .detail {
+                    Toggle(isOn: $showSize) {
+                        Label("显示页数与大小", systemImage: "internaldrive")
+                    }
                 }
             }
             Section {
@@ -686,7 +780,7 @@ struct DownloadsTab: View {
                 .disabled(downloads.order.isEmpty)
             }
         } label: {
-            Label("更多", systemImage: "ellipsis.circle")
+            Label("更多", systemImage: MoreMenuIcon.systemName)
         }
     }
 
@@ -694,11 +788,19 @@ struct DownloadsTab: View {
 
     private func isReadable(_ info: DownloadInfo) -> Bool {
         DownloadDisplay.isLocal(info) || info.state == DownloadInfo.stateFinish
-            || info.state == DownloadInfo.stateDownload || downloads.currentGid == info.gid
+            || info.state == DownloadInfo.stateDownload || info.finished > 0
+            || downloads.currentGid == info.gid
     }
 
-    /// 点击行：已完成 / 下载中 / 本地导入 → 阅读器；其余 → 详情（点击封面始终进入详情）
+    private func commitActiveSearchIfNeeded() {
+        guard search.isPresented else { return }
+        committedQuery = search.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        search.isPresented = false
+    }
+
+    /// 点击行：已完成 / 下载中 / 已有已下载页 / 本地导入 → 阅读器；其余 → 详情（点击封面始终进入详情）
     private func open(_ info: DownloadInfo) {
+        commitActiveSearchIfNeeded()
         let title = model.title(of: info.galleryInfo)
         if DownloadManager.isLocalArchive(info), let url = DownloadDisplay.resolvedArchiveURL(info, model: model) {
             model.openReader(ReaderRequest(source: .archive(url, title: title)))
@@ -706,7 +808,7 @@ struct DownloadsTab: View {
             if let dir = downloads.downloadDirectory(for: info.gid) {
                 model.openReader(ReaderRequest(source: .directory(dir, title: title)))
             } else {
-                model.toast.show("找不到导入的文件夹", systemImage: "exclamationmark.circle")
+                model.toast.showError("找不到导入的文件夹")
             }
         } else if isReadable(info) {
             model.openReader(info.galleryInfo)
@@ -722,6 +824,8 @@ struct DownloadsTab: View {
 
     private func start(_ gids: [Int64]) {
         controlTick += 1
+        DownloadNotifier.shared.requestAuthorizationIfNeeded()
+        model.warnCellularIfNeeded()
         let ordered = downloads.order.filter { gids.contains($0) }
         if ordered.count == 1, let gid = ordered.first, let info = downloads.downloadInfo(gid) {
             downloads.startDownload(info.galleryInfo, label: info.label)
@@ -745,10 +849,15 @@ struct DownloadsTab: View {
 
     private var deleteTitle: String {
         guard let gids = pendingDelete else { return "删除下载" }
-        if gids.count == 1, let info = downloads.downloadInfo(gids[0]) {
-            return "删除“\(model.title(of: info.galleryInfo))”？"
-        }
+        if gids.count == 1 { return "删除此下载？" }
         return "删除选中的 \(gids.count) 项下载？"
+    }
+
+    private var deleteMessage: String {
+        if let gids = pendingDelete, gids.count == 1, let info = downloads.downloadInfo(gids[0]) {
+            return "“\(model.title(of: info.galleryInfo))”\n删除文件会同时移除已下载的图片，无法恢复。"
+        }
+        return "删除文件会同时移除已下载的图片，无法恢复。"
     }
 
     private func performDelete(deleteFiles: Bool) {
@@ -756,6 +865,7 @@ struct DownloadsTab: View {
         pendingDelete = nil
         DownloadImporter.delete(gids, deleteFiles: deleteFiles, model: model)
         for gid in gids { sizes.invalidate(gid) }
+        Haptics.success()
         if isEditing { exitEditing() }
     }
 
@@ -804,9 +914,15 @@ struct DownloadsTab: View {
             Task {
                 let summary = await DownloadImporter.run(kind, urls: urls, label: label, model: model)
                 isImporting = false
-                model.toast.show(summary.message,
-                                 systemImage: summary.failures.isEmpty ? "square.and.arrow.down" : "exclamationmark.circle",
-                                 duration: .seconds(summary.failures.isEmpty ? 2 : 4))
+                if summary.failures.isEmpty {
+                    Haptics.success()
+                    model.toast.show(summary.message, systemImage: "square.and.arrow.down")
+                } else if summary.failures.count == 1 {
+                    model.toast.showError(summary.message, duration: .seconds(4))
+                } else {
+                    Haptics.error()
+                    importFailureDetails = summary.message + "\n\n" + summary.failures.prefix(8).joined(separator: "\n")
+                }
             }
         case let .failure(error):
             model.toast.error(error)

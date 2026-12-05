@@ -149,7 +149,10 @@ struct ArchiveTaskRow: View {
                     } else {
                         ProgressView().progressViewStyle(.linear)
                     }
-                    Text(detailText(p)).font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
+                    Text(detailText(p))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
                 } else {
                     Text("等待中").font(.caption).foregroundStyle(.secondary)
                 }
@@ -164,24 +167,24 @@ struct ArchiveTaskRow: View {
     private var controls: some View {
         HStack(spacing: 4) {
             if item.error != nil {
-                controlButton("xmark.circle", title: "移除") {
+                controlButton("xmark.circle.fill", title: "移除") {
                     tasks.dismiss(item.gid)
                 }
             } else if !item.importing {
                 if let p = item.progress {
-                    controlButton(p.paused ? "play.circle" : "pause.circle", title: p.paused ? "继续" : "暂停") {
+                    controlButton(p.paused ? "play.circle.fill" : "pause.circle.fill", title: p.paused ? "继续" : "暂停") {
                         if p.paused { tasks.resume(item.gid) } else { tasks.pause(item.gid) }
                     }
                     .sensoryFeedback(.impact(weight: .light), trigger: p.paused)
                 }
-                controlButton("stop.circle", title: "取消下载", tint: .red) {
+                controlButton("stop.circle.fill", title: "取消下载", tint: .red) {
                     confirmCancel = true
                 }
             }
         }
         .confirmationDialog("取消归档下载？", isPresented: $confirmCancel, titleVisibility: .visible) {
             Button("取消下载", role: .destructive) { tasks.cancel(item.gid) }
-            Button("继续下载", role: .cancel) {}
+            Button("保留任务", role: .cancel) {}
         } message: {
             Text("已花费的 GP 不会退还，再次下载需要重新支付。")
         }

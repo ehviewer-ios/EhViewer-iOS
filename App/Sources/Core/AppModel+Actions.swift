@@ -101,8 +101,9 @@ extension AppModel {
             DownloadNotifier.shared.requestAuthorizationIfNeeded()
             warnCellularIfNeeded()
             _ = await archiver.start(info, url: url)
-            BackgroundDownloads.archiveStarted()
-            toast.show("开始下载归档：\(title(of: info))", systemImage: "archivebox")
+            let name = title(of: info)
+            BackgroundDownloads.archiveStarted(gid: info.gid, title: name)
+            toast.show("开始下载归档：\(name)", systemImage: "archivebox")
         }
     }
 
