@@ -187,6 +187,11 @@ private func makeAndroidV6Database(at path: String) throws {
         let s2 = try fresh2.importDatabase(from: full)
         #expect(s2.blackList == 1)
         #expect(s2.galleryTags == 1)
+
+        // 导入不会覆盖本机已存在的 DownloadDirname
+        try fresh2.putDownloadDirname(gid: 1, dirname: "1-LocalDir")
+        _ = try fresh2.importDatabase(from: full)
+        #expect(try fresh2.downloadDirname(gid: 1) == "1-LocalDir")
     }
 }
 

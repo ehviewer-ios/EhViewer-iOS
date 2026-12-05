@@ -80,7 +80,7 @@ public final class EhDatabase: @unchecked Sendable {
 
     /// 对应 `moveDownloadInfo`：在 [from, to] 区间内轮换 TIME 以调整顺序（数组本身不重排，仅更新 time），并写库
     public func moveDownloadInfo(_ infos: inout [DownloadInfo], from fromPosition: Int, to toPosition: Int) throws {
-        if fromPosition == toPosition { return }
+        guard fromPosition != toPosition, infos.indices.contains(fromPosition), infos.indices.contains(toPosition) else { return }
         let range = Self.rotationRange(from: fromPosition, to: toPosition)
         var times = infos[range].map(\.time)
         Self.rotateTimes(&times, reverse: fromPosition > toPosition)
@@ -196,9 +196,13 @@ public final class EhDatabase: @unchecked Sendable {
 
     /// 对应 `searchLocalFavorites(String)`：TITLE LIKE '%query%'，按 TIME 降序
     public func searchLocalFavorites(_ query: String) throws -> [LocalFavoriteInfo] {
-        try dbQueue.read { db in
+        let escaped = query
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "%", with: "\\%")
+            .replacingOccurrences(of: "_", with: "\\_")
+        return try dbQueue.read { db in
             try LocalFavoriteInfo
-                .filter(Column(Col.title).like("%\(query)%"))
+                .filter(Column(Col.title).like("%\(escaped)%", escape: "\\"))
                 .order(Column(Col.time).desc)
                 .fetchAll(db)
         }
@@ -357,31 +361,43 @@ public final class EhDatabase: @unchecked Sendable {
         return q
     }
 
-    /// 对应 `insertQuickSearchList`：全部以当前时间插入
+    /// 对应 `insertQuickSearchList`：全部以递增的当前时间插入（避免同毫秒导致拖拽重排失效）
     @discardableResult
     public func insertQuickSearchList(_ list: [QuickSearch]) throws -> [QuickSearch] {
         try dbQueue.write { db in
-            try list.map { item in
+            var ts = now()
+            return try list.map { item in
                 var q = item
                 q.id = nil
-                q.time = now()
+                q.time = ts
+                ts += 1
                 try q.insert(db)
                 return q
             }
         }
     }
 
-    /// 对应 `takeOverQuickSearchList`：keyword 已存在的跳过，其余以当前时间插入
+    /// 对应 `takeOverQuickSearchList`：keyword 非空时按 keyword 去重，keyword 为空时按 name 去重
     @discardableResult
     public func takeOverQuickSearchList(_ list: [QuickSearch]) throws -> [QuickSearch] {
         try dbQueue.write { db in
-            let all = try QuickSearch.order(Column(Col.time).asc).fetchAll(db)
+            var all = try QuickSearch.order(Column(Col.time).asc).fetchAll(db)
+            var ts = now()
             var inserted: [QuickSearch] = []
-            for item in list where !all.contains(where: { $0.keyword == item.keyword }) {
+            for item in list {
+                let duplicate: Bool
+                if let kw = item.keyword, !kw.isEmpty {
+                    duplicate = all.contains { $0.keyword == kw }
+                } else {
+                    duplicate = all.contains { ($0.keyword?.isEmpty ?? true) && $0.name == item.name }
+                }
+                guard !duplicate else { continue }
                 var q = item
                 q.id = nil
-                q.time = now()
+                q.time = ts
+                ts += 1
                 try q.insert(db)
+                all.append(q)
                 inserted.append(q)
             }
             return inserted
@@ -420,13 +436,19 @@ public final class EhDatabase: @unchecked Sendable {
         try dbQueue.read { db in try HistoryInfo.order(Column(Col.time).desc).fetchAll(db) }
     }
 
-    /// 对应 `putHistoryInfo(GalleryInfo)`：已存在只刷新 time；否则插入并裁剪到 `maxHistoryCount`（<1 时按 100）
+    /// 对应 `putHistoryInfo(GalleryInfo)`：已存在刷新 time 并补全详情元数据；否则插入并裁剪到 `maxHistoryCount`（<1 时按 100）
     public func putHistoryInfo(_ info: GalleryInfo, mode: Int = 0) throws {
         let time = now()
         let max = maxHistoryCount
         try dbQueue.write { db in
             if var existing = try HistoryInfo.fetchOne(db, key: info.gid) {
                 existing.time = time
+                if existing.title?.isEmpty ?? true, let t = info.title, !t.isEmpty { existing.title = t }
+                if existing.titleJpn?.isEmpty ?? true, let tj = info.titleJpn, !tj.isEmpty { existing.titleJpn = tj }
+                if existing.thumb?.isEmpty ?? true, let thumb = info.thumb, !thumb.isEmpty { existing.thumb = thumb }
+                if existing.uploader?.isEmpty ?? true, let uploader = info.uploader, !uploader.isEmpty { existing.uploader = uploader }
+                if existing.rating < 0, info.rating >= 0 { existing.rating = info.rating }
+                if existing.simpleLanguage?.isEmpty ?? true, let lang = info.simpleLanguage, !lang.isEmpty { existing.simpleLanguage = lang }
                 try existing.update(db)
             } else {
                 try HistoryInfo(info, mode: mode, time: time).insert(db)
@@ -443,7 +465,7 @@ public final class EhDatabase: @unchecked Sendable {
 
     static func putHistoryInfo(_ db: Database, _ list: [HistoryInfo], max: Int) throws {
         for info in list { try insertIfAbsent(db, info) }
-        try trimHistory(db, keep: max)
+        try trimHistory(db, keep: max < 1 ? 100 : max)
     }
 
     /// 删除按 TIME 降序排在 keep 之后的记录（`limit(-1).offset(keep)`）

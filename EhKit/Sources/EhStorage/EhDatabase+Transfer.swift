@@ -44,12 +44,14 @@ extension EhDatabase {
                 try snapshot.insertAll(db)
             }
             try export.close()
-            if fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) }
-            try fm.moveItem(at: tmp, to: url)
+            if fm.fileExists(atPath: url.path) {
+                _ = try fm.replaceItemAt(url, withItemAt: tmp)
+            } else {
+                try fm.moveItem(at: tmp, to: url)
+            }
         } catch let e as EhStorageError {
             throw e
         } catch {
-            try? fm.removeItem(at: url)
             throw EhStorageError.exportFailed(String(describing: error))
         }
     }
@@ -123,6 +125,7 @@ extension EhDatabase {
             }
 
             // Downloads（DownloadManager.addDownload(List)）
+            var labelTs = time
             for item in snapshot.downloads {
                 if try DownloadInfo.exists(db, key: item.gid) { continue }
                 var info = item
@@ -130,7 +133,8 @@ extension EhDatabase {
                     info.state = DownloadInfo.stateNone
                 }
                 if let label = info.label, !labels.contains(label) {
-                    _ = try Self.addDownloadLabel(db, label, time: time)
+                    _ = try Self.addDownloadLabel(db, label, time: labelTs)
+                    labelTs += 1
                     labels.insert(label)
                     s.downloadLabels += 1
                 }
@@ -139,8 +143,9 @@ extension EhDatabase {
             }
             progress?(50)
 
-            // Download dirname
+            // Download dirname：本机已有记录时不覆盖，避免破坏本机已下载目录映射
             for d in snapshot.downloadDirnames {
+                if try DownloadDirname.exists(db, key: d.gid) { continue }
                 try d.save(db)
                 s.downloadDirnames += 1
             }
@@ -151,10 +156,14 @@ extension EhDatabase {
             try Self.putHistoryInfo(db, snapshot.history, max: maxHistory)
             s.history = max(try HistoryInfo.fetchCount(db) - historyBefore, 0)
 
-            // QuickSearch：与导入前已有的名字比较
-            let currentNames = try QuickSearch.fetchAll(db).map(\.name)
-            for q in snapshot.quickSearches where !currentNames.contains(where: { $0 == q.name }) {
-                _ = try Self.insertQuickSearch(db, q, now: time)
+            // QuickSearch：与已有（含同批次已导入）名字去重，递增时间戳保证可拖拽排序
+            var currentNames = Set(try QuickSearch.fetchAll(db).compactMap(\.name))
+            var qsTs = time
+            for q in snapshot.quickSearches {
+                if let name = q.name, currentNames.contains(name) { continue }
+                _ = try Self.insertQuickSearch(db, q, now: qsTs)
+                qsTs += 1
+                if let name = q.name { currentNames.insert(name) }
                 s.quickSearches += 1
             }
 
@@ -170,12 +179,13 @@ extension EhDatabase {
                 s.bookmarks += 1
             }
 
-            // Filter：与导入前已有的规则比较（mode + text）
-            let currentFilters = try Filter.fetchAll(db)
+            // Filter：与已有（含同批次已导入）规则比较（mode + text）
+            var currentFilters = try Filter.fetchAll(db)
             for f in snapshot.filters where !currentFilters.contains(where: { $0.isSameRule(f) }) {
                 var nf = f
                 nf.id = nil
                 try nf.insert(db)
+                currentFilters.append(nf)
                 s.filters += 1
             }
 
