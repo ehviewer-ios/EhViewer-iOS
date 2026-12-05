@@ -228,6 +228,13 @@ func tempDir() throws -> URL {
         #expect(try db.allLocalFavorites().count == 2)
         #expect(try db.searchLocalFavorites("world").map(\.gid) == [1]) // LIKE 不区分 ASCII 大小写
         #expect(try db.searchLocalFavorites("'s").map(\.gid) == [2])
+        // 通配符 % / _ 按字面匹配
+        #expect(try db.searchLocalFavorites("%").isEmpty)
+        #expect(try db.searchLocalFavorites("_").isEmpty)
+        try db.putLocalFavorite(sampleInfo(9, title: "100% pure_test"))
+        #expect(try db.searchLocalFavorites("100%").map(\.gid) == [9])
+        #expect(try db.searchLocalFavorites("pure_test").map(\.gid) == [9])
+        try db.removeLocalFavorites(gid: 9)
         #expect(try db.searchLocalFavorites(gid: 1)?.title == "Hello World")
         #expect(try db.searchLocalFavorites(gid: 3) == nil)
         #expect(try db.containLocalFavorites(gid: 2))
@@ -307,5 +314,12 @@ func tempDir() throws -> URL {
         try db.putDownloadInfo(DownloadInfo(sampleInfo(1), time: 1))
         let second = try await iterator.next()
         #expect(second?.map(\.gid) == [1])
+    }
+
+    @Test func bulkHistoryGuardsNonPositiveMax() throws {
+        let db = try makeDB()
+        db.maxHistoryCount = 0
+        try db.putHistoryInfo([HistoryInfo(sampleInfo(1), time: 10), HistoryInfo(sampleInfo(2), time: 20)])
+        #expect(try db.allHistory().count == 2)
     }
 }

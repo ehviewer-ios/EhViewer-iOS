@@ -45,14 +45,16 @@ public enum AndroidPreferencesParser {
         let delegate = Delegate()
         let parser = XMLParser(data: data)
         parser.delegate = delegate
-        guard parser.parse() else {
-            throw EhStorageError.cantReadFile(parser.parserError.map { String(describing: $0) } ?? "xml")
+        guard parser.parse(), delegate.hasMapRoot else {
+            throw EhStorageError.cantReadFile(parser.parserError.map { String(describing: $0) } ?? "无效的偏好设置 XML")
         }
         return delegate.entries
     }
 
     private final class Delegate: NSObject, XMLParserDelegate {
         var entries: [(String, AndroidPreferenceValue)] = []
+        var hasMapRoot = false
+        private var sawRoot = false
         private var currentName: String?
         private var currentElement: String?
         private var text = ""
@@ -61,6 +63,10 @@ public enum AndroidPreferencesParser {
 
         func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
                     qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+            if !sawRoot {
+                sawRoot = true
+                hasMapRoot = (elementName == "map")
+            }
             text = ""
             let name = attributeDict["name"]
             let value = attributeDict["value"]

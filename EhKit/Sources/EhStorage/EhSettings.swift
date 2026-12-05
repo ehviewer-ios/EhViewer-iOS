@@ -125,13 +125,16 @@ public final class EhSettings: @unchecked Sendable {
         public static let avatarImagePath = "avatar_image_path"
     }
 
-    /// 未移植的 Android 专属 key（在 iOS 无意义）
+    /// 未移植或不宜跨设备迁移的 Android 专属 key
     public static let omittedAndroidKeys: [String] = [
         "apply_nav_bar_theme_color", // Android 导航栏着色
         "media_scan", // MediaStore 扫描 / .nomedia
         "image_scheme", "image_authority", "image_path", "image_query", "image_fragment", // SAF 下载目录 URI
         "beta_update_channel", "skip_update_version", "close_auto_updates", "last_update_time", // APK 自更新
         "data_map_next_id", "global_stuff_next_id", // 进程内对象 id 计数
+        "security", // Android 图案锁
+        "is_login", "need_sign_in", "display_name", "avatar", // 本机登录态与账号信息
+        "proxy_type", "proxy_ip", "proxy_port", // Android 本机代理地址
     ]
 
     // MARK: - 枚举

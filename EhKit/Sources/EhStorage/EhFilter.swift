@@ -189,11 +189,11 @@ public final class EhFilter: @unchecked Sendable {
         list.filter { filter($0) }
     }
 
-    /// 对应 `matchTag`：命名空间都存在时需相等；名称需相等
+    /// 对应 `matchTag`：命名空间都存在时需相等；名称需相等（不区分大小写）
     static func matchTag(_ tag: String?, _ filter: String?) -> Bool {
         guard let tag, let filter else { return false }
-        let (tagNamespace, tagName) = split(tag)
-        let (filterNamespace, filterName) = split(filter)
+        let (tagNamespace, tagName) = split(tag.lowercased())
+        let (filterNamespace, filterName) = split(filter.lowercased())
         if let tagNamespace, let filterNamespace, tagNamespace != filterNamespace {
             return false
         }
@@ -203,7 +203,7 @@ public final class EhFilter: @unchecked Sendable {
     /// 对应 `matchTagNamespace`
     static func matchTagNamespace(_ tag: String?, _ filter: String?) -> Bool {
         guard let tag, let filter, let colon = tag.firstIndex(of: ":") else { return false }
-        return String(tag[..<colon]) == filter
+        return String(tag[..<colon]).lowercased() == filter.lowercased()
     }
 
     private static func split(_ s: String) -> (String?, String) {
