@@ -19,6 +19,8 @@ final class AppLockModel {
     private(set) var isAuthenticating = false
     /// 最近一次认证失败的原因
     private(set) var lastError: String?
+    /// 当前可用的生物识别方式（回前台或认证前动态刷新，权限被拒/未录入时回落为设备密码）
+    private(set) var biometry: Biometry = AppLockModel.queryBiometry()
 
     /// 进入后台的时间（仅在有宽限时间且当前已解锁时记录）
     @ObservationIgnored private var backgroundDate: Date?
@@ -40,12 +42,19 @@ final class AppLockModel {
     init(isEnabled: Bool) {
         self.isEnabled = isEnabled
         isUnlocked = !isEnabled
-        // 回到前台时（早于场景 didActivate）检查宽限时间，覆盖窗口在 active 时据 isLocked 发起认证
+        // 回到前台时（早于场景 didActivate）检查宽限时间并刷新生物识别可用状态
         foregroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.checkGracePeriod() }
+            MainActor.assumeIsolated {
+                self?.refreshBiometry()
+                self?.checkGracePeriod()
+            }
         }
+    }
+
+    func refreshBiometry() {
+        biometry = Self.queryBiometry()
     }
 
     convenience init(settings: EhSettings) {
@@ -88,6 +97,7 @@ final class AppLockModel {
     @discardableResult
     func authenticate(reason: String = "解锁 EhViewer") async -> Bool {
         guard !isAuthenticating else { return false }
+        refreshBiometry()
         isAuthenticating = true
         defer { isAuthenticating = false }
         let ok = await Self.evaluate(reason: reason)
@@ -123,8 +133,19 @@ final class AppLockModel {
         do {
             let ok = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
             return ok ? .success : .failure(nil)
-        } catch let e as LAError where e.code == .userCancel || e.code == .systemCancel || e.code == .appCancel {
-            return .failure(nil)
+        } catch let e as LAError {
+            switch e.code {
+            case .userCancel, .systemCancel, .appCancel:
+                return .failure(nil)
+            case .passcodeNotSet:
+                return .unavailable
+            case .biometryLockout:
+                return .failure("生物识别已锁定，请使用设备密码解锁。")
+            case .authenticationFailed:
+                return .failure("验证未通过，请重试。")
+            default:
+                return .failure(e.localizedDescription)
+            }
         } catch {
             return .failure(error.localizedDescription)
         }
@@ -135,22 +156,55 @@ final class AppLockModel {
         LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil)
     }
 
-    struct Biometry {
+    struct Biometry: Equatable {
         let name: String
         let systemImage: String
-        /// false 表示设备不支持生物识别，只能用设备密码
+        /// true 表示生物识别硬件可用且已授权；false 表示仅使用设备密码
         let isBiometric: Bool
+        /// 生物识别因未授权/未录入等原因不可用（仍可用设备密码）
+        let biometryUnavailableReason: String?
     }
 
-    /// 生物识别类型名称与图标（硬件类型不会变化，只计算一次）
-    static let biometry: Biometry = {
+    /// 动态查询当前生物识别状态（标准中文名称，权限关闭或未录入时回落为“设备密码”）
+    static func queryBiometry() -> Biometry {
         let context = LAContext()
-        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+        var error: NSError?
+        let available = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
+        let hardwareName: String
+        let symbol: String
         switch context.biometryType {
-        case .faceID: return Biometry(name: "Face ID", systemImage: "faceid", isBiometric: true)
-        case .touchID: return Biometry(name: "Touch ID", systemImage: "touchid", isBiometric: true)
-        case .opticID: return Biometry(name: "Optic ID", systemImage: "opticid", isBiometric: true)
-        default: return Biometry(name: "设备密码", systemImage: "lock", isBiometric: false)
+        case .faceID:
+            hardwareName = "面容 ID"
+            symbol = "faceid"
+        case .touchID:
+            hardwareName = "触控 ID"
+            symbol = "touchid"
+        case .opticID:
+            hardwareName = "视控 ID"
+            symbol = "opticid"
+        default:
+            return Biometry(name: "设备密码", systemImage: "lock", isBiometric: false, biometryUnavailableReason: nil)
         }
-    }()
+        if available {
+            return Biometry(name: hardwareName, systemImage: symbol, isBiometric: true, biometryUnavailableReason: nil)
+        }
+        let reason: String?
+        if let la = error as? LAError {
+            switch la.code {
+            case .biometryNotEnrolled:
+                reason = "未设置\(hardwareName)，将使用设备密码验证。"
+            case .biometryNotAvailable:
+                reason = "未开启\(hardwareName)权限或暂不可用，将使用设备密码验证。"
+            case .biometryLockout:
+                reason = "\(hardwareName)已锁定，将使用设备密码验证。"
+            default:
+                reason = nil
+            }
+        } else {
+            reason = nil
+        }
+        return Biometry(name: "设备密码", systemImage: "lock", isBiometric: false, biometryUnavailableReason: reason)
+    }
+
+    static var biometry: Biometry { queryBiometry() }
 }

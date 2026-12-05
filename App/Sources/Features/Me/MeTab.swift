@@ -26,6 +26,10 @@ struct MeTab: View {
             .withAppRoutes()
         }
         .navigate(appendingTo: $path)
+        .popToRoot(for: .me, path: $path)
+        .onChange(of: model.router.dismissSheetsTick) { _, _ in
+            showSignIn = false
+        }
         .sheet(isPresented: $showSignIn) { SignInSheet() }
         .task(id: "\(model.isSignedIn)-\(model.setting(\.showEhLimits))") {
             if model.isSignedIn {
@@ -85,9 +89,22 @@ struct MeTab: View {
 
     // MARK: 站点
 
+    private var sitePickerBinding: Binding<EhSite> {
+        Binding(
+            get: { model.site },
+            set: { newSite in
+                if newSite == .ex && !model.isSignedIn {
+                    showSignIn = true
+                    return
+                }
+                model.siteBinding.wrappedValue = newSite
+            }
+        )
+    }
+
     @ViewBuilder private var siteSection: some View {
         Section {
-            Picker("站点", selection: model.siteBinding) {
+            Picker("站点", selection: sitePickerBinding) {
                 ForEach(EhSite.allCases, id: \.self) { Text($0.title).tag($0) }
             }
             .pickerStyle(.segmented)
@@ -96,8 +113,8 @@ struct MeTab: View {
         } header: {
             Text("站点")
         } footer: {
-            if model.site == .ex && !model.isSignedIn {
-                Text("ExHentai 需要登录且账号拥有访问权限。")
+            if !model.isSignedIn {
+                Text("切换到 ExHentai 需要登录且账号拥有访问权限。")
             }
         }
     }
@@ -119,13 +136,7 @@ struct MeTab: View {
 
     @ViewBuilder private var settingsSection: some View {
         Section("设置") {
-            settingsLink(.eh)
-            NavigationLink {
-                AppearanceSettingsView()
-            } label: {
-                SettingsIconLabel(title: "外观", systemImage: "textformat.size", tint: .blue)
-            }
-            ForEach([SettingsPage.read, .download, .network, .privacy, .filter, .blackList, .advanced], id: \.self) { page in
+            ForEach([SettingsPage.eh, .appearance, .read, .download, .network, .privacy, .filter, .blackList, .advanced], id: \.self) { page in
                 settingsLink(page)
             }
         }
@@ -146,9 +157,7 @@ struct MeTab: View {
                     SettingsIconLabel(title: "Wi-Fi 互传", systemImage: "wifi", tint: .cyan)
                 }
             }
-            NavigationLink(value: Route.settings(.about)) {
-                SettingsIconLabel(title: "关于", systemImage: "info.circle", tint: .gray)
-            }
+            settingsLink(.about)
         }
     }
 }
@@ -207,30 +216,34 @@ private struct LimitsSection: View {
                     if d.total > 0 {
                         ProgressView(value: Double(min(d.used, d.total)), total: Double(d.total))
                             .tint(color(d))
+                            .accessibilityHidden(true)
                     }
                 }
                 .padding(.vertical, 4)
+                .accessibilityElement(children: .combine)
 
-                Button {
-                    confirmReset = true
-                } label: {
-                    HStack {
-                        Text("重置额度")
-                        Spacer()
-                        if state.resetting {
-                            ProgressView()
-                        } else {
-                            Text(d.resetCostText).foregroundStyle(.secondary)
+                if d.total > 0 {
+                    Button {
+                        confirmReset = true
+                    } label: {
+                        HStack {
+                            Text("重置额度")
+                            Spacer()
+                            if state.resetting {
+                                ProgressView()
+                            } else {
+                                Text(normalizedGP(d.resetCostText)).foregroundStyle(.secondary)
+                            }
                         }
                     }
+                    .disabled(state.resetting || (d.resetCost == 0 && d.used == 0))
                 }
-                .disabled(state.resetting || d.resetCost == 0 && d.used == 0)
 
-                DisclosureGroup("GP 收入", isExpanded: $expanded) {
-                    LabeledContent("画廊访问", value: d.fromGalleryVisitsText)
-                    LabeledContent("种子完成", value: d.fromTorrentCompletionsText)
-                    LabeledContent("归档下载", value: d.fromArchiveDownloadsText)
-                    LabeledContent("Hentai@Home", value: d.fromHentaiAtHomeText)
+                DisclosureGroup("额度与统计", isExpanded: $expanded) {
+                    LabeledContent("画廊访问", value: normalizedGP(d.fromGalleryVisitsText))
+                    LabeledContent("种子完成", value: normalizedGP(d.fromTorrentCompletionsText))
+                    LabeledContent("归档下载", value: normalizedGP(d.fromArchiveDownloadsText))
+                    LabeledContent("Hentai@Home", value: normalizedGP(d.fromHentaiAtHomeText))
                     LabeledContent("当前管理力", value: d.currentModerationPowerText)
                 }
             } else if let error = state.error {
@@ -241,8 +254,10 @@ private struct LimitsSection: View {
                     Spacer()
                     Button("重试") { Task { await state.load(model: model) } }
                 }
+                .frame(minHeight: 44)
             } else {
                 HStack { Spacer(); ProgressView(); Spacer() }
+                    .frame(minHeight: 44)
             }
         } header: {
             HStack {
@@ -252,12 +267,20 @@ private struct LimitsSection: View {
             }
         }
         .confirmationDialog("重置图片额度？", isPresented: $confirmReset, titleVisibility: .visible) {
-            Button("重置（\(state.detail?.resetCostText ?? "")）", role: .destructive) {
+            Button("重置（\(normalizedGP(state.detail?.resetCostText ?? ""))）", role: .destructive) {
                 Task { await state.reset(model: model) }
             }
         } message: {
-            Text("将消耗 GP 或 Credits 把已用额度清零。")
+            if let d = state.detail, d.total > 0 {
+                Text("当前已用 \(d.used) / \(d.total)，重置将消耗 GP 或 Credits 将已用额度清零。")
+            } else {
+                Text("将消耗 GP 或 Credits 把已用额度清零。")
+            }
         }
+    }
+
+    private func normalizedGP(_ text: String) -> String {
+        text.replacingOccurrences(of: "Gp", with: "GP")
     }
 
     private func color(_ d: HomeDetail) -> Color {

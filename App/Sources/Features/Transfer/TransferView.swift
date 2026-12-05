@@ -21,10 +21,13 @@ struct TransferView: View {
     @AppStorage("transfer_local_network_explained") private var localNetworkExplained = false
     @State private var showScanner = false
     @State private var manualAddress = ""
+    @State private var addressError: String?
     @State private var confirmDisconnect = false
     @State private var showLocalNetworkInfo = false
     @State private var pendingAction: (() -> Void)?
     @State private var cameraAlert: CameraAlert?
+    @State private var reverseSendExpanded = false
+    @FocusState private var addressFocused: Bool
 
     private var transfer: TransferViewModel { .shared }
 
@@ -72,13 +75,21 @@ struct TransferView: View {
             if !transfer.log.isEmpty { logSection }
             helpSection
         }
+        .scrollDismissesKeyboard(.interactively)
+        .keyboardDoneButton { addressFocused = false }
         .navigationTitle("Wi-Fi 互传")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if transfer.isActive {
                 ToolbarItem(placement: .primaryAction) {
-                    Button("断开", role: .destructive) {
-                        if transfer.isTransferring { confirmDisconnect = true } else { transfer.stop() }
+                    if transfer.isConnected {
+                        Button("断开", role: .destructive) {
+                            if transfer.isTransferring { confirmDisconnect = true } else { transfer.stop() }
+                        }
+                    } else {
+                        Button(transfer.role == .send ? "停止" : "取消") {
+                            transfer.stop()
+                        }
                     }
                 }
             }
@@ -117,13 +128,28 @@ struct TransferView: View {
             Text(kind.message)
         }
         .sheet(isPresented: $showScanner) {
-            QRScannerSheet { text in
-                showScanner = false
-                Task { await transfer.connect(model: model, address: text) }
-            }
+            QRScannerSheet(
+                onScan: { text in
+                    showScanner = false
+                    withLocalNetwork {
+                        Task { await transfer.connect(model: model, address: text) }
+                    }
+                },
+                onManualInput: {
+                    showScanner = false
+                    addressFocused = true
+                }
+            )
+        }
+        .onChange(of: model.router.dismissSheetsTick) { _, _ in
+            showScanner = false
         }
         .onChange(of: transfer.isActive, initial: true) { _, active in
-            if active { UIApplication.shared.isIdleTimerDisabled = true }
+            if active {
+                UIApplication.shared.isIdleTimerDisabled = true
+            } else if model.readerRequest == nil {
+                UIApplication.shared.isIdleTimerDisabled = false
+            }
         }
         .onDisappear {
             if !transfer.isActive && model.readerRequest == nil {
@@ -150,32 +176,50 @@ struct TransferView: View {
 
     @ViewBuilder private var senderSection: some View {
         Section {
-            if let info = transfer.serverInfo {
-                VStack(spacing: 12) {
-                    if let host = info.host {
-                        if let qr = info.qrString, let image = QRCode.image(qr) {
-                            Image(uiImage: image)
-                                .interpolation(.none)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(maxWidth: 220)
-                                .padding(10)
-                                .background(.white, in: RoundedRectangle(cornerRadius: 12))
-                                .accessibilityLabel("连接二维码")
-                                .accessibilityValue("地址 \(host):\(String(info.port))")
-                        }
-                        Text("\(host):\(String(info.port))")
-                            .font(.title3.monospaced().weight(.semibold))
-                            .textSelection(.enabled)
-                    } else {
-                        Label("未连接 Wi-Fi", systemImage: "wifi.slash")
-                            .font(.title3.weight(.semibold))
-                        Text("请连接 Wi-Fi 或打开个人热点，然后重新开始。")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
+            if transfer.isConnected, let peer = transfer.peer {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("已连接").font(.subheadline.weight(.semibold))
+                        Text(peer).font(.caption).foregroundStyle(.secondary)
                     }
+                    Spacer()
+                }
+                .padding(.vertical, 4)
+            } else if let info = transfer.serverInfo, let host = info.host {
+                VStack(spacing: 12) {
+                    if let qr = info.qrString, let image = QRCode.image(qr) {
+                        Image(uiImage: image)
+                            .interpolation(.none)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: 220)
+                            .padding(10)
+                            .background(.white, in: RoundedRectangle(cornerRadius: 12))
+                            .accessibilityLabel("连接二维码")
+                            .accessibilityValue("地址 \(host):\(String(info.port))")
+                    }
+                    Text("\(host):\(String(info.port))")
+                        .font(.title3.monospaced().weight(.semibold))
+                        .textSelection(.enabled)
                     Text(transfer.statusText).font(.footnote).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+            } else if transfer.noWiFiAddress {
+                VStack(spacing: 10) {
+                    Label("未连接 Wi-Fi 或个人热点", systemImage: "wifi.slash")
+                        .font(.subheadline.weight(.semibold))
+                    Text("请连接 Wi-Fi 或打开个人热点后重试。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    Button("重新开始") {
+                        withLocalNetwork { Task { await transfer.startServer(model: model) } }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)
@@ -194,7 +238,9 @@ struct TransferView: View {
         } header: {
             Text("发送")
         } footer: {
-            Text("让接收端扫描二维码，或在接收端输入上面的地址。发送到 Android 时请先打开本机“个人热点”并让 Android 连接。")
+            if !transfer.isConnected {
+                Text("让接收端扫描二维码，或在接收端输入上面的地址。发送到 Android 时请先打开本机“个人热点”并让 Android 连接。")
+            }
         }
     }
 
@@ -203,22 +249,42 @@ struct TransferView: View {
     @ViewBuilder private var receiverSection: some View {
         Section {
             if transfer.isActive {
-                LabeledContent("状态") { Text(transfer.statusText) }
+                HStack {
+                    Text("状态")
+                    Spacer()
+                    if transfer.isBusy {
+                        ProgressView().padding(.trailing, 6)
+                    }
+                    Text(transfer.statusText)
+                        .foregroundStyle(transfer.isConnected ? .green : .secondary)
+                }
             } else {
                 Button {
-                    withLocalNetwork(startScanning)
+                    startScanning()
                 } label: {
                     Label("扫描二维码", systemImage: "qrcode.viewfinder")
                 }
+                .disabled(transfer.isBusy)
                 HStack {
                     TextField("地址", text: $manualAddress, prompt: Text("如 192.168.1.5:54321"))
                         .keyboardType(.numbersAndPunctuation)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .focused($addressFocused)
                         .submitLabel(.go)
+                        .onChange(of: manualAddress) { _, _ in addressError = nil }
                         .onSubmit { if !transfer.isBusy { connectManual() } }
-                    Button("连接", action: connectManual)
-                        .disabled(manualAddress.trimmingCharacters(in: .whitespaces).isEmpty || transfer.isBusy)
+                    if transfer.isBusy {
+                        ProgressView()
+                    } else {
+                        Button("连接", action: connectManual)
+                            .disabled(manualAddress.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                }
+                if let addressError {
+                    Label(addressError, systemImage: "exclamationmark.circle")
+                        .font(.caption)
+                        .foregroundStyle(.red)
                 }
                 Button {
                     withLocalNetwork { Task { await transfer.connectGateway(model: model) } }
@@ -274,38 +340,55 @@ struct TransferView: View {
     private func connectManual() {
         let text = manualAddress.trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return }
+        guard TransferEndpoint.parse(text) != nil else {
+            addressError = "地址格式无效，请输入如 192.168.1.5:54321"
+            Haptics.error()
+            return
+        }
+        addressError = nil
+        addressFocused = false
         withLocalNetwork { Task { await transfer.connect(model: model, address: text) } }
     }
 
     // MARK: 发送数据选择
 
     @ViewBuilder private var sendKindsSection: some View {
-        Section {
-            ForEach(TransferDataKind.allCases, id: \.self) { kind in
-                Toggle(kind.title, isOn: Binding(
-                    get: { transfer.selectedKinds.contains(kind) },
-                    set: { if $0 { transfer.selectedKinds.insert(kind) } else { transfer.selectedKinds.remove(kind) } }
-                ))
-                .disabled(transfer.isSending)
-            }
-            if transfer.isSending {
-                Button("停止发送", role: .destructive) { Task { await transfer.cancelSending() } }
-            } else {
-                Button {
-                    Task { await transfer.sendSelected() }
-                } label: {
-                    Label("发送所选数据", systemImage: "paperplane")
-                }
-                .disabled(transfer.selectedKinds.isEmpty)
-            }
-        } header: {
-            Text(transfer.role == .send ? "要发送的数据" : "反向发送")
-        } footer: {
-            if transfer.role == .receive {
-                Text("对端为 iOS 时可以反向发送；Android 发送端不会接收。")
-            } else {
+        if transfer.role == .send {
+            Section {
+                sendKindsContent
+            } header: {
+                Text("要发送的数据")
+            } footer: {
                 Text("浏览历史仅 iOS 之间可迁移。下载文件会逐个校验，对端已有的文件自动跳过。")
             }
+        } else {
+            Section {
+                DisclosureGroup("反向发送到对方（仅 iOS）", isExpanded: $reverseSendExpanded) {
+                    sendKindsContent
+                }
+            } footer: {
+                Text("对端为 iOS 时可以反向发送；Android 发送端不会接收。")
+            }
+        }
+    }
+
+    @ViewBuilder private var sendKindsContent: some View {
+        ForEach(TransferDataKind.allCases, id: \.self) { kind in
+            Toggle(kind.title, isOn: Binding(
+                get: { transfer.selectedKinds.contains(kind) },
+                set: { if $0 { transfer.selectedKinds.insert(kind) } else { transfer.selectedKinds.remove(kind) } }
+            ))
+            .disabled(transfer.isSending)
+        }
+        if transfer.isSending {
+            Button("停止发送", role: .destructive) { Task { await transfer.cancelSending() } }
+        } else {
+            Button {
+                Task { await transfer.sendSelected() }
+            } label: {
+                Label("发送所选数据", systemImage: "paperplane")
+            }
+            .disabled(transfer.selectedKinds.isEmpty)
         }
     }
 
@@ -318,7 +401,7 @@ struct TransferView: View {
                     .font(.subheadline.weight(.medium))
                 if p.total > 0 {
                     ProgressView(value: Double(min(p.current, p.total)), total: Double(p.total))
-                    Text(p.kind == .downloadDir ? "目录 \(p.current)/\(p.total)" : "第 \(p.current)/\(p.total) 页")
+                    Text(p.kind == .downloadDir ? "目录 \(p.current)/\(p.total)" : "第 \(p.current)/\(p.total) 批")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -388,6 +471,7 @@ final class TransferViewModel {
 
     var role: Role = .send
     private(set) var serverInfo: TransferServerInfo?
+    private(set) var noWiFiAddress = false
     private(set) var peer: String?
     private(set) var isBusy = false
     private(set) var isSending = false
@@ -437,19 +521,26 @@ final class TransferViewModel {
 
     func startServer(model: AppModel) async {
         stop()
+        noWiFiAddress = false
         isBusy = true
         defer { isBusy = false }
         let server = TransferServer(session: makeSession(model))
         self.server = server
         listen(server.events)
         do {
-            serverInfo = try await server.start()
-            if serverInfo?.host == nil {
+            let info = try await server.start()
+            if info.host == nil {
+                noWiFiAddress = true
                 append("未找到可用的局域网地址，请连接 Wi-Fi 或打开个人热点", error: true)
+                model.toast.showError("未找到局域网地址，请连接 Wi-Fi 或热点")
+                stop(keepNoWiFiWarning: true)
+                return
             }
+            serverInfo = info
         } catch {
             if Self.isLocalNetworkDenied(error) { localNetworkDenied = true }
             append("启动失败：\(error.localizedDescription)", error: true)
+            model.toast.showError("启动失败：\(error.localizedDescription)")
             stop()
         }
     }
@@ -457,6 +548,7 @@ final class TransferViewModel {
     func connect(model: AppModel, address: String) async {
         guard let (host, port) = TransferEndpoint.parse(address) else {
             append("无效的地址：\(address)", error: true)
+            model.toast.showError("无效的地址：\(address)")
             return
         }
         await connect(model: model) { try await $0.connect(host: host, port: port) }
@@ -476,9 +568,11 @@ final class TransferViewModel {
         do {
             try await action(client)
             if peer == nil { peer = "已连接" }
+            Haptics.success()
         } catch {
             if Self.isLocalNetworkDenied(error) { localNetworkDenied = true }
             append("连接失败：\(error.localizedDescription)", error: true)
+            model.toast.showError("连接失败：\(error.localizedDescription)")
             stop()
         }
     }
@@ -487,6 +581,7 @@ final class TransferViewModel {
         let kinds = TransferDataKind.allCases.filter { selectedKinds.contains($0) }
         guard !kinds.isEmpty, !isSending else { return }
         isSending = true
+        var sentAll = true
         defer {
             isSending = false
             progress = nil
@@ -501,15 +596,21 @@ final class TransferViewModel {
                     return
                 }
             } catch {
+                sentAll = false
                 let te = error as? TransferError
                 if te == .cancelled {
                     append("已停止发送", error: true)
                     return
                 }
                 append("\(kind.title)发送失败：\(error.localizedDescription)", error: true)
+                app?.toast.showError("\(kind.title)发送失败：\(error.localizedDescription)")
                 if te == .notConnected { return }
                 if case .disconnected = te { return }
             }
+        }
+        if sentAll {
+            Haptics.success()
+            app?.toast.show("已发送所选数据", systemImage: "checkmark.circle")
         }
     }
 
@@ -518,7 +619,7 @@ final class TransferViewModel {
         if let client { await client.cancelSending() }
     }
 
-    func stop() {
+    func stop(keepNoWiFiWarning: Bool = false) {
         eventTask?.cancel()
         eventTask = nil
         server?.stop()
@@ -526,6 +627,7 @@ final class TransferViewModel {
         server = nil
         client = nil
         serverInfo = nil
+        if !keepNoWiFiWarning { noWiFiAddress = false }
         peer = nil
         progress = nil
         isSending = false
@@ -552,6 +654,7 @@ final class TransferViewModel {
             serverInfo = info
         case let .connected(p):
             peer = p
+            Haptics.success()
             append("已连接 \(p)")
         case let .disconnected(reason):
             if peer != nil { append("连接已断开" + (reason.map { "：\($0)" } ?? ""), error: true) }
@@ -565,6 +668,8 @@ final class TransferViewModel {
             if p.direction == .receiving, p.total > 0, p.current >= p.total, p.kind != .downloadDir {
                 progress = nil
                 append("已接收\(p.kind.title)")
+                Haptics.success()
+                app?.toast.show("已接收\(p.kind.title)", systemImage: "checkmark.circle")
                 if p.kind == .download { app?.downloads.reloadFromDatabase() }
             } else {
                 progress = p
@@ -627,7 +732,10 @@ enum QRCode {
 /// 扫码（VisionKit DataScannerViewController）
 struct QRScannerSheet: View {
     let onScan: (String) -> Void
+    var onManualInput: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
+    @State private var invalidHintVisible = false
+    @State private var hideHintTask: Task<Void, Never>?
 
     @MainActor static var isAvailable: Bool {
         DataScannerViewController.isSupported && DataScannerViewController.isAvailable
@@ -635,21 +743,59 @@ struct QRScannerSheet: View {
 
     var body: some View {
         NavigationStack {
-            QRScannerRepresentable(onScan: onScan)
-                .ignoresSafeArea()
-                .navigationTitle("扫描二维码")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+            ZStack(alignment: .top) {
+                QRScannerRepresentable(onScan: onScan, onInvalidCode: showInvalidHint)
+                    .ignoresSafeArea()
+                VStack(spacing: 8) {
+                    Text("将镜头对准发送端显示的二维码")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.black.opacity(0.6), in: Capsule())
+                    if invalidHintVisible {
+                        Label("未识别到有效的 Wi-Fi 互传地址", systemImage: "exclamationmark.circle")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.red.opacity(0.85), in: Capsule())
+                            .transition(.opacity)
+                    }
                 }
+                .padding(.top, 16)
+            }
+            .navigationTitle("扫描二维码")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                if let onManualInput {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("手动输入", action: onManualInput)
+                    }
+                }
+            }
+        }
+        .onDisappear { hideHintTask?.cancel() }
+    }
+
+    private func showInvalidHint() {
+        Haptics.error()
+        withAnimation { invalidHintVisible = true }
+        hideHintTask?.cancel()
+        hideHintTask = Task {
+            try? await Task.sleep(for: .seconds(2.5))
+            guard !Task.isCancelled else { return }
+            withAnimation { invalidHintVisible = false }
         }
     }
 }
 
 private struct QRScannerRepresentable: UIViewControllerRepresentable {
     let onScan: (String) -> Void
+    let onInvalidCode: () -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(onScan: onScan) }
+    func makeCoordinator() -> Coordinator { Coordinator(onScan: onScan, onInvalidCode: onInvalidCode) }
 
     func makeUIViewController(context: Context) -> DataScannerViewController {
         let vc = DataScannerViewController(
@@ -685,20 +831,29 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
 
     final class Coordinator: NSObject, DataScannerViewControllerDelegate {
         let onScan: (String) -> Void
+        let onInvalidCode: () -> Void
         var fired = false
+        private var lastInvalidPayload: String?
 
-        init(onScan: @escaping (String) -> Void) { self.onScan = onScan }
+        init(onScan: @escaping (String) -> Void, onInvalidCode: @escaping () -> Void) {
+            self.onScan = onScan
+            self.onInvalidCode = onInvalidCode
+        }
 
         func dataScanner(_ dataScanner: DataScannerViewController, didAdd addedItems: [RecognizedItem],
                          allItems: [RecognizedItem]) {
             guard !fired else { return }
             for item in addedItems {
-                if case let .barcode(code) = item, let s = code.payloadStringValue,
-                   TransferEndpoint.parse(s) != nil {
-                    fired = true
-                    dataScanner.stopScanning()
-                    onScan(s)
-                    return
+                if case let .barcode(code) = item, let s = code.payloadStringValue {
+                    if TransferEndpoint.parse(s) != nil {
+                        fired = true
+                        dataScanner.stopScanning()
+                        onScan(s)
+                        return
+                    } else if s != lastInvalidPayload {
+                        lastInvalidPayload = s
+                        onInvalidCode()
+                    }
                 }
             }
         }

@@ -190,6 +190,13 @@ final class FavoritesModel {
         Task { await runDetached { await self.loadFirst(url: url, page: 0) } }
     }
 
+    /// 回到最新（重新加载第 1 页）
+    func jumpToLatest() {
+        guard !isLocal else { return }
+        resetContent()
+        Task { await refresh() }
+    }
+
     /// 按日期跳转（seek=yyyy-mm-dd）。对应 `onTimeSelected`
     func jump(to date: Date) {
         guard let app, !isLocal else { return }
@@ -269,6 +276,28 @@ final class FavoritesModel {
         }
     }
 
+    /// 单条左滑取消收藏：原地移除，不把已加载的多页列表重置回第 1 页
+    func removeSingle(_ info: GalleryInfo) async {
+        guard let app, !isModifying else { return }
+        isModifying = true
+        defer { isModifying = false }
+        do {
+            if isLocal {
+                try app.database.removeLocalFavorites(gid: info.gid)
+                app.recordFavoriteChange(gid: info.gid, slot: -2, name: nil)
+                Haptics.success()
+                return
+            }
+            try await app.api.addFavorites(gid: info.gid, token: info.token, dstCat: -1)
+            favoriteChanged(gid: info.gid, slot: -2, name: nil)
+            app.recordFavoriteChange(gid: info.gid, slot: -2, name: nil)
+            Haptics.success()
+        } catch {
+            guard !(error is CancellationError) else { return }
+            app.toast.showError("取消收藏失败：\(error.localizedDescription)")
+        }
+    }
+
     // MARK: 批量修改
 
     /// 移动或删除。对应 `MoveDialogHelper` / `DeleteDialogHelper` + `getExPageData` 中的 modify 分支
@@ -284,12 +313,15 @@ final class FavoritesModel {
                 switch dst {
                 case .delete:
                     try app.database.removeLocalFavorites(gids: ids)
+                    for gid in ids { app.recordFavoriteChange(gid: gid, slot: -2, name: nil) }
                     Haptics.success() // 条目从列表消失，无需提示
                 case let .cloud(n):
                     guard app.isSignedIn else { throw EhError.notSignedIn }
                     try await app.api.addFavoritesRange(gids: ids, tokens: targets.map(\.token), dstCat: n)
                     try app.database.removeLocalFavorites(gids: ids)
-                    app.toast.show("已移动到 \(name(of: n))", systemImage: "folder")
+                    let catName = name(of: n)
+                    for gid in ids { app.recordFavoriteChange(gid: gid, slot: n, name: catName) }
+                    app.toast.show("已移动到 \(catName)", systemImage: "folder")
                 case .local:
                     break
                 }
@@ -300,6 +332,7 @@ final class FavoritesModel {
             switch dst {
             case .delete:
                 result = try await app.api.modifyFavorites(url: url, gids: ids, dstCat: -1)
+                for gid in ids { app.recordFavoriteChange(gid: gid, slot: -2, name: nil) }
                 Haptics.success() // 条目从列表消失，无需提示
             case .local:
                 let newLocalIds = ids.filter { !((try? app.database.containLocalFavorites(gid: $0)) ?? false) }
@@ -310,10 +343,13 @@ final class FavoritesModel {
                     if !newLocalIds.isEmpty { try? app.database.removeLocalFavorites(gids: newLocalIds) }
                     throw error
                 }
+                for gid in ids { app.recordFavoriteChange(gid: gid, slot: -1, name: nil) }
                 app.toast.show("已移动到本地收藏", systemImage: "iphone")
             case let .cloud(n):
                 result = try await app.api.modifyFavorites(url: url, gids: ids, dstCat: n)
-                app.toast.show("已移动到 \(name(of: n))", systemImage: "folder")
+                let catName = name(of: n)
+                for gid in ids { app.recordFavoriteChange(gid: gid, slot: n, name: catName) }
+                app.toast.show("已移动到 \(catName)", systemImage: "folder")
             }
             generation += 1
             isRefreshing = false
@@ -322,7 +358,7 @@ final class FavoritesModel {
             apply(result, kind: .replace, page: 0)
         } catch {
             guard !(error is CancellationError) else { return }
-            app.toast.show("操作失败：\(error.localizedDescription)", systemImage: "exclamationmark.circle")
+            app.toast.showError("操作失败：\(error.localizedDescription)")
         }
     }
 

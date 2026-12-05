@@ -26,7 +26,7 @@ enum Route: Hashable {
 }
 
 enum SettingsPage: String, Hashable, CaseIterable {
-    case eh, read, download, network, privacy, filter, blackList, advanced, about
+    case eh, appearance, read, download, network, privacy, filter, blackList, advanced, about
 }
 
 extension ListUrlBuilder {

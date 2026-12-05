@@ -8,25 +8,9 @@ struct SelectionCheckmark: View {
         Image(systemName: selected ? "checkmark.circle.fill" : "circle")
             .font(.title3)
             .symbolRenderingMode(.palette)
-            .foregroundStyle(selected ? Color.white : Color.white, selected ? Color.accentColor : Color.black.opacity(0.25))
+            .foregroundStyle(Color.white, selected ? Color.accentColor : Color.black.opacity(0.35))
             .shadow(radius: 1)
-            .padding(6)
             .accessibilityHidden(true) // 选中状态由单元的 .isSelected trait 播报
-    }
-}
-
-extension View {
-    /// 网格单元的多选外观：选中时加描边并在右上角显示勾选
-    func gridSelectionOverlay(isEditing: Bool, selected: Bool) -> some View {
-        overlay(alignment: .topTrailing) {
-            if isEditing { SelectionCheckmark(selected: selected) }
-        }
-        .overlay {
-            if isEditing, selected {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(Color.accentColor, lineWidth: 3)
-            }
-        }
     }
 }
 
@@ -34,13 +18,27 @@ extension View {
 struct FavoritesDateJumpSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var date = Date()
+    let favOrder: String?
     let onJump: (Date) -> Void
+    let onJumpLatest: () -> Void
 
     var body: some View {
         NavigationStack {
             Form {
-                DatePicker("日期", selection: $date, in: ...Date(), displayedComponents: .date)
-                    .datePickerStyle(.graphical)
+                Section {
+                    Button {
+                        onJumpLatest()
+                        dismiss()
+                    } label: {
+                        Label("回到最新", systemImage: "arrow.uturn.left")
+                    }
+                }
+                Section {
+                    DatePicker("日期", selection: $date, in: ...Date(), displayedComponents: .date)
+                        .datePickerStyle(.graphical)
+                } footer: {
+                    Text(favOrder == "p" ? "按发布时间跳转到所选日期附近。" : "按收藏时间跳转到所选日期附近。")
+                }
             }
             .navigationTitle("跳转到日期")
             .navigationBarTitleDisplayMode(.inline)

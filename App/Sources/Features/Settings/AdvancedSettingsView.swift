@@ -5,15 +5,16 @@ import EhStorage
 /// 高级设置。对应 Android `AdvancedFragment` / `advanced_settings.xml`（网络相关项见 `NetworkSettingsView`）
 struct AdvancedSettingsView: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.openURL) private var openURL
 
     @State private var cacheSize: Int64?
+    @State private var clearingCache = false
     @State private var confirmClearCache = false
+    @State private var confirmImportPreferences = false
     @State private var exportedFile: ExportedFile?
     @State private var exporting = false
     @State private var importKind: ImportKind = .database
     @State private var showImporter = false
-    @State private var importing = false
+    @State private var importingKind: ImportKind?
     @State private var importResult: ImportResult?
 
     enum ImportKind: Identifiable {
@@ -37,7 +38,6 @@ struct AdvancedSettingsView: View {
         Form {
             cacheSection
             dataSection
-            languageSection
             debugSection
         }
         .navigationTitle("高级")
@@ -63,13 +63,20 @@ struct AdvancedSettingsView: View {
                 if file.cleanupAfterShare { try? FileManager.default.removeItem(at: file.url) }
                 exportedFile = nil
             }
-                .presentationDetents([.medium, .large])
-                .ignoresSafeArea()
+            .ignoresSafeArea()
         }
         .confirmationDialog("清除缓存？", isPresented: $confirmClearCache, titleVisibility: .visible) {
             Button("清除缓存", role: .destructive) { clearCache() }
         } message: {
             Text("将删除缩略图与阅读图片缓存，不影响下载内容。")
+        }
+        .confirmationDialog("导入 Android 设置？", isPresented: $confirmImportPreferences, titleVisibility: .visible) {
+            Button("继续选择文件") {
+                importKind = .androidPreferences
+                showImporter = true
+            }
+        } message: {
+            Text("导入后将覆盖本机现有的偏好设置（不会修改当前应用锁状态）。")
         }
     }
 
@@ -91,9 +98,14 @@ struct AdvancedSettingsView: View {
                 confirmClearCache = true
             } label: {
                 LabeledContent("清除缓存") {
-                    if let cacheSize { Text(SettingsFormat.bytes(cacheSize)) } else { ProgressView() }
+                    if clearingCache || cacheSize == nil {
+                        ProgressView()
+                    } else if let cacheSize {
+                        Text(SettingsFormat.bytes(cacheSize))
+                    }
                 }
             }
+            .disabled(clearingCache || (cacheSize ?? 0) == 0)
         } header: {
             Text("缓存")
         } footer: {
@@ -101,29 +113,50 @@ struct AdvancedSettingsView: View {
         }
     }
 
+    private var managedCacheDirectories: [URL] {
+        var dirs = [
+            model.directories.imageCacheDir,
+            model.directories.thumbCacheDir,
+            model.directories.tempDir,
+            model.directories.httpCacheDir,
+        ].compactMap { $0 }
+        dirs.append(model.directories.caches.appendingPathComponent("com.xjs.ehviewer.thumbs", isDirectory: true))
+        return dirs
+    }
+
     private func refreshCacheSize() async {
-        let caches = model.directories.caches
-        cacheSize = await Task.detached { SettingsFormat.directorySize(caches) }.value
+        let dirs = managedCacheDirectories
+        cacheSize = await Task.detached {
+            dirs.reduce(Int64(0)) { $0 + SettingsFormat.directorySize($1) }
+        }.value
     }
 
     private func clearCache() {
+        guard !clearingCache else { return }
+        clearingCache = true
         AppImagePipeline.clearCaches()
         URLCache.shared.removeAllCachedResponses()
         let imageCache = model.imageCache
-        let dirs = [model.directories.thumbCacheDir, model.directories.tempDir,
-                    model.directories.httpCacheDir].compactMap { $0 }
+        let dirs = [
+            model.directories.thumbCacheDir,
+            model.directories.tempDir,
+            model.directories.httpCacheDir,
+        ].compactMap { $0 }
+        let nukeDir = model.directories.caches.appendingPathComponent("com.xjs.ehviewer.thumbs", isDirectory: true)
         cacheSize = nil
         Task {
             await Task.detached {
                 imageCache?.clear()
                 let fm = FileManager.default
-                for dir in dirs {
+                for dir in dirs + [nukeDir] {
                     for item in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] {
                         try? fm.removeItem(at: item)
                     }
                 }
             }.value
             await refreshCacheSize()
+            clearingCache = false
+            Haptics.success()
             model.toast.show("缓存已清除", systemImage: "trash")
         }
     }
@@ -161,16 +194,20 @@ struct AdvancedSettingsView: View {
                 HStack {
                     Label("导入数据", systemImage: "square.and.arrow.down")
                     Spacer()
-                    if importing { ProgressView() }
+                    if importingKind == .database { ProgressView() }
                 }
             }
-            .disabled(importing)
+            .disabled(importingKind != nil)
             Button {
-                importKind = .androidPreferences
-                showImporter = true
+                confirmImportPreferences = true
             } label: {
-                Label("导入 Android 设置", systemImage: "gearshape.arrow.triangle.2.circlepath")
+                HStack {
+                    Label("导入 Android 设置", systemImage: "gearshape.arrow.triangle.2.circlepath")
+                    Spacer()
+                    if importingKind == .androidPreferences { ProgressView() }
+                }
             }
+            .disabled(importingKind != nil)
         } header: {
             Text("数据")
         } footer: {
@@ -201,20 +238,24 @@ struct AdvancedSettingsView: View {
     }
 
     private func importDatabase(_ url: URL) {
-        importing = true
+        importingKind = .database
         let db = model.database
         Task {
             let access = url.startAccessingSecurityScopedResource()
-            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            defer {
+                if access { url.stopAccessingSecurityScopedResource() }
+                importingKind = nil
+            }
             do {
                 let s = try await Task.detached { try db.importDatabase(from: url) }.value
                 try? model.filter.reload()
                 model.downloads.reloadFromDatabase()
+                Haptics.success()
                 importResult = ImportResult(title: "导入完成", message: Self.describe(s))
             } catch {
+                Haptics.error()
                 importResult = ImportResult(title: "导入失败", message: error.localizedDescription)
             }
-            importing = false
         }
     }
 
@@ -229,36 +270,27 @@ struct AdvancedSettingsView: View {
     }
 
     private func importPreferences(_ url: URL) {
-        importing = true
+        importingKind = .androidPreferences
         Task {
-            defer { importing = false }
+            defer { importingKind = nil }
             do {
                 let data: Data = try await Task.detached {
                     let access = url.startAccessingSecurityScopedResource()
                     defer { if access { url.stopAccessingSecurityScopedResource() } }
                     return try Data(contentsOf: url)
                 }.value
+                let previousLock = model.settings.enableFingerprint
                 let n = try model.settings.importAndroidPreferences(xml: data)
-                model.lock.isEnabled = model.settings.enableFingerprint
+                // 不静默更改本机应用锁开关，避免无认证开启锁屏导致困扰
+                model.settings.enableFingerprint = previousLock
+                model.lock.isEnabled = previousLock
                 model.settingsDidChange(network: true)
+                Haptics.success()
                 importResult = ImportResult(title: "导入完成", message: "已导入 \(n) 项设置。部分设置需要重启应用后生效。")
             } catch {
+                Haptics.error()
                 importResult = ImportResult(title: "导入失败", message: error.localizedDescription)
             }
-        }
-    }
-
-    // MARK: 语言
-
-    @ViewBuilder private var languageSection: some View {
-        Section {
-            Button {
-                if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
-            } label: {
-                LabeledContent("应用语言") { Text("在系统设置中更改") }
-            }
-        } footer: {
-            Text("iOS 在 设置 › EhViewer › 语言 中为单个应用切换语言。")
         }
     }
 }

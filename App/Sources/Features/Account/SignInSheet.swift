@@ -23,6 +23,7 @@ struct SignInSheet: View {
                                onNeedWebSignIn: { path.append(.webWithCredentials) })
                 .navigationTitle("登录")
                 .navigationBarTitleDisplayMode(.inline)
+                .scrollDismissesKeyboard(.interactively)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 }
@@ -32,14 +33,25 @@ struct SignInSheet: View {
                         CookieSignInForm(draft: draft, onSuccess: finish)
                             .navigationTitle("Cookie 登录")
                             .navigationBarTitleDisplayMode(.inline)
+                            .toolbar {
+                                ToolbarItem(placement: .topBarTrailing) { SheetCloseButton { dismiss() } }
+                            }
                     case .web:
-                        WebSignInView(onSuccess: finish)
+                        WebSignInView(onSuccess: finish, onSwitchToCookie: { path = [.cookie] })
                             .navigationTitle("网页登录")
                             .navigationBarTitleDisplayMode(.inline)
+                            .toolbar {
+                                ToolbarItem(placement: .topBarTrailing) { SheetCloseButton { dismiss() } }
+                            }
                     case .webWithCredentials:
-                        WebSignInView(credentials: (draft.username, draft.password), onSuccess: finish)
+                        WebSignInView(credentials: (draft.username, draft.password),
+                                      onSuccess: finish,
+                                      onSwitchToCookie: { path = [.cookie] })
                             .navigationTitle("登录")
                             .navigationBarTitleDisplayMode(.inline)
+                            .toolbar {
+                                ToolbarItem(placement: .topBarTrailing) { SheetCloseButton { dismiss() } }
+                            }
                     }
                 }
         }
@@ -47,12 +59,10 @@ struct SignInSheet: View {
         .interactiveDismissDisabled(path.last == .web || path.last == .webWithCredentials)
     }
 
-    /// 登录成功：同步状态、拉取资料、关闭
+    /// 登录成功：立即同步登录状态并关闭页面，资料在后台拉取避免 Cloudflare 阻塞界面
     private func finish(displayName: String?) {
-        Task {
-            await SignInFlow.didSignIn(model: model, displayName: displayName)
-            dismiss()
-        }
+        SignInFlow.didSignIn(model: model, displayName: displayName)
+        dismiss()
     }
 }
 
@@ -69,7 +79,7 @@ final class SignInDraft {
 /// 登录后的公共流程
 @MainActor
 enum SignInFlow {
-    static func didSignIn(model: AppModel, displayName: String?) async {
+    static func didSignIn(model: AppModel, displayName: String?) {
         model.cookieStore.copyLoginCookiesToEx(overwrite: true)
         model.settings.needSignIn = false
         model.refreshSignInState()
@@ -77,9 +87,9 @@ enum SignInFlow {
             model.displayName = displayName
             model.settings.displayName = displayName
         }
-        await model.fetchProfile()
         Haptics.success()
         model.toast.show("登录成功" + (model.displayName.map { "：\($0)" } ?? ""), systemImage: "person.crop.circle.badge.checkmark")
+        Task { await model.fetchProfile() }
     }
 
     /// 就地显示错误，同时让 VoiceOver 播报
@@ -136,10 +146,7 @@ private struct PasswordSignInForm: View {
                 }
                 .disabled(loading || draft.username.isEmpty || draft.password.isEmpty)
             } footer: {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("使用 E-Hentai 论坛账号登录。")
-                    Link("注册账号", destination: URL(string: EhURL.register)!)
-                }
+                Text("使用 E-Hentai 论坛账号登录。")
             }
 
             Section {
@@ -149,8 +156,20 @@ private struct PasswordSignInForm: View {
                 NavigationLink(value: SignInSheet.Method.web) {
                     Label("使用网页登录", systemImage: "globe")
                 }
+                if let registerURL = URL(string: EhURL.register) {
+                    Link(destination: registerURL) {
+                        HStack {
+                            Label("注册新账号", systemImage: "person.badge.plus")
+                            Spacer()
+                            Image(systemName: "arrow.up.right")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                }
             } header: {
-                Text("其他登录方式")
+                Text("其他方式")
             } footer: {
                 Text("论坛开启人机验证时会自动转到网页完成登录。网络受限时可改用 Cookie 登录。")
             }
@@ -226,14 +245,21 @@ private struct CookieSignInForm: View {
     var body: some View {
         Form {
             Section {
-                LabeledContent(EhCookieStore.keyMemberId) {
-                    TextField(EhCookieStore.keyMemberId, text: $draft.memberId, prompt: Text("必填"))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(EhCookieStore.keyMemberId)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    TextField("必填", text: $draft.memberId)
                         .keyboardType(.numberPad)
                         .focused($focus, equals: .memberId)
                         .font(.body.monospaced())
                 }
-                LabeledContent(EhCookieStore.keyPassHash) {
-                    TextField(EhCookieStore.keyPassHash, text: $draft.passHash, prompt: Text("必填"))
+                .padding(.vertical, 2)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(EhCookieStore.keyPassHash)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    TextField("必填", text: $draft.passHash)
                         .keyboardType(.asciiCapable)
                         .focused($focus, equals: .passHash)
                         .font(.body.monospaced())
@@ -241,8 +267,12 @@ private struct CookieSignInForm: View {
                         .onSubmit { focus = .igneous }
                         .privacySensitive()
                 }
-                LabeledContent(EhCookieStore.keyIgneous) {
-                    TextField(EhCookieStore.keyIgneous, text: $draft.igneous, prompt: Text("可选"))
+                .padding(.vertical, 2)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(EhCookieStore.keyIgneous)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    TextField("可选（用于访问 ExHentai）", text: $draft.igneous)
                         .keyboardType(.asciiCapable)
                         .focused($focus, equals: .igneous)
                         .font(.body.monospaced())
@@ -250,8 +280,9 @@ private struct CookieSignInForm: View {
                         .onSubmit(submit)
                         .privacySensitive()
                 }
+                .padding(.vertical, 2)
             } footer: {
-                Text("从已登录的浏览器或另一台设备复制 Cookie。igneous 仅用于访问 ExHentai。")
+                Text("从已登录的浏览器或另一台设备复制 Cookie。")
             }
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
@@ -293,6 +324,7 @@ private struct CookieSignInForm: View {
                 }
             }
         }
+        .scrollDismissesKeyboard(.interactively)
         .toolbar {
             ToolbarItemGroup(placement: .keyboard) {
                 if focus == .memberId {
@@ -319,7 +351,9 @@ private struct CookieSignInForm: View {
     private func apply(clipboard text: String?) {
         guard let text, let f = CookieSignIn.parseClipboard(text),
               f.memberId != nil || f.passHash != nil || f.igneous != nil else {
-            model.toast.show("剪贴板中没有 Cookie", systemImage: "doc.on.clipboard")
+            let msg = "剪贴板中未检测到有效的 Cookie 格式。"
+            error = msg
+            SignInFlow.announce(msg)
             return
         }
         if let v = f.memberId { draft.memberId = v }
@@ -332,6 +366,7 @@ private struct CookieSignInForm: View {
 
     private func submit() {
         guard canSubmit else { return }
+        focus = nil
         if CookieSignIn.looksValid(memberId: draft.memberId.trimmed, passHash: draft.passHash.trimmed) {
             verifyAndStore()
         } else {

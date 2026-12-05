@@ -10,20 +10,27 @@ struct PrivacySettingsView: View {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(AppLockModel.graceSecondsKey) private var graceSeconds = 0
     @State private var authenticating = false
+    /// 认证进行中的目标状态，避免开关先弹回再切换的视觉抖动
+    @State private var pendingLockState: Bool?
     @State private var migratingStorage = false
-    /// 设备是否设置了锁屏密码（从系统设置返回时刷新）
+    /// 设备是否设置了锁屏密码与当前生物识别状态（从系统设置返回时刷新）
     @State private var canAuthenticate = AppLockModel.canAuthenticate
+    @State private var biometry = AppLockModel.queryBiometry()
 
     var body: some View {
-        let biometry = AppLockModel.biometry
         let lockOn = model.setting(\.enableFingerprint)
         Form {
             Section {
-                Toggle(isOn: lockBinding) {
-                    Label("应用锁", systemImage: biometry.systemImage)
+                HStack {
+                    Toggle(isOn: lockBinding) {
+                        Label("应用锁", systemImage: biometry.systemImage)
+                    }
+                    // 未设置设备密码时不能开启；已开启的仍允许关闭
+                    .disabled(authenticating || (!canAuthenticate && !lockOn))
+                    if authenticating {
+                        ProgressView().padding(.leading, 6)
+                    }
                 }
-                // 未设置设备密码时不能开启；已开启的仍允许关闭
-                .disabled(authenticating || (!canAuthenticate && !lockOn))
                 if lockOn {
                     Picker(selection: $graceSeconds) {
                         ForEach(AppLockModel.graceOptions, id: \.self) { Text(AppLockModel.graceTitle($0)).tag($0) }
@@ -31,6 +38,13 @@ struct PrivacySettingsView: View {
                         Label("自动锁定", systemImage: "timer")
                     }
                     .pickerStyle(.navigationLink)
+                }
+                if canAuthenticate, biometry.biometryUnavailableReason != nil {
+                    Button {
+                        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                    } label: {
+                        Label("前往应用设置管理生物识别权限", systemImage: "gear")
+                    }
                 }
             } footer: {
                 lockFooter(biometry: biometry, lockOn: lockOn)
@@ -65,28 +79,32 @@ struct PrivacySettingsView: View {
         .navigationTitle("隐私与安全")
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { canAuthenticate = AppLockModel.canAuthenticate }
+            if phase == .active {
+                canAuthenticate = AppLockModel.canAuthenticate
+                biometry = AppLockModel.queryBiometry()
+                lock?.refreshBiometry()
+            }
         }
     }
 
     @ViewBuilder
     private func lockFooter(biometry: AppLockModel.Biometry, lockOn: Bool) -> some View {
         if !canAuthenticate {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("此设备未设置锁屏密码，无法使用应用锁。请先在“设置”中设置密码。")
-                Button("前往设置") {
-                    if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
-                }
-                .font(.footnote)
-            }
+            Text("此设备未设置锁屏密码，无法使用应用锁。请先在系统“设置” › “面容 ID 与密码”（或“触控 ID 与密码”）中开启设备密码。")
         } else {
             let unlock = biometry.isBiometric ? "使用 \(biometry.name) 或设备密码解锁" : "输入设备密码解锁"
-            if lockOn {
-                Text(graceSeconds <= 0
-                     ? "启动或从后台返回时需要\(unlock)。"
-                     : "启动时，或离开超过 \(AppLockModel.graceTitle(graceSeconds))后返回时，需要\(unlock)。")
+            let base: String = {
+                if lockOn {
+                    return graceSeconds <= 0
+                        ? "启动或从后台返回时需要\(unlock)。"
+                        : "启动时，或离开超过 \(AppLockModel.graceTitle(graceSeconds))后返回时，需要\(unlock)。"
+                }
+                return "启动或从后台返回时需要\(unlock)。"
+            }()
+            if let reason = biometry.biometryUnavailableReason {
+                Text("\(base)\n\(reason)")
             } else {
-                Text("启动或从后台返回时需要\(unlock)。")
+                Text(base)
             }
         }
     }
@@ -94,23 +112,26 @@ struct PrivacySettingsView: View {
     /// 开启与关闭都需要先通过一次认证
     private var lockBinding: Binding<Bool> {
         Binding(
-            get: { model.setting(\.enableFingerprint) },
+            get: { pendingLockState ?? model.setting(\.enableFingerprint) },
             set: { newValue in
-                guard newValue != model.settings.enableFingerprint else { return }
+                guard newValue != model.settings.enableFingerprint, !authenticating else { return }
                 authenticating = true
+                pendingLockState = newValue
                 Task {
                     let reason = newValue ? "启用应用锁" : "关闭应用锁"
                     let result = await AppLockModel.evaluate(reason: reason)
                     authenticating = false
+                    pendingLockState = nil
                     switch result {
                     case .success:
                         apply(newValue)
+                        Haptics.success()
                     case .unavailable:
                         canAuthenticate = false
                         // 设备密码已被移除：允许直接关闭，无法开启
                         if !newValue { apply(false) }
                     case let .failure(message):
-                        if let message { model.toast.show(message, systemImage: "exclamationmark.circle") }
+                        if let message { model.toast.showError(message) }
                     }
                 }
             }
@@ -135,7 +156,7 @@ struct PrivacySettingsView: View {
                         let reason = newValue ? "将下载内容移至私有存储" : "在“文件”App 中显示下载内容"
                         let auth = await AppLockModel.evaluate(reason: reason)
                         if case let .failure(msg) = auth {
-                            if let msg { model.toast.show(msg, systemImage: "exclamationmark.circle") }
+                            if let msg { model.toast.showError(msg) }
                             return
                         }
                     }

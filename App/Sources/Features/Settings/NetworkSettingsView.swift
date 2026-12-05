@@ -7,14 +7,18 @@ struct NetworkSettingsView: View {
     @Environment(AppModel.self) private var model
     @State private var proxyHost = ""
     @State private var proxyPort = ""
+    @State private var proxyError: String?
     @State private var loaded = false
+    @FocusState private var proxyFocus: ProxyField?
+
+    private enum ProxyField { case host, port }
 
     var body: some View {
         Form {
             Section {
                 Toggle("域前置", isOn: networkBinding(\.domainFronting))
             } footer: {
-                Text("直连站点 IP 并省略 TLS SNI，可在部分受限网络下访问。使用 VPN 或显式代理时自动停用。")
+                Text("直连站点 IP 以绕过部分网络阻断（域前置）。使用 VPN 或显式代理时自动停用。")
             }
 
             Section {
@@ -35,6 +39,8 @@ struct NetworkSettingsView: View {
 
             proxySection
         }
+        .scrollDismissesKeyboard(.interactively)
+        .keyboardDoneButton { proxyFocus = nil }
         .navigationTitle("网络")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
@@ -64,18 +70,27 @@ struct NetworkSettingsView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
+                    .focused($proxyFocus, equals: .host)
+                    .submitLabel(.next)
+                    .onSubmit { proxyFocus = .port }
+                    .onChange(of: proxyHost) { _, _ in proxyError = nil }
                 TextField("端口", text: $proxyPort)
                     .keyboardType(.numberPad)
+                    .focused($proxyFocus, equals: .port)
+                    .onChange(of: proxyPort) { _, _ in proxyError = nil }
                 Button("保存代理设置") { saveProxy() }
                     .disabled(!proxyChanged)
             }
         } header: {
             Text("代理")
         } footer: {
-            if type == .http || type == .socks {
-                Text("地址或端口无效时回落为系统代理。使用代理时不启用域前置。")
+            if let proxyError, type == .http || type == .socks {
+                Label(proxyError, systemImage: "exclamationmark.circle")
+                    .foregroundStyle(.red)
+            } else if type == .http || type == .socks {
+                Text("填写代理主机地址与端口（1–65535）并点保存生效；使用显式代理时会自动停用域前置。")
             } else {
-                Text("“系统代理”跟随 iOS 设置中的 Wi-Fi 代理与 VPN 配置。")
+                Text("“系统代理”跟随 iOS 设置中的 Wi-Fi 代理与 VPN 配置；“直连”忽略系统代理直接连接。")
             }
         }
     }
@@ -88,14 +103,35 @@ struct NetworkSettingsView: View {
 
     private func saveProxy() {
         let host = proxyHost.trimmingCharacters(in: .whitespaces)
-        let port = Int(proxyPort.trimmingCharacters(in: .whitespaces)) ?? -1
-        if !host.isEmpty, !(1...65535).contains(port) {
-            model.toast.show("端口应为 1–65535", systemImage: "exclamationmark.circle")
+        let portText = proxyPort.trimmingCharacters(in: .whitespaces)
+        if host.isEmpty && portText.isEmpty {
+            proxyError = nil
+            proxyFocus = nil
+            model.settings.proxyIp = nil
+            model.settings.proxyPort = -1
+            model.settingsDidChange(network: true)
+            Haptics.success()
+            model.toast.show("已清除代理配置", systemImage: "checkmark.circle")
             return
         }
-        model.settings.proxyIp = host.isEmpty ? nil : host
+        if host.isEmpty {
+            proxyError = "请输入代理地址"
+            Haptics.error()
+            return
+        }
+        guard let port = Int(portText), (1...65535).contains(port) else {
+            proxyError = "端口应为 1–65535 之间的整数"
+            Haptics.error()
+            return
+        }
+        proxyError = nil
+        proxyFocus = nil
+        proxyHost = host
+        proxyPort = String(port)
+        model.settings.proxyIp = host
         model.settings.proxyPort = port
         model.settingsDidChange(network: true)
+        Haptics.success()
         model.toast.show("代理设置已保存", systemImage: "checkmark.circle")
     }
 }
@@ -108,31 +144,37 @@ struct CustomHostsView: View {
     @State private var adding = false
 
     var body: some View {
-        List {
+        Group {
             if hosts.isEmpty {
-                Section {
-                    Text("暂无自定义 hosts").foregroundStyle(.secondary)
-                }
-            }
-            Section {
-                ForEach(hosts) { h in
-                    Button {
-                        editing = h
-                    } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(h.host).foregroundStyle(.primary)
-                            Text(h.ips.joined(separator: ", "))
-                                .font(.footnote.monospaced())
-                                .foregroundStyle(.secondary)
+                EmptyStateView(
+                    title: "暂无自定义 hosts",
+                    systemImage: "network",
+                    message: "轻点右上角的“+”添加域名与 IP 映射，自定义 hosts 优先于内置 hosts 与 DNS。"
+                )
+            } else {
+                List {
+                    Section {
+                        ForEach(hosts) { h in
+                            Button {
+                                editing = h
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(h.host).foregroundStyle(.primary)
+                                    Text(h.ips.joined(separator: ", "))
+                                        .font(.footnote.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
                         }
+                        .onDelete { idx in
+                            hosts.remove(atOffsets: idx)
+                            persist()
+                            Haptics.success()
+                        }
+                    } footer: {
+                        Text("自定义 hosts 优先于内置 hosts 与 DNS。")
                     }
                 }
-                .onDelete { idx in
-                    hosts.remove(atOffsets: idx)
-                    persist()
-                }
-            } footer: {
-                if !hosts.isEmpty { Text("自定义 hosts 优先于内置 hosts 与 DNS。") }
             }
         }
         .navigationTitle("自定义 hosts")
@@ -141,15 +183,12 @@ struct CustomHostsView: View {
             ToolbarItem(placement: .primaryAction) {
                 Button { adding = true } label: { Label("添加", systemImage: "plus") }
             }
-            if !hosts.isEmpty {
-                ToolbarItem(placement: .topBarTrailing) { EditButton() }
-            }
         }
         .sheet(isPresented: $adding) {
-            HostEditSheet(original: nil) { upsert($0, replacing: nil) }
+            HostEditSheet(original: nil, existingHosts: Set(hosts.map(\.host))) { upsert($0, replacing: nil) }
         }
         .sheet(item: $editing) { h in
-            HostEditSheet(original: h) { upsert($0, replacing: h) }
+            HostEditSheet(original: h, existingHosts: Set(hosts.map(\.host))) { upsert($0, replacing: h) }
         }
         .onAppear { hosts = CustomHostsStore.load() }
     }
@@ -172,11 +211,17 @@ struct CustomHostsView: View {
 
 private struct HostEditSheet: View {
     let original: CustomHost?
+    let existingHosts: Set<String>
     let onSave: (CustomHost) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var host = ""
     @State private var ips = ""
     @State private var error: String?
+    @State private var pendingOverwrite: CustomHost?
+
+    private var canSave: Bool {
+        !host.trimmingCharacters(in: .whitespaces).isEmpty && !ips.trimmingCharacters(in: .whitespaces).isEmpty
+    }
 
     var body: some View {
         NavigationStack {
@@ -186,19 +231,43 @@ private struct HostEditSheet: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
+                        .onChange(of: host) { _, _ in error = nil }
                     TextField("IP，多个用逗号分隔", text: $ips, axis: .vertical)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.numbersAndPunctuation)
+                        .onChange(of: ips) { _, _ in error = nil }
                 } footer: {
-                    if let error { Text(error).foregroundStyle(.red) }
+                    if let error {
+                        Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red)
+                    }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle(original == nil ? "添加 hosts" : "编辑 hosts")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) { Button("保存") { save() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") { save() }
+                        .disabled(!canSave)
+                }
+            }
+            .alert(
+                "覆盖已有记录？",
+                isPresented: Binding(get: { pendingOverwrite != nil }, set: { if !$0 { pendingOverwrite = nil } })
+            ) {
+                Button("覆盖", role: .destructive) {
+                    if let target = pendingOverwrite {
+                        onSave(target)
+                        dismiss()
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                if let target = pendingOverwrite {
+                    Text("域名“\(target.host)”已存在，保存将替换原有 IP 映射。")
+                }
             }
             .onAppear {
                 if let original {
@@ -207,19 +276,27 @@ private struct HostEditSheet: View {
                 }
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
+        .interactiveDismissDisabled(canSave)
     }
 
     private func save() {
         guard let h = CustomHostsStore.normalizeHost(host) else {
             error = "无效的域名"
+            Haptics.error()
             return
         }
         guard let list = CustomHostsStore.parseIPs(ips) else {
             error = "无效的 IP 地址"
+            Haptics.error()
             return
         }
-        onSave(CustomHost(host: h, ips: list))
+        let item = CustomHost(host: h, ips: list)
+        if existingHosts.contains(h), original?.host != h {
+            pendingOverwrite = item
+            return
+        }
+        onSave(item)
         dismiss()
     }
 }

@@ -12,6 +12,7 @@ struct SettingsPageView: View {
     var body: some View {
         switch page {
         case .eh: GeneralSettingsView()
+        case .appearance: AppearanceSettingsView()
         case .read: ReadSettingsView()
         case .download: DownloadSettingsView()
         case .network: NetworkSettingsView()
@@ -28,6 +29,7 @@ extension SettingsPage {
     var title: String {
         switch self {
         case .eh: return "通用"
+        case .appearance: return "外观与列表"
         case .read: return "阅读"
         case .download: return "下载"
         case .network: return "网络"
@@ -42,6 +44,7 @@ extension SettingsPage {
     var systemImage: String {
         switch self {
         case .eh: return "gearshape"
+        case .appearance: return "paintbrush"
         case .read: return "book"
         case .download: return "arrow.down.circle"
         case .network: return "network"
@@ -56,6 +59,7 @@ extension SettingsPage {
     var tint: Color {
         switch self {
         case .eh: return .gray
+        case .appearance: return .purple
         case .read: return .orange
         case .download: return .green
         case .network: return .blue

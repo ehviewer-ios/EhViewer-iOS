@@ -6,11 +6,13 @@ import EhNetwork
 /// Android 的 `MyTagsActivity` 只是 WebView；这里做原生列表，并保留网页入口（颜色、权重等高级编辑）
 struct MyTagsView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.navigate) private var navigate
     @State private var tags: [UserTag] = []
     @State private var loading = false
     @State private var error: Error?
     @State private var loaded = false
     @State private var showAdd = false
+    @State private var showSignIn = false
     @State private var filter: TagFilter = .all
 
     enum TagFilter: String, CaseIterable, Hashable {
@@ -41,7 +43,9 @@ struct MyTagsView: View {
                             ForEach(TagFilter.allCases, id: \.self) { Text($0.title).tag($0) }
                         }
                         NavigationLink {
-                            SiteWebPage(title: "我的标签（网页）", url: URL(string: url)!)
+                            SiteWebPage(title: "我的标签（网页）", url: URL(string: url)!) {
+                                Task { await load() }
+                            }
                         } label: {
                             Label("网页版", systemImage: "globe")
                         }
@@ -56,13 +60,27 @@ struct MyTagsView: View {
             .sheet(isPresented: $showAdd) {
                 AddUserTagSheet { param in await add(param) }
             }
+            .sheet(isPresented: $showSignIn) { SignInSheet() }
+            .onChange(of: model.isSignedIn) { _, signedIn in
+                if signedIn { Task { await load() } }
+            }
+            .onChange(of: model.router.dismissSheetsTick) { _, _ in
+                showAdd = false
+                showSignIn = false
+            }
             .task(id: model.site) { await load() }
     }
 
     @ViewBuilder private var content: some View {
         if !model.isSignedIn {
-            EmptyStateView(title: "需要登录", systemImage: "person.crop.circle.badge.questionmark",
-                           message: "登录后可管理订阅与隐藏的标签。")
+            ContentUnavailableView {
+                Label("需要登录", systemImage: "person.crop.circle.badge.questionmark")
+            } description: {
+                Text("登录后可管理订阅与隐藏的标签。")
+            } actions: {
+                Button("登录") { showSignIn = true }
+                    .buttonStyle(.borderedProminent)
+            }
         } else if let error, tags.isEmpty {
             ErrorStateView(error: error) { Task { await load() } }
         } else if !loaded {
@@ -70,8 +88,26 @@ struct MyTagsView: View {
         } else if tags.isEmpty {
             EmptyStateView(title: "没有标签", systemImage: "tag",
                            message: "轻点右上角的“+”添加订阅或隐藏的标签。")
+        } else if visibleTags.isEmpty {
+            ContentUnavailableView {
+                Label("没有\(filter.title)的标签", systemImage: "tag")
+            } actions: {
+                Button("显示全部") { filter = .all }
+            }
         } else {
             List {
+                if filter != .all {
+                    Section {
+                        HStack {
+                            FilterChip(title: "仅看\(filter.title)", systemImage: filter == .watched ? "eye" : "eye.slash") {
+                                filter = .all
+                            }
+                            Spacer()
+                        }
+                    }
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 0, trailing: 16))
+                }
                 Section {
                     ForEach(visibleTags, id: \.userTagId) { tag in
                         row(tag)
@@ -82,7 +118,7 @@ struct MyTagsView: View {
                         Task { for t in targets { await delete(t) } }
                     }
                 } footer: {
-                    Text((filter == .all ? "共 \(visibleTags.count) 个标签。" : "\(filter.title)的标签共 \(visibleTags.count) 个。") + "订阅的标签会出现在“订阅”列表；隐藏的标签对应的画廊不会出现在搜索结果中。")
+                    Text((filter == .all ? "共 \(visibleTags.count) 个标签。" : "\(filter.title)的标签共 \(visibleTags.count) 个。") + "点按标签可搜索画廊。订阅的标签会出现在“订阅”列表；隐藏的标签对应的画廊不会出现在搜索结果中。")
                 }
             }
             .refreshable { await load() }
@@ -97,16 +133,17 @@ struct MyTagsView: View {
         }
     }
 
+    @ViewBuilder
     private func row(_ tag: UserTag) -> some View {
         let showTranslation = model.setting(\.showTagTranslations)
         let name = tag.getName(model.tagTranslation, showTranslation: showTranslation) ?? tag.tagName ?? ""
-        return HStack(spacing: 10) {
+        let label = HStack(spacing: 10) {
             Circle()
                 .fill(Self.color(tag.color) ?? Color.secondary.opacity(0.3))
                 .frame(width: 10, height: 10)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(name)
+                Text(name).foregroundStyle(.primary)
                 if showTranslation, let raw = tag.tagName, raw != name {
                     Text(raw).font(.caption).foregroundStyle(.secondary)
                 }
@@ -123,15 +160,36 @@ struct MyTagsView: View {
                     .accessibilityLabel("权重 \(tag.tagWeight)")
             }
         }
+        .contentShape(Rectangle())
+
+        Group {
+            if let raw = tag.tagName, !raw.isEmpty {
+                Button {
+                    navigate(.list(.tag(raw), title: name))
+                } label: {
+                    label
+                }
+                .buttonStyle(.plain)
+            } else {
+                label
+            }
+        }
         .accessibilityElement(children: .combine)
         .contextMenu {
             if let raw = tag.tagName {
-                NavigationLink(value: Route.list(.tag(raw), title: name)) {
+                Button {
+                    navigate(.list(.tag(raw), title: name))
+                } label: {
                     Label("搜索此标签", systemImage: "magnifyingglass")
                 }
-                Button("复制", systemImage: "doc.on.doc") { UIPasteboard.general.string = raw }
+                Button("复制", systemImage: "doc.on.doc") {
+                    UIPasteboard.general.string = raw
+                    model.toast.show("已复制标签", systemImage: "doc.on.doc")
+                }
             }
-            Button("删除", systemImage: "trash", role: .destructive) { Task { await delete(tag) } }
+            Section {
+                Button("删除", systemImage: "trash", role: .destructive) { Task { await delete(tag) } }
+            }
         }
     }
 
@@ -159,16 +217,17 @@ struct MyTagsView: View {
         }
     }
 
-    private func add(_ param: TagPushParam) async -> Bool {
+    private func add(_ param: TagPushParam) async -> String? {
         do {
             if let list = try await model.api.addTag(url: url, param: param) {
                 tags = list.userTags
             }
+            Haptics.success()
             model.toast.show("已添加", systemImage: "checkmark.circle")
-            return true
+            return nil
         } catch {
-            model.toast.error(error)
-            return false
+            Haptics.error()
+            return error.localizedDescription
         }
     }
 
@@ -190,13 +249,14 @@ struct MyTagsView: View {
 private struct AddUserTagSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-    let onAdd: (TagPushParam) async -> Bool
+    let onAdd: (TagPushParam) async -> String?
 
     @State private var name = ""
     @State private var action: Action = .watch
     @State private var useColor = false
     @State private var color: Color = .orange
     @State private var submitting = false
+    @State private var error: String?
 
     enum Action: Hashable { case watch, hide, none }
 
@@ -207,6 +267,7 @@ private struct AddUserTagSheet: View {
                     TextField("标签，如 female:sole female", text: $name)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .onChange(of: name) { _, _ in error = nil }
                     if !suggestions.isEmpty {
                         ForEach(suggestions, id: \.self) { s in
                             Button {
@@ -220,7 +281,12 @@ private struct AddUserTagSheet: View {
                         }
                     }
                 } footer: {
-                    Text("格式为 命名空间:标签名。")
+                    if let error {
+                        Label(error, systemImage: "exclamationmark.circle")
+                            .foregroundStyle(.red)
+                    } else {
+                        Text("格式为 命名空间:标签名。")
+                    }
                 }
                 Section {
                     Picker("操作", selection: $action) {
@@ -235,6 +301,7 @@ private struct AddUserTagSheet: View {
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("添加标签")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -248,6 +315,7 @@ private struct AddUserTagSheet: View {
                 }
             }
         }
+        .interactiveDismissDisabled(submitting || !trimmed.isEmpty)
     }
 
     private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -260,7 +328,7 @@ private struct AddUserTagSheet: View {
     private var suggestions: [Suggestion] {
         let key = trimmed
         guard key.count >= 2, let t = model.tagTranslation, model.setting(\.showTagTranslations) else { return [] }
-        return t.suggest(key).prefix(5).map { s in
+        let raw = t.suggest(key).prefix(5).map { s -> Suggestion in
             // 翻译库用短前缀（f:xxx），站点需要完整命名空间（female:xxx）
             var tag = s.english
             if let colon = tag.firstIndex(of: ":") {
@@ -271,6 +339,10 @@ private struct AddUserTagSheet: View {
             }
             return Suggestion(tag: tag, label: s.chinese)
         }
+        if raw.contains(where: { $0.tag.caseInsensitiveCompare(key) == .orderedSame }) {
+            return []
+        }
+        return raw
     }
 
     private func submit() {
@@ -282,10 +354,15 @@ private struct AddUserTagSheet: View {
         }
         if useColor { param.tagColorNew = Self.hex(color) }
         submitting = true
+        error = nil
         Task {
-            let ok = await onAdd(param)
+            let err = await onAdd(param)
             submitting = false
-            if ok { dismiss() }
+            if let err {
+                error = err
+            } else {
+                dismiss()
+            }
         }
     }
 

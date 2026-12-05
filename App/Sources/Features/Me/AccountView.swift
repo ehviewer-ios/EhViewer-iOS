@@ -78,7 +78,7 @@ struct AccountView: View {
             if await model.fetchProfile() {
                 model.toast.show("资料已更新", systemImage: "checkmark.circle")
             } else {
-                model.toast.show("刷新资料失败，请稍后重试", systemImage: "exclamationmark.circle")
+                model.toast.showError("刷新资料失败，请稍后重试")
             }
         }
     }
@@ -133,7 +133,7 @@ struct IdentityCookieView: View {
                 row(EhCookieStore.keyPassHash, c.passHash, secret: true)
                 row(EhCookieStore.keyIgneous, c.igneous, secret: true)
             } footer: {
-                Text("这些 Cookie 等同于账号密码，请勿泄露给他人。复制的内容可直接粘贴到另一台设备的“Cookie 登录”。长按单项可单独复制。")
+                Text("这些 Cookie 等同于账号密码，请勿泄露给他人。复制的内容可直接粘贴到另一台设备的“Cookie 登录”。点击或长按单项可安全复制。")
             }
             Section {
                 Toggle("显示完整内容", isOn: $reveal)
@@ -146,20 +146,38 @@ struct IdentityCookieView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
+    @ViewBuilder
     private func row(_ name: String, _ value: String?, secret: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(name).font(.subheadline.weight(.medium))
-            Text(display(value, secret: secret))
-                .font(.footnote.monospaced())
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-                .privacySensitive()
-        }
-        .accessibilityElement(children: .combine)
-        .contextMenu {
-            if let value, !value.isEmpty {
-                Button("复制", systemImage: "doc.on.doc") { copy(value) }
+        let label = HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(name)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+                Text(display(value, secret: secret))
+                    .font(.footnote.monospaced())
+                    .foregroundStyle(.secondary)
+                    .privacySensitive()
             }
+            Spacer(minLength: 4)
+            if let value, !value.isEmpty {
+                Image(systemName: "doc.on.doc")
+                    .font(.footnote)
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+        }
+        .contentShape(Rectangle())
+
+        if let value, !value.isEmpty {
+            Button { copy(value) } label: { label }
+                .buttonStyle(.plain)
+                .accessibilityElement(children: .combine)
+                .accessibilityHint("轻点复制")
+                .contextMenu {
+                    Button("复制", systemImage: "doc.on.doc") { copy(value) }
+                }
+        } else {
+            label.accessibilityElement(children: .combine)
         }
     }
 
