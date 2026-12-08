@@ -99,6 +99,7 @@ extension AppModel {
     func startArchiveDownload(_ info: GalleryInfo, url: String) {
         Task {
             DownloadNotifier.shared.requestAuthorizationIfNeeded()
+            DownloadNotifier.shared.archiveDidStart(gid: info.gid)
             warnCellularIfNeeded()
             _ = await archiver.start(info, url: url)
             let name = title(of: info)
