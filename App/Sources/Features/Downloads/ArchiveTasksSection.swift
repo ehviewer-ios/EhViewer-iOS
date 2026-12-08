@@ -28,8 +28,13 @@ final class ArchiveTasksModel {
         for gid in gids.sorted() {
             snapshot.append(Item(gid: gid, progress: await archiver.progress(gid: gid)))
         }
-        // 保留失败项（便于用户看到原因）
-        items = snapshot + items.filter { $0.error != nil && !gids.contains($0.gid) }
+        // 保留失败项（同时合入本会话在切入下载页前已发生的归档失败，便于点击失败通知进来后可见）
+        var failedItems = items.filter { $0.error != nil && !gids.contains($0.gid) }
+        for (gid, error) in DownloadNotifier.shared.failedArchiveErrors.sorted(by: { $0.key < $1.key })
+            where !gids.contains(gid) && !failedItems.contains(where: { $0.gid == gid }) {
+            failedItems.append(Item(gid: gid, error: error))
+        }
+        items = snapshot + failedItems
         for await event in events {
             handle(event)
         }
@@ -66,7 +71,10 @@ final class ArchiveTasksModel {
         remove(gid)
     }
 
-    func dismiss(_ gid: Int64) { remove(gid) }
+    func dismiss(_ gid: Int64) {
+        remove(gid)
+        DownloadNotifier.shared.archiveFailureDismissed(gid: gid)
+    }
 
     private func remove(_ gid: Int64) {
         items.removeAll { $0.gid == gid }

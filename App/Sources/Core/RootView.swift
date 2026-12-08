@@ -60,7 +60,7 @@ struct RootView: View {
                 }
             }
         }
-        .onChange(of: model.router.requestedTab) { _, t in
+        .onChange(of: model.router.requestedTab, initial: true) { _, t in
             if let t {
                 tab = t
                 model.router.requestedTab = nil

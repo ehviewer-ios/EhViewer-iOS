@@ -151,6 +151,7 @@ enum BackgroundDownloads {
                     endBackgroundTask()
                     if #available(iOS 26, *) {
                         ContinuedDownloadSession.cancelPendingIfIdle()
+                        ContinuedDownloadSession.current?.finishIfIdle()
                     }
                     refreshStatusState(hasActive: false)
                 }
@@ -265,11 +266,11 @@ enum BackgroundDownloads {
                 status.state = .suspendedBySystem
                 status.lastSuspendedNotice = "此前在后台时间耗尽已暂停，回到应用后已自动继续"
                 let remaining = (model.downloads.currentGid == nil ? 0 : 1) + model.downloads.waitList.count
+                model.downloads.backgroundTimeWillExpire()
                 if remaining > 0 {
                     DownloadNotifier.shared.notifyBackgroundSuspended(completed: status.batchCompleted,
                                                                       total: max(status.batchTotal, remaining))
                 }
-                model.downloads.backgroundTimeWillExpire()
                 schedule()
                 endBackgroundTask()
             }
@@ -281,6 +282,7 @@ enum BackgroundDownloads {
         if let model {
             log("回到前台：\(model.downloads.isSuspended ? "恢复暂停的下载" : "继续")")
             model.downloads.enterForeground()
+            DownloadNotifier.shared.handleAppDidBecomeActive()
             // 若后台期间任务曾被系统回收，回到前台后立即补交新的持续处理任务
             requestContinuedProcessing(reason: "foreground")
         }
@@ -355,6 +357,8 @@ final class ContinuedDownloadSession {
     private var gids: [Int64] = []
     private var gidSet: Set<Int64> = []
     private var galleryWeights: [Int64: Int64] = [:]
+    /// 当前下载页的页内微进度（防止单张大图较慢时 completedUnitCount 长期停滞被系统误判卡死）
+    private var inPageSubProgress: [Int64: (finished: Int, units: Int64)] = [:]
     private var archives: [Int64] = []
     private var archiveSet: Set<Int64> = []
     private var monitor: Task<Void, Never>?
@@ -364,6 +368,8 @@ final class ContinuedDownloadSession {
     private var lastCompletedItems = 0
     private var lastFailedItems = 0
     private var lastTotalItems = 0
+    private var lastActiveArchiveCount = 0
+    private var hasTicked = false
 
     private init(task: BGContinuedProcessingTask, model: AppModel) {
         self.task = task
@@ -474,6 +480,7 @@ final class ContinuedDownloadSession {
 
             if !activeSet.contains(gid) {
                 // 已离开队列（完成、失败、暂停、删除）的计入已处理，避免进度条回退
+                inPageSubProgress.removeValue(forKey: gid)
                 doneUnits += weight
                 if info?.state == DownloadInfo.stateFailed {
                     failedItems += 1
@@ -481,7 +488,27 @@ final class ContinuedDownloadSession {
                     completedItems += 1
                 }
             } else if let info, info.total > 0 {
-                doneUnits += Int64(min(info.finished, info.total)) * Self.unitsPerPage
+                let finished = min(info.finished, info.total)
+                var subUnits: Int64 = 0
+                if gid == dm.currentGid, finished < info.total, info.speed > 0 {
+                    var entry = inPageSubProgress[gid] ?? (finished, 0)
+                    if entry.finished != finished {
+                        entry = (finished, 0)
+                    }
+                    entry.units = min(entry.units + 2, Self.unitsPerPage - 5)
+                    inPageSubProgress[gid] = entry
+                    subUnits = entry.units
+                } else if inPageSubProgress[gid]?.finished != finished {
+                    inPageSubProgress[gid] = (finished, 0)
+                }
+                doneUnits += Int64(finished) * Self.unitsPerPage + subUnits
+            } else if let info, gid == dm.currentGid, info.state == DownloadInfo.stateDownload {
+                // 尚未获取到总页数时轻微推进进度，向系统表明任务活跃未卡死
+                var entry = inPageSubProgress[gid] ?? (-1, 0)
+                if entry.finished != -1 { entry = (-1, 0) }
+                entry.units = min(entry.units + 1, 10)
+                inPageSubProgress[gid] = entry
+                doneUnits += entry.units
             }
         }
 
@@ -492,7 +519,11 @@ final class ContinuedDownloadSession {
             totalUnits += weight
             if !activeArchiveSet.contains(gid) {
                 doneUnits += weight
-                completedItems += 1
+                if DownloadNotifier.shared.failedArchiveErrors[gid] != nil {
+                    failedItems += 1
+                } else {
+                    completedItems += 1
+                }
                 continue
             }
             let p = await model.archiver.progress(gid: gid)
@@ -514,6 +545,8 @@ final class ContinuedDownloadSession {
         lastTotalItems = totalItems
         lastCompletedItems = completedItems
         lastFailedItems = failedItems
+        lastActiveArchiveCount = activeArchives.count
+        hasTicked = true
 
         // 同步到全局可观察状态，供应用内“下载”页总览卡复用
         let st = BackgroundDownloads.status
@@ -630,6 +663,17 @@ final class ContinuedDownloadSession {
     private func expire() {
         guard Self.current === self else { return }
         monitor?.cancel()
+        // 若到期瞬间所有画廊与归档任务实际已经结束，按完成收尾，避免误标失败或误发暂停通知
+        if hasTicked,
+           !model.downloads.hasActiveDownloads,
+           lastActiveArchiveCount == 0,
+           BackgroundDownloads.status.importingArchiveGids.isEmpty {
+            BackgroundDownloads.log("持续处理任务：到期时队列已空闲，按完成收尾")
+            BackgroundDownloads.status.resetBatch()
+            task.setTaskCompleted(success: true)
+            Self.current = nil
+            return
+        }
         let inBackground = UIApplication.shared.applicationState == .background
         BackgroundDownloads.log("持续处理任务：被系统结束（\(inBackground ? "后台" : "前台")），\(lastTitle) | \(lastSubtitle)")
         if inBackground {
@@ -638,15 +682,22 @@ final class ContinuedDownloadSession {
             st.lastSuspendedNotice = lastTotalItems > 0
                 ? "上次在后台被系统暂停（已完成 \(lastCompletedItems)/\(lastTotalItems)），回到应用后已自动恢复"
                 : "上次在后台被系统暂停，回到应用后已自动恢复"
-            DownloadNotifier.shared.notifyBackgroundSuspended(completed: lastCompletedItems, total: lastTotalItems)
-            // 与后台时间耗尽相同：暂停并放回队首，回到前台或后台处理任务时继续
+            // 先标记队列暂挂，再发暂停通知，保证通知状态对账时序一致
             model.downloads.backgroundTimeWillExpire()
+            DownloadNotifier.shared.notifyBackgroundSuspended(completed: lastCompletedItems, total: lastTotalItems)
             BackgroundDownloads.schedule()
         } else {
             BackgroundDownloads.status.state = .idle
         }
         task.setTaskCompleted(success: false)
         Self.current = nil
+    }
+
+    /// 队列空闲时立即收尾，不等待 monitor 下一次 1 秒唤醒
+    func finishIfIdle() {
+        guard Self.current === self, !model.downloads.hasActiveDownloads else { return }
+        monitor?.cancel()
+        finish()
     }
 
     private func finish() {

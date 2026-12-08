@@ -189,6 +189,7 @@ final class LimitsState {
         defer { resetting = false }
         do {
             detail = try await model.api.resetLimit()
+            DownloadNotifier.shared.quotaDidReset()
             model.toast.show("额度已重置", systemImage: "checkmark.circle")
         } catch {
             model.toast.error(error)
