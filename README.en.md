@@ -1,6 +1,9 @@
-# EhViewer for iOS
+<h1 align="center">
+  <img src="docs/logo.svg" width="104" height="104" alt=""><br>
+  EhViewer for iOS
+</h1>
 
-[简体中文](README.md) | English
+<p align="center"><a href="README.md">简体中文</a> | English</p>
 
 A native iOS client for E-Hentai / ExHentai, ported from the Android app [Ehviewer_CN_SXJ](https://github.com/xiaojieonly/Ehviewer_CN_SXJ). Written in Swift and SwiftUI, it runs on iPhone and iPad (iOS 17 or later).
 

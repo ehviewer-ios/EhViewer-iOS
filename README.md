@@ -1,6 +1,9 @@
-# EhViewer for iOS
+<h1 align="center">
+  <img src="docs/logo.svg" width="104" height="104" alt=""><br>
+  EhViewer for iOS
+</h1>
 
-简体中文 | [English](README.en.md)
+<p align="center">简体中文 | <a href="README.en.md">English</a></p>
 
 E-Hentai / ExHentai 的 iOS 原生客户端，由 Android 上的 [Ehviewer_CN_SXJ](https://github.com/xiaojieonly/Ehviewer_CN_SXJ) 移植而来。用 Swift 和 SwiftUI 编写，支持 iPhone 和 iPad（iOS 17 及以上）。
 

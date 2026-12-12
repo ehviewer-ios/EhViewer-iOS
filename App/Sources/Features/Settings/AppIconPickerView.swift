@@ -5,6 +5,7 @@ import UIKit
 /// 对应 `App/Assets.xcassets/` 下的各个 `.appiconset`（主图标为 `AppIcon`，备用图标通过 `ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS` 自动编译）。
 enum AppIconOption: String, CaseIterable, Identifiable, Hashable {
     case `default`
+    case bookmark
     case teal
     case mint
     case sakura
@@ -31,6 +32,7 @@ enum AppIconOption: String, CaseIterable, Identifiable, Hashable {
     var alternateIconName: String? {
         switch self {
         case .default: return nil
+        case .bookmark: return "AppIconBookmark"
         case .teal: return "AppIconTeal"
         case .mint: return "AppIconMint"
         case .sakura: return "AppIconSakura"
@@ -43,6 +45,7 @@ enum AppIconOption: String, CaseIterable, Identifiable, Hashable {
     var previewAssetName: String {
         switch self {
         case .default: return "AppIconPreviewDefault"
+        case .bookmark: return "AppIconPreviewBookmark"
         case .teal: return "AppIconPreviewTeal"
         case .mint: return "AppIconPreviewMint"
         case .sakura: return "AppIconPreviewSakura"
@@ -54,6 +57,7 @@ enum AppIconOption: String, CaseIterable, Identifiable, Hashable {
     var title: String {
         switch self {
         case .default: return "默认"
+        case .bookmark: return "青绿书签"
         case .teal: return "经典青绿"
         case .mint: return "薄荷叠层"
         case .sakura: return "樱花粉"
@@ -65,6 +69,7 @@ enum AppIconOption: String, CaseIterable, Identifiable, Hashable {
     var subtitle: String {
         switch self {
         case .default: return "柔圆青绿 · 液态玻璃"
+        case .bookmark: return "项目标志 · 液态玻璃"
         case .teal: return "叠层书脊 · 液态玻璃"
         case .mint: return "双色青绿 · 液态玻璃"
         case .sakura: return "樱花玫瑰 · 液态玻璃"
@@ -75,7 +80,7 @@ enum AppIconOption: String, CaseIterable, Identifiable, Hashable {
 
     var group: Group {
         switch self {
-        case .default, .teal, .mint: return .teal
+        case .default, .bookmark, .teal, .mint: return .teal
         case .sakura, .darkRose: return .pink
         case .classic: return .classic
         }
