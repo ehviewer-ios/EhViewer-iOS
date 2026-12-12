@@ -3,6 +3,18 @@ import Foundation
 @testable import EhCore
 
 @Suite struct GalleryDetailParserTests {
+    @Test func previewSpriteOffsets() throws {
+        for (css, x, y) in [("-0px -292px", 0, 292), ("-200px 0", 200, 0),
+                            ("-100px -146px", 100, 146), ("-300px", 300, 0), ("", 0, 0)] {
+            let tile = #"<div title="Page 1: demo" style="width:100px;height:146px;background:url(https://example.org/a.jpg) \#(css) no-repeat"></div>"#
+            for inner in [tile, "<div>\(tile)</div>"] {
+                let html = #"<div class="gt100"><a href="https://example.org/s/0123456789/42-1">\#(inner)</a></div>"#
+                let item = try #require(GalleryDetailParser.parsePreviewSet(html).items.first)
+                #expect(item.clip == .init(x: x, y: y, width: 100, height: 146))
+            }
+        }
+    }
+
     /// 新版（gt200 大缩略图，无偏移）详情页
     @Test func parseGalleryDetail() throws {
         let gd = try GalleryDetailParser.parse(try GalleryFixture.load("GalleryDetail"))

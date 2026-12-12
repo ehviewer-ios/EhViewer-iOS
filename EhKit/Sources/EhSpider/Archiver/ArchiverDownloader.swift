@@ -89,6 +89,8 @@ public actor ArchiverDownloader {
     }
 
     public var activeGids: [Int64] { Array(active.keys) }
+    /// 手动暂停的归档仍显示在列表中，但不占用后台运行时间。
+    public var hasRunningTasks: Bool { active.values.contains { !$0.record.paused } }
 
     // MARK: - 持久化（对应 Settings.putArchiverDownload*）
 

@@ -247,9 +247,11 @@ struct AdvancedSettingsView: View {
                 importingKind = nil
             }
             do {
+                let previous = Set(model.downloads.order)
                 let s = try await Task.detached { try db.importDatabase(from: url) }.value
                 try? model.filter.reload()
                 model.downloads.reloadFromDatabase()
+                await model.downloads.reconcileDownloadFiles(Set(model.downloads.order).subtracting(previous))
                 Haptics.success()
                 importResult = ImportResult(title: "导入完成", message: Self.describe(s))
             } catch {
@@ -266,6 +268,7 @@ struct AdvancedSettingsView: View {
             ("书签", s.bookmarks), ("过滤器", s.filters), ("黑名单", s.blackList), ("画廊标签", s.galleryTags),
         ]
         let text = rows.filter { $0.1 > 0 }.map { "\($0.0)：\($0.1)" }.joined(separator: "\n")
+        if s.downloads > 0 { return text + "\n\n数据库不含图片。若缺少本地文件，请在下载页导入对应目录或 CBZ。" }
         return text.isEmpty ? "没有新增数据。" : text
     }
 

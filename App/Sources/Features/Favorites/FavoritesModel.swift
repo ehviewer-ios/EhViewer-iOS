@@ -335,13 +335,17 @@ final class FavoritesModel {
                 for gid in ids { app.recordFavoriteChange(gid: gid, slot: -2, name: nil) }
                 Haptics.success() // 条目从列表消失，无需提示
             case .local:
-                let newLocalIds = ids.filter { !((try? app.database.containLocalFavorites(gid: $0)) ?? false) }
+                guard app.startupError == nil else {
+                    app.toast.showError("本地数据库不可用，未移动云端收藏")
+                    return
+                }
+                // 云端可能已执行删除，响应丢失或解析失败时仍须保留本地副本。
                 try app.database.putLocalFavorites(targets)
                 do {
                     result = try await app.api.modifyFavorites(url: url, gids: ids, dstCat: -1)
                 } catch {
-                    if !newLocalIds.isEmpty { try? app.database.removeLocalFavorites(gids: newLocalIds) }
-                    throw error
+                    app.toast.showError("已保存到本地收藏。云端状态待确认，请刷新云端收藏。")
+                    return
                 }
                 for gid in ids { app.recordFavoriteChange(gid: gid, slot: -1, name: nil) }
                 app.toast.show("已移动到本地收藏", systemImage: "iphone")

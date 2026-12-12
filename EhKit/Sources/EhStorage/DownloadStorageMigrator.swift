@@ -1,11 +1,12 @@
 import Foundation
+import GRDB
 
 /// 下载存储可见性初始化（选项 A）与私有/公开目录间的安全搬迁。
 ///
 /// - **全新安装**：默认隐藏（`Application Support/download` + `archive`，排除 iCloud 备份）；
 /// - **老版本升级**：检测到 `Documents/download` 或 `Documents/archive` 已有文件（或数据库已有下载项）时，
 ///   首次启动先保持可见，由用户一键点击“移至私有存储”再执行搬迁；
-/// - **目录搬迁**：同 APFS 卷内优先整目录 `moveItem`（O(1) 瞬时、零双倍空间），若目标目录已有内容则逐项合并，
+/// - **目录搬迁**：同 APFS 卷内优先整目录 `moveItem`（O(1) 瞬时、零双倍空间），先检查两个目录的所有冲突，
 ///   并同步更新数据库中 `DOWNLOADS.ARCHIVE_URI` 的路径。
 public enum DownloadStorageMigrator {
     public struct MigrationResult: Sendable, Equatable {
@@ -74,129 +75,119 @@ public enum DownloadStorageMigrator {
         let srcArchive = toHidden ? directories.publicArchiveDirURL : directories.privateArchiveDirURL
         let dstArchive = toHidden ? directories.privateArchiveDirURL : directories.publicArchiveDirURL
 
-        let dlMoved = try moveOrMergeDirectory(from: srcDownload, to: dstDownload, fileManager: fileManager)
-        result.movedDownloads = dlMoved.moved
-        result.skippedConflicts += dlMoved.conflicts
+        // 两个目录先一起预检。任意冲突都不能切换根目录，否则未搬迁的下载将不可见。
+        let downloads = try Plan(from: srcDownload, to: dstDownload, fileManager: fileManager)
+        let archives = try Plan(from: srcArchive, to: dstArchive, fileManager: fileManager)
+        result.skippedConflicts = downloads.conflicts + archives.conflicts
+        guard result.skippedConflicts == 0 else { return result }
 
-        let arMoved = try moveOrMergeDirectory(from: srcArchive, to: dstArchive, fileManager: fileManager)
-        result.movedArchives = arMoved.moved
-        result.skippedConflicts += arMoved.conflicts
-
-        // 确保目标下载目录存在；迁入私有存储时标记排除系统备份
-        _ = AppDirectories.ensure(dstDownload, fileManager: fileManager)
-        if toHidden {
-            AppDirectories.setExcludedFromBackup(dstDownload, excluded: true)
-            if fileManager.fileExists(atPath: dstArchive.path) {
-                AppDirectories.setExcludedFromBackup(dstArchive, excluded: true)
-            }
-        } else {
-            AppDirectories.setExcludedFromBackup(dstDownload, excluded: false)
-            if fileManager.fileExists(atPath: dstArchive.path) {
-                AppDirectories.setExcludedFromBackup(dstArchive, excluded: false)
+        // 必须在源文件仍存在时规范化。Apple 平台的 /var 与 /private/var 在移动后可能不再等价。
+        let sourcePaths = Set(archives.entries.map { $0.standardizedFileURL.path })
+        let updates = try database.dbQueue.read { db in
+            try DownloadInfo.filter(Column("ARCHIVE_URI") != nil).fetchAll(db).compactMap { info -> (Int64, String, String)? in
+                guard let uri = info.archiveUri, let url = URL(string: uri), url.isFileURL,
+                      sourcePaths.contains(url.standardizedFileURL.path) else { return nil }
+                return (info.gid, uri, dstArchive.appendingPathComponent(url.lastPathComponent).absoluteString)
             }
         }
-
-        // 同步改写数据库中指向旧 archive 目录的 ARCHIVE_URI
-        result.updatedArchiveURIs = rewriteArchiveURIs(
-            database: database,
-            oldArchiveDir: srcArchive,
-            newArchiveDir: dstArchive
-        )
-
+        var moved: [(source: URL, target: URL)] = []
+        do {
+            for plan in [downloads, archives] where !plan.entries.isEmpty {
+                try fileManager.createDirectory(at: plan.target.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+                for (source, target) in plan.moves {
+                    try fileManager.moveItem(at: source, to: target)
+                    moved.append((source, target))
+                }
+            }
+            try fileManager.createDirectory(at: dstDownload, withIntermediateDirectories: true)
+            for plan in [downloads, archives] {
+                // 预检后若有其他写入，不报告迁移成功。
+                guard try entries(in: plan.source, fileManager: fileManager).isEmpty else {
+                    throw MigrationError.sourceChanged
+                }
+            }
+            // 只改实际搬走的压缩包。用一个事务提交，不重写其他下载字段或状态。
+            result.updatedArchiveURIs = try database.dbQueue.write { db in
+                for (gid, oldURI, newURI) in updates {
+                    try db.execute(sql: "UPDATE DOWNLOADS SET ARCHIVE_URI = ? WHERE GID = ? AND ARCHIVE_URI = ?",
+                                   arguments: [newURI, gid, oldURI])
+                    guard db.changesCount == 1 else { throw MigrationError.sourceChanged }
+                }
+                return updates.count
+            }
+        } catch {
+            var incomplete = false
+            for (source, target) in moved.reversed() {
+                do { try fileManager.moveItem(at: target, to: source) }
+                catch { incomplete = true }
+            }
+            if incomplete { throw MigrationError.rollbackIncomplete }
+            throw error
+        }
+        result.movedDownloads = downloads.entries.count
+        result.movedArchives = archives.entries.count
+        for directory in [dstDownload, dstArchive] where fileManager.fileExists(atPath: directory.path) {
+            AppDirectories.setExcludedFromBackup(directory, excluded: toHidden)
+        }
         return result
     }
 
-    /// 优先整目录原子 moveItem（APFS 同卷 O(1)）；若目标目录已有内容则逐项合并。
-    private static func moveOrMergeDirectory(
-        from src: URL,
-        to dst: URL,
-        fileManager: FileManager
-    ) throws -> (moved: Int, conflicts: Int) {
-        var srcIsDir: ObjCBool = false
-        guard fileManager.fileExists(atPath: src.path, isDirectory: &srcIsDir), srcIsDir.boolValue else {
-            return (0, 0)
-        }
-        let srcEntries = visibleEntries(in: src, fileManager: fileManager)
-        if srcEntries.isEmpty {
-            try? fileManager.removeItem(at: src)
-            return (0, 0)
-        }
+    public enum MigrationError: LocalizedError {
+        case conflicts(Int), sourceChanged, rollbackIncomplete, unavailable, busy
 
-        try fileManager.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
-
-        var dstIsDir: ObjCBool = false
-        let dstExists = fileManager.fileExists(atPath: dst.path, isDirectory: &dstIsDir)
-
-        if !dstExists {
-            try fileManager.moveItem(at: src, to: dst)
-            return (srcEntries.count, 0)
-        }
-
-        if dstIsDir.boolValue, visibleEntries(in: dst, fileManager: fileManager).isEmpty {
-            try? fileManager.removeItem(at: dst)
-            if !fileManager.fileExists(atPath: dst.path) {
-                try fileManager.moveItem(at: src, to: dst)
-                return (srcEntries.count, 0)
+        public var errorDescription: String? {
+            switch self {
+            case let .conflicts(n): return "发现 \(n) 个同名项目，未迁移。请先备份并处理同名文件。"
+            case .sourceChanged: return "迁移期间目录有变化，请检查下载文件后重试。"
+            case .rollbackIncomplete: return "部分文件未能移回。请保留两处文件，核对后再操作。"
+            case .unavailable: return "数据库不可用，无法迁移下载。"
+            case .busy: return "下载目录正在使用，请暂停下载或等操作完成后重试。"
             }
         }
-
-        // 目标目录非空：逐个子项搬迁，遇同名跳过保留目标端已有文件
-        var moved = 0
-        var conflicts = 0
-        for item in srcEntries {
-            let target = dst.appendingPathComponent(item.lastPathComponent)
-            if fileManager.fileExists(atPath: target.path) {
-                conflicts += 1
-                continue
-            }
-            try fileManager.moveItem(at: item, to: target)
-            moved += 1
-        }
-        if visibleEntries(in: src, fileManager: fileManager).isEmpty {
-            try? fileManager.removeItem(at: src)
-        }
-        return (moved, conflicts)
     }
 
-    private static func rewriteArchiveURIs(
-        database: EhDatabase,
-        oldArchiveDir: URL,
-        newArchiveDir: URL
-    ) -> Int {
-        guard let all = try? database.allDownloadInfo() else { return 0 }
-        let oldPrefix = standardizedPrefix(oldArchiveDir)
-        var updated = 0
-        for var info in all {
-            guard let uri = info.archiveUri,
-                  !uri.hasPrefix("local-album:"),
-                  let url = URL(string: uri),
-                  url.isFileURL else { continue }
-            let path = url.standardizedFileURL.path
-            guard path.hasPrefix(oldPrefix) else { continue }
-            let relative = String(path.dropFirst(oldPrefix.count))
-            guard !relative.isEmpty else { continue }
-            let newURL = newArchiveDir.appendingPathComponent(relative)
-            info.archiveUri = newURL.absoluteString
-            if (try? database.putDownloadInfo(info)) != nil {
-                updated += 1
+    private struct Plan {
+        let source: URL
+        let target: URL
+        let entries: [URL]
+        let conflicts: Int
+        let moves: [(URL, URL)]
+
+        init(from source: URL, to target: URL, fileManager fm: FileManager) throws {
+            self.source = source
+            self.target = target
+            let items = try DownloadStorageMigrator.entries(in: source, fileManager: fm)
+            entries = items
+            let existing = try DownloadStorageMigrator.entries(in: target, fileManager: fm)
+            let names = Set(existing.map(\.lastPathComponent))
+            conflicts = items.filter {
+                names.contains($0.lastPathComponent)
+                    || fm.fileExists(atPath: target.appendingPathComponent($0.lastPathComponent).path)
+            }.count
+            if fm.fileExists(atPath: target.path) {
+                moves = items.map { ($0, target.appendingPathComponent($0.lastPathComponent)) }
+            } else {
+                moves = [(source, target)]
             }
         }
-        return updated
-    }
-
-    private static func standardizedPrefix(_ dir: URL) -> String {
-        let p = dir.standardizedFileURL.path
-        return p.hasSuffix("/") ? p : p + "/"
     }
 
     private static func directoryHasEntries(_ dir: URL, fileManager: FileManager) -> Bool {
-        !visibleEntries(in: dir, fileManager: fileManager).isEmpty
+        // 无法枚举时保守处理，避免将旧版公开数据误判为不存在。
+        (try? !entries(in: dir, fileManager: fileManager).isEmpty) ?? true
     }
 
-    private static func visibleEntries(in dir: URL, fileManager: FileManager) -> [URL] {
-        guard let items = try? fileManager.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+    private static func entries(in dir: URL, fileManager fm: FileManager) throws -> [URL] {
+        do {
+            let attributes = try fm.attributesOfItem(atPath: dir.path)
+            guard attributes[.type] as? FileAttributeType == .typeDirectory else {
+                throw CocoaError(.fileReadUnknown)
+            }
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return []
         }
-        return items.filter { $0.lastPathComponent != ".DS_Store" }
+        return try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent != ".DS_Store" }
     }
 }

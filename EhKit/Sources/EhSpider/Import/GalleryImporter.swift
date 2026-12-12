@@ -121,6 +121,8 @@ extension DownloadManager {
         label: String? = nil,
         restoreOriginalLabel: Bool = true
     ) async throws -> DownloadInfo {
+        activeImports += 1
+        defer { activeImports -= 1 }
         try SpiderImportError.checkArchiveFormat(url)
         let uriString = url.absoluteString
         if infos.values.contains(where: { $0.archiveUri == uriString }) { throw SpiderImportError.alreadyImported }
@@ -221,6 +223,17 @@ extension DownloadManager {
         return nil
     }
 
+    /// .db 只携带记录。相同身份的画廊仍可补齐缺失目录，已有文件和活动任务不动。
+    private func checkImportIdentity(gid: Int64, token: String) throws {
+        guard let old = infos[gid] else { return }
+        guard old.archiveUri == nil, !token.isEmpty, old.token == token else {
+            throw SpiderImportError.copyFailed("画廊 \(gid) 与已有记录不符，已保留原记录")
+        }
+        guard currentGid != gid, !waitList.contains(gid), downloadDirectory(for: gid) == nil else {
+            throw SpiderImportError.alreadyImported
+        }
+    }
+
     private func importEhArchive(
         _ url: URL,
         gid: Int64,
@@ -229,8 +242,8 @@ extension DownloadManager {
         label: String?,
         restoreOriginalLabel: Bool
     ) async throws -> DownloadInfo {
-        if infos[gid] != nil { throw SpiderImportError.alreadyImported }
-        guard location.root != nil else { throw SpiderImportError.downloadLocationUnavailable }
+        try checkImportIdentity(gid: gid, token: token)
+        guard let root = location.root else { throw SpiderImportError.downloadLocationUnavailable }
 
         let sidecar = snapshot.sidecar
         let comic = snapshot.comicInfo
@@ -260,60 +273,54 @@ extension DownloadManager {
         )
         if gi.simpleLanguage == nil { gi.generateSimpleLanguage() }
 
-        guard let dir = location.galleryDownloadDir(for: gi) else {
-            throw SpiderImportError.downloadLocationUnavailable
-        }
+        // 暂存阶段不更改数据库映射。解压成功后再一起登记目录与下载状态。
+        let dirname = SpiderNaming.downloadDirname(for: gi, preferJapanese: location.preferJapaneseTitle)
+        let dir = root.appendingPathComponent(dirname, isDirectory: true)
 
         let spiderInfoCache = spiderInfoCache
         let existingSpiderInfo = snapshot.spiderInfo
-        let extractedCount: Int
-        do {
-            extractedCount = try await Task.detached {
-                let fm = FileManager.default
-                let archive = try ArchiveSource.openArchive(url)
-                let entries = ArchiveSource.imageEntryPaths(of: archive)
-                if entries.isEmpty { throw SpiderImportError.noImages }
+        let extractedCount = try await Task.detached {
+            let fm = FileManager.default
+            let archive = try ArchiveSource.openArchive(url)
+            let entries = ArchiveSource.imageEntryPaths(of: archive)
+            if entries.isEmpty { throw SpiderImportError.noImages }
 
-                let staging = dir.deletingLastPathComponent()
-                    .appendingPathComponent(".import-\(gid)-\(UUID().uuidString)", isDirectory: true)
-                try fm.createDirectory(at: staging, withIntermediateDirectories: true)
-                defer { try? fm.removeItem(at: staging) }
+            let staging = dir.deletingLastPathComponent()
+                .appendingPathComponent(".import-\(gid)-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: staging) }
 
-                for (idx, entry) in entries.enumerated() {
-                    let ext = ImageFiles.imageExtension(ofFilename: entry.path)
-                    let outFile = staging.appendingPathComponent(SpiderNaming.imageFilename(index: idx, extension: ext))
-                    _ = try archive.extract(entry, to: outFile)
+            for (idx, entry) in entries.enumerated() {
+                let ext = ImageFiles.imageExtension(ofFilename: entry.path)
+                let outFile = staging.appendingPathComponent(SpiderNaming.imageFilename(index: idx, extension: ext))
+                _ = try archive.extract(entry, to: outFile)
+            }
+
+            // 写入 .ehviewer（保留原有 pToken / startPage）
+            var si = (existingSpiderInfo?.gid == gid)
+                ? existingSpiderInfo!
+                : SpiderInfo(startPage: 0, gid: gid, token: token, pages: entries.count)
+            si.pages = entries.count
+            if si.token?.isEmpty ?? true { si.token = token }
+            try? si.write(to: staging.appendingPathComponent(SpiderNaming.spiderInfoFilename))
+
+            // 保留包内伴生元数据（若有）
+            for entry in archive where entry.type == .file {
+                let base = ArchiveExtractor.entryBaseName(entry.path)
+                if base.caseInsensitiveCompare(GallerySidecarMetadata.filename) == .orderedSame {
+                    _ = try? archive.extract(entry, to: staging.appendingPathComponent(GallerySidecarMetadata.filename))
+                } else if base.caseInsensitiveCompare(ComicInfo.filename) == .orderedSame {
+                    _ = try? archive.extract(entry, to: staging.appendingPathComponent(ComicInfo.filename))
                 }
+            }
 
-                // 写入 .ehviewer（保留原有 pToken / startPage）
-                var si = (existingSpiderInfo?.gid == gid)
-                    ? existingSpiderInfo!
-                    : SpiderInfo(startPage: 0, gid: gid, token: token, pages: entries.count)
-                si.pages = entries.count
-                if si.token?.isEmpty ?? true { si.token = token }
-                try? si.write(to: staging.appendingPathComponent(SpiderNaming.spiderInfoFilename))
-
-                // 保留包内伴生元数据（若有）
-                for entry in archive where entry.type == .file {
-                    let base = ArchiveExtractor.entryBaseName(entry.path)
-                    if base.caseInsensitiveCompare(GallerySidecarMetadata.filename) == .orderedSame {
-                        _ = try? archive.extract(entry, to: staging.appendingPathComponent(GallerySidecarMetadata.filename))
-                    } else if base.caseInsensitiveCompare(ComicInfo.filename) == .orderedSame {
-                        _ = try? archive.extract(entry, to: staging.appendingPathComponent(ComicInfo.filename))
-                    }
-                }
-
-                if fm.fileExists(atPath: dir.path) {
-                    throw SpiderImportError.copyFailed("目标目录已存在：\(dir.lastPathComponent)")
-                }
-                try fm.moveItem(at: staging, to: dir)
-                spiderInfoCache?.write(si)
-                return entries.count
-            }.value
-        } catch {
-            try? database.removeDownloadDirname(gid: gid)
-            throw error
-        }
+            if fm.fileExists(atPath: dir.path) {
+                throw SpiderImportError.copyFailed("目标目录已存在：\(dir.lastPathComponent)")
+            }
+            try fm.moveItem(at: staging, to: dir)
+            spiderInfoCache?.write(si)
+            return entries.count
+        }.value
 
         var info = DownloadInfo(
             gi,
@@ -326,8 +333,7 @@ extension DownloadManager {
         info.finished = extractedCount
         info.downloaded = extractedCount
 
-        if let resolvedLabel { addLabel(resolvedLabel) }
-        addDownload([info])
+        info = try registerDirectory(info, dirname: dirname)
         let savedTags = saveImportedTags(gid: gid, sidecar: sidecar, comicInfo: comic)
         // 若包内缺少某份伴生文件，顺手补齐
         if !GalleryMetadataWriter.hasSidecarMetadata(in: dir) {
@@ -375,6 +381,8 @@ extension DownloadManager {
         label: String? = nil,
         restoreOriginalLabel: Bool = true
     ) async -> [Result<DownloadInfo, Error>] {
+        activeImports += 1
+        defer { activeImports -= 1 }
         let archives = await Task.detached { Self.collectArchiveFiles(in: root) }.value
         var results: [Result<DownloadInfo, Error>] = []
         for file in archives {
@@ -402,6 +410,8 @@ extension DownloadManager {
         move: Bool = false,
         restoreOriginalLabel: Bool = true
     ) async throws -> DownloadInfo {
+        activeImports += 1
+        defer { activeImports -= 1 }
         guard ImageFiles.isDirectory(url) else { throw SpiderImportError.notADirectory }
         let detected = await Task.detached { Self.detectEhDirectory(in: url) }.value
         if let (dir, info, sidecar, comic) = detected {
@@ -425,6 +435,8 @@ extension DownloadManager {
         move: Bool = false,
         restoreOriginalLabel: Bool = true
     ) async -> [Result<DownloadInfo, Error>] {
+        activeImports += 1
+        defer { activeImports -= 1 }
         let children = ((try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [])
             .filter { ImageFiles.isDirectory($0) }
             .sorted { NaturalComparator.compare($0.lastPathComponent, $1.lastPathComponent) < 0 }
@@ -496,6 +508,85 @@ extension DownloadManager {
         return name
     }
 
+    /// .db 和 Wi-Fi 的下载记录可能先于图片到达。仅在目录身份和页码都吻合时标记完成。
+    @discardableResult
+    public func reconcileDownloadFiles(_ gids: Set<Int64>) async -> Int {
+        guard !gids.isEmpty, let root = location.root else { return 0 }
+        let records = gids.compactMap { infos[$0] }.filter {
+            $0.archiveUri == nil && ($0.state == DownloadInfo.stateNone || $0.state == DownloadInfo.stateFinish)
+        }
+        guard !records.isEmpty else { return 0 }
+        activeImports += 1
+        defer { activeImports -= 1 }
+        let db = database
+        let checked = await Task.detached {
+            var result: [(DownloadInfo, Int, Int, String?)] = []
+            // 备份可能没有目录映射，或只记录了旧目录名。一次枚举，避免逐条扫描整个根目录。
+            let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+            guard let mappings = try? db.allDownloadDirnames(),
+                  let entries = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(keys))
+            else { return result }
+            var stored: [Int64: String] = [:]
+            for entry in mappings { stored[entry.gid] = entry.dirname }
+            var directories: [String: URL] = [:]
+            var byGid: [Int64: [String]] = [:]
+            for url in entries {
+                guard let values = try? url.resourceValues(forKeys: keys),
+                      values.isDirectory == true, values.isSymbolicLink != true else { continue }
+                let name = url.lastPathComponent
+                directories[name] = url
+                if let dash = name.firstIndex(of: "-"), let gid = Int64(name[..<dash]) {
+                    byGid[gid, default: []].append(name)
+                }
+            }
+            for row in records {
+                let mapped = stored[row.gid].flatMap { directories[$0] }
+                let names = byGid[row.gid] ?? []
+                // 多个同编号目录时不猜测。只有身份一致才补写映射。
+                let candidate = mapped ?? (names.count == 1 ? directories[names[0]] : nil)
+                guard let dir = candidate, dir.lastPathComponent == SpiderNaming.sanitizeFilename(dir.lastPathComponent),
+                      let (_, si, _, _) = Self.detectEhDirectory(in: dir, recurseSingleChild: false),
+                      si.gid == row.gid, si.token == row.token, si.pages > 0,
+                      let count = try? Self.downloadedPages(in: dir, total: si.pages) else {
+                    if row.state == DownloadInfo.stateFinish { result.append((row, 0, 0, nil)) }
+                    continue
+                }
+                result.append((row, si.pages, count, mapped == nil ? dir.lastPathComponent : nil))
+            }
+            return result
+        }.value
+        var restored = 0
+        for (row, pages, finished, dirname) in checked {
+            guard location.root == root, infos[row.gid] == row else { continue }
+            var info = row
+            let complete = pages > 0 && pages == finished
+            info.state = complete ? DownloadInfo.stateFinish : DownloadInfo.stateNone
+            info.total = pages
+            info.finished = finished
+            info.downloaded = finished
+            info.legacy = pages - finished
+            guard (try? applyDirectoryCheck(info, dirname: dirname)) != nil else { continue }
+            if complete, row.state != DownloadInfo.stateFinish { restored += 1 }
+        }
+        return restored
+    }
+
+    /// 导入和恢复使用相同的页码校验。排除空文件、符号链接、重复扩展名和越界页。
+    public nonisolated static func downloadedPages(in dir: URL, total: Int) throws -> Int {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys))
+        var indices = Set<Int>()
+        for file in files {
+            guard let index = SpiderNaming.imageIndex(fromFilename: file.lastPathComponent),
+                  total <= 0 || index < total else { continue }
+            let values = try file.resourceValues(forKeys: keys)
+            if values.isRegularFile == true, values.isSymbolicLink != true, (values.fileSize ?? 0) > 0 {
+                indices.insert(index)
+            }
+        }
+        return indices.count
+    }
+
     private func importAndroidDownloadDirectory(
         _ source: URL,
         spiderInfo: SpiderInfo,
@@ -506,9 +597,9 @@ extension DownloadManager {
         restoreOriginalLabel: Bool
     ) async throws -> DownloadInfo {
         let gid = spiderInfo.gid
-        if infos[gid] != nil { throw SpiderImportError.alreadyImported }
         guard let root = location.root else { throw SpiderImportError.downloadLocationUnavailable }
         let token = spiderInfo.token ?? sidecar?.token ?? ""
+        try checkImportIdentity(gid: gid, token: token)
         let sourceName = source.lastPathComponent
         let title = sidecar?.title ?? comicInfo?.title ?? Self.title(fromDirname: sourceName, gid: gid)
         let dirname = sourceName.hasPrefix(SpiderNaming.downloadDirnamePrefix(gid: gid))
@@ -529,27 +620,23 @@ extension DownloadManager {
                     throw SpiderImportError.copyFailed(SpiderMessages.readable(error))
                 }
             }
-            let names = (try? fm.contentsOfDirectory(atPath: dst.path)) ?? []
-            let indices = Set(names.compactMap { SpiderNaming.imageIndex(fromFilename: $0) })
+            let matchedCount = try Self.downloadedPages(in: dst, total: spiderInfo.pages)
             let ts = (sidecar?.downloadTime ?? 0) > 0
                 ? sidecar!.downloadTime
                 : SpiderNaming.galleryDirectoryTimestamp(dst, fallbackTime: fallbackTime, fileManager: fm)
-            let matchedCount = spiderInfo.pages > 0 ? indices.filter { $0 < spiderInfo.pages }.count : indices.count
             return (dst, matchedCount, ts)
         }.value
 
-        try? database.putDownloadDirname(gid: gid, dirname: dirname)
-        let totalPages = spiderInfo.pages > 0 ? spiderInfo.pages : max(imageCount, 0)
-        var savedSpider = spiderInfo
-        if savedSpider.pages <= 0, totalPages > 0 { savedSpider.pages = totalPages }
-        if savedSpider.pages > 0 {
-            spiderInfoCache?.write(savedSpider)
+        // 总页数未知时，现有文件数不能证明已经下完。
+        let totalPages = max(0, spiderInfo.pages)
+        if totalPages > 0 {
+            spiderInfoCache?.write(spiderInfo)
             let siURL = dst.appendingPathComponent(SpiderNaming.spiderInfoFilename)
             if !FileManager.default.fileExists(atPath: siURL.path) {
-                try? savedSpider.write(to: siURL)
+                try? spiderInfo.write(to: siURL)
             }
         }
-        let complete = totalPages > 0 && imageCount >= totalPages
+        let complete = totalPages > 0 && imageCount == totalPages
         let resolvedLabel = Self.resolveImportLabel(explicit: label, metadataLabel: sidecar?.downloadLabel,
                                                     restoreOriginal: restoreOriginalLabel)
         var info = DownloadInfo(
@@ -570,8 +657,7 @@ extension DownloadManager {
         info.total = totalPages
         info.finished = imageCount
         info.downloaded = imageCount
-        if let resolvedLabel { addLabel(resolvedLabel) }
-        addDownload([info])
+        try registerDirectory(info, dirname: dirname)
         saveImportedTags(gid: gid, sidecar: sidecar, comicInfo: comicInfo)
         return infos[gid] ?? info
     }
@@ -661,6 +747,8 @@ extension DownloadManager {
     public func importDownloadedArchive(zip: URL, galleryInfo: GalleryInfo, tempDirectory: URL,
                                         label: String = DownloadManager.defaultArchiverLabel,
                                         deleteZip: Bool = true) async throws -> DownloadInfo {
+        activeImports += 1
+        defer { activeImports -= 1 }
         guard ImageFiles.isFile(zip) else { throw SpiderImportError.invalidArchive("文件不存在") }
         guard let dir = location.galleryDownloadDir(for: galleryInfo) else {
             throw SpiderImportError.downloadLocationUnavailable

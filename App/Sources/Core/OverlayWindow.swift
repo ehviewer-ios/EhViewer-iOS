@@ -5,22 +5,23 @@ import UIKit
 /// 它位于所有 sheet / fullScreenCover 之上（windowLevel = alert + 1），因此：
 /// - 阅读器等全屏页面也会被锁屏与隐私遮罩覆盖（多任务切换器快照不泄露内容）；
 /// - 在 sheet 中触发的轻提示也能看到。
-/// 没有锁屏/遮罩时窗口不接收触摸（isUserInteractionEnabled = false），触摸直接落到下层主窗口。
+/// 触摸透传规则：锁屏/遮罩激活时拦截整屏触摸；仅展示轻提示时只拦截提示卡片区域（支持上滑快速清除），
+/// 屏幕其余区域与无提示时均直接透传到下层主窗口。
 @MainActor
 final class OverlayWindowController {
-    private static var windows: [ObjectIdentifier: UIWindow] = [:]
+    private static var windows: [ObjectIdentifier: OverlayWindow] = [:]
     private static var disconnectObservers: [ObjectIdentifier: NSObjectProtocol] = [:]
 
     static func install(in scene: UIWindowScene, model: AppModel) {
         let key = ObjectIdentifier(scene)
         guard windows[key] == nil else { return }
-        let window = UIWindow(windowScene: scene)
+        let window = OverlayWindow(windowScene: scene)
         window.windowLevel = .alert + 1
         window.backgroundColor = .clear
         window.isUserInteractionEnabled = false
         let activity = SceneActivity(scene: scene)
-        let root = OverlayRoot(model: model, lock: model.lock, toast: model.toast, activity: activity) { [weak window] interactive in
-            window?.isUserInteractionEnabled = interactive
+        let root = OverlayRoot(model: model, lock: model.lock, toast: model.toast, activity: activity) { [weak window] interaction in
+            window?.apply(interaction)
         }
         let host = UIHostingController(rootView: root)
         host.view.backgroundColor = .clear
@@ -37,6 +38,32 @@ final class OverlayWindowController {
                 }
             }
         }
+    }
+}
+
+private struct OverlayInteraction: Equatable {
+    var blocksAllTouches: Bool
+    var passthroughHitRect: CGRect
+}
+
+private final class OverlayWindow: UIWindow {
+    private var blocksAllTouches = false
+    private var passthroughHitRect: CGRect = .zero
+
+    func apply(_ interaction: OverlayInteraction) {
+        blocksAllTouches = interaction.blocksAllTouches
+        passthroughHitRect = interaction.passthroughHitRect
+        isUserInteractionEnabled = interaction.blocksAllTouches || !interaction.passthroughHitRect.isEmpty
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if blocksAllTouches {
+            return super.hitTest(point, with: event)
+        }
+        guard !passthroughHitRect.isEmpty, passthroughHitRect.contains(point) else {
+            return nil
+        }
+        return super.hitTest(point, with: event)
     }
 }
 
@@ -89,19 +116,39 @@ final class SceneActivity {
     }
 }
 
+private struct ToastHitFrame: Equatable {
+    var id: UUID
+    var rect: CGRect
+}
+
 private struct OverlayRoot: View {
     let model: AppModel
     let lock: AppLockModel
     let toast: ToastCenter
     let activity: SceneActivity
-    let setInteractive: (Bool) -> Void
+    let updateInteraction: (OverlayInteraction) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var returningFromBackground = false
+    @State private var toastHitFrame: ToastHitFrame?
 
     private var lockEnabled: Bool { model.setting(\.enableFingerprint) }
     private var shieldEnabled: Bool { model.setting(\.enabledSecurity) || lockEnabled }
     private var shieldVisible: Bool { shieldEnabled && activity.phase != .active }
-    private var interactive: Bool { lock.isLocked || shieldVisible }
+    private var blocksAllTouches: Bool { lock.isLocked || shieldVisible }
+
+    private var activeToastRect: CGRect {
+        guard !blocksAllTouches,
+              let currentID = toast.current?.id,
+              let frame = toastHitFrame,
+              frame.id == currentID else {
+            return .zero
+        }
+        return frame.rect
+    }
+
+    private var interaction: OverlayInteraction {
+        OverlayInteraction(blocksAllTouches: blocksAllTouches, passthroughHitRect: activeToastRect)
+    }
 
     var body: some View {
         ZStack {
@@ -114,12 +161,21 @@ private struct OverlayRoot: View {
             }
             // 未解锁时不展示 Toast，避免在锁屏顶部泄露后台下载画廊标题
             if !lock.isLocked {
-                ToastView(center: toast)
+                ToastView(center: toast) { id, rect in
+                    guard toast.current?.id == id else { return }
+                    let next = ToastHitFrame(id: id, rect: rect)
+                    if toastHitFrame != next {
+                        toastHitFrame = next
+                    }
+                }
             }
         }
         .preferredColorScheme(model.preferredColorScheme)
         .animation(reduceMotion || shieldVisible ? nil : .easeInOut(duration: 0.2), value: lock.isLocked)
-        .onChange(of: interactive, initial: true) { _, v in setInteractive(v) }
+        .onChange(of: interaction, initial: true) { _, v in updateInteraction(v) }
+        .onChange(of: toast.current?.id) { _, id in
+            if id == nil { toastHitFrame = nil }
+        }
         .onAppear { lock.isEnabled = lockEnabled }
         .onChange(of: lockEnabled) { _, v in lock.isEnabled = v }
         .onChange(of: lock.isLocked) { _, locked in

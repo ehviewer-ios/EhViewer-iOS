@@ -1,10 +1,12 @@
 import SwiftUI
 import EhStorage
+import EhSpider
 
 /// 下载设置。对应 Android `DownloadFragment` / `download_settings.xml`
 struct DownloadSettingsView: View {
     @Environment(AppModel.self) private var model
-    @State private var confirmRedundancy = false
+    @State private var showRedundancy = false
+    @State private var redundant: [RedundantDownload] = []
     @State private var confirmInvalid = false
     @State private var maintenanceRunning: String?
     @State private var isMigratingStorage = false
@@ -153,11 +155,10 @@ struct DownloadSettingsView: View {
                 }
             }
             do {
-                let res = try await model.setDownloadFilesHidden(hidden)
+                _ = try await model.setDownloadFilesHidden(hidden)
                 Haptics.success()
                 let base = hidden ? "已隐藏下载内容" : "下载内容已在“文件”App 中可见"
-                let extra = res.skippedConflicts > 0 ? "（\(res.skippedConflicts) 个同名项保留原位）" : ""
-                model.toast.show(base + extra, systemImage: hidden ? "lock.shield" : "folder")
+                model.toast.show(base, systemImage: hidden ? "lock.shield" : "folder")
             } catch {
                 model.toast.error(error)
             }
@@ -222,21 +223,55 @@ struct DownloadSettingsView: View {
             .disabled(maintenanceRunning != nil || isMigratingStorage || model.downloads.order.isEmpty)
             Button("恢复下载项") { run("恢复下载项") { await restore() } }
                 .disabled(maintenanceRunning != nil || isMigratingStorage)
-            Button("清理冗余文件") { confirmRedundancy = true }
-                .disabled(maintenanceRunning != nil || isMigratingStorage)
-                .confirmationDialog("清理冗余文件？", isPresented: $confirmRedundancy,
-                                    titleVisibility: .visible) {
-                    Button("清理", role: .destructive) {
-                        run("清理冗余文件") {
-                            let n = await model.cleanRedundantDownloads()
-                            return "已清理 \(n) 个文件夹"
+            Button("清理冗余文件") {
+                maintenanceRunning = "扫描冗余文件"
+                Task {
+                    defer { maintenanceRunning = nil }
+                    do {
+                        redundant = try await model.redundantDownloads()
+                        if redundant.isEmpty { model.toast.show("没有可安全清理的画廊目录", systemImage: "folder") }
+                        else { showRedundancy = true }
+                    } catch { model.toast.error(error) }
+                }
+            }
+            .disabled(maintenanceRunning != nil || isMigratingStorage || model.startupError != nil)
+            .sheet(isPresented: $showRedundancy) {
+                NavigationStack {
+                    List {
+                        Section {
+                            ForEach(redundant) { item in
+                                VStack(alignment: .leading) {
+                                    Text(item.id.lastPathComponent)
+                                    Text(SettingsFormat.bytes(item.bytes)).font(.footnote).foregroundStyle(.secondary)
+                                }
+                            }
+                        } header: {
+                            Text("共 \(redundant.count) 个目录，\(SettingsFormat.bytes(redundant.reduce(0) { $0 + $1.bytes }))")
+                        } footer: {
+                            Text("这些画廊未在下载列表中。若要保留，请取消并使用“恢复下载项”。删除后无法撤销。")
+                        }
+                        Button("删除以上目录", role: .destructive) {
+                            showRedundancy = false
+                            maintenanceRunning = "清理冗余文件"
+                            Task {
+                                defer { maintenanceRunning = nil }
+                                do {
+                                    let n = try await model.cleanRedundantDownloads(redundant)
+                                    model.toast.show("已清理 \(n) 个目录", systemImage: "checkmark.circle")
+                                } catch { model.toast.error(error) }
+                            }
                         }
                     }
-                } message: {
-                    Text("将删除下载目录中不属于任何下载项的文件夹。")
+                    .navigationTitle("确认清理")
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("取消") { showRedundancy = false }
+                        }
+                    }
                 }
+            }
             Button("清理无效下载") { confirmInvalid = true }
-                .disabled(maintenanceRunning != nil || isMigratingStorage)
+                .disabled(maintenanceRunning != nil || isMigratingStorage || model.startupError != nil)
                 .confirmationDialog("清理无效下载？", isPresented: $confirmInvalid,
                                     titleVisibility: .visible) {
                     Button("清理", role: .destructive) {
@@ -254,7 +289,7 @@ struct DownloadSettingsView: View {
         } header: {
             Text("维护")
         } footer: {
-            Text("更新画廊元数据：为已有下载补齐标签（不消耗图片额度）并写入 ComicInfo.xml 与 eh-metadata.json（含中文标签）。\n恢复下载项：扫描下载目录，把不在列表中的画廊重新加入。\n清理冗余文件：删除下载目录中不属于任何下载项的文件夹。\n清理无效下载：删除空的下载文件夹；已下载图片数与画廊页数不符的，删除已下载的图片并重置为未下载。")
+            Text("更新画廊元数据：为已有下载补齐标签（不消耗图片额度）并写入 ComicInfo.xml 与 eh-metadata.json（含中文标签）。\n恢复下载项：扫描下载目录，把不在列表中的画廊重新加入。\n清理冗余文件：核对未入库的画廊目录，确认后删除。含未知文件的目录会保留。\n清理无效下载：删除空的下载文件夹；已下载图片数与画廊页数不符的，删除已下载的图片并重置为未下载。")
         }
     }
 

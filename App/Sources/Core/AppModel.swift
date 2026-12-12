@@ -40,6 +40,7 @@ final class AppModel {
     var avatarURL: String?
     /// 数据库或设置启动失败时的致命错误
     private(set) var startupError: String?
+    private(set) var isMigratingDownloads = false
     /// 当前要展示的阅读器
     var readerRequest: ReaderRequest?
     /// 锁屏状态下收到的外部链接，解锁后处理
@@ -143,7 +144,7 @@ final class AppModel {
         loaderRegistry = registry
         let manager = DownloadManager(database: db, registry: registry, location: spiderEnv.location,
                                       spiderInfoCache: spiderEnv.spiderInfoCache,
-                                      downloadOrderAsc: settings.downloadOrderAsc)
+                                      downloadOrderAsc: settings.downloadOrderAsc, restorePending: true)
         downloads = manager
         let tagIndex = DownloadTagIndex(database: db)
         downloadTags = tagIndex
@@ -223,12 +224,22 @@ final class AppModel {
     @discardableResult
     func setDownloadFilesHidden(_ hidden: Bool) async throws -> DownloadStorageMigrator.MigrationResult {
         guard settings.hideDownloadFiles != hidden else { return DownloadStorageMigrator.MigrationResult() }
-        downloads.stopAllDownload()
+        guard startupError == nil else { throw DownloadStorageMigrator.MigrationError.unavailable }
+        guard !isMigratingDownloads else { throw DownloadStorageMigrator.MigrationError.busy }
+        isMigratingDownloads = true
+        defer { isMigratingDownloads = false }
+        let archiveBusy = await archiver.hasRunningTasks
+        guard !archiveBusy, !downloads.hasActiveDownloads, !downloads.isImporting else {
+            throw DownloadStorageMigrator.MigrationError.busy
+        }
         let dirs = directories
         let db = database
         let result = try await Task.detached(priority: .userInitiated) {
             try DownloadStorageMigrator.migrate(directories: dirs, database: db, toHidden: hidden)
         }.value
+        guard result.skippedConflicts == 0 else {
+            throw DownloadStorageMigrator.MigrationError.conflicts(result.skippedConflicts)
+        }
         settings.hideDownloadFiles = hidden
         if hidden { settings.hideStorageBannerDismissed = true }
         downloads.location.root = directories.downloadDir(hidden: hidden)

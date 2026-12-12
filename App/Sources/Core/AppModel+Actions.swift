@@ -41,7 +41,7 @@ struct ReaderRequest: Identifiable, Hashable {
         /// 本地目录（导入的文件夹）
         case directory(URL, title: String)
         /// zip 归档
-        case archive(URL, title: String)
+        case archive(URL, title: String, gid: Int64? = nil)
     }
 
     let id = UUID()
@@ -67,6 +67,10 @@ extension AppModel {
 
     /// 开始下载画廊。label 为 nil 时：若设置了默认标签则用它，否则沿用最近使用的标签（若仍存在）
     func startDownload(_ info: GalleryInfo, label: String? = nil) {
+        guard !isMigratingDownloads else {
+            toast.showError("正在迁移下载，请稍后重试")
+            return
+        }
         let resolved: String?
         if let label {
             resolved = label
@@ -97,6 +101,10 @@ extension AppModel {
 
     /// 下载归档 zip（获取下载链接后调用），完成后自动解压并登记为已下载
     func startArchiveDownload(_ info: GalleryInfo, url: String) {
+        guard !isMigratingDownloads else {
+            toast.showError("正在迁移下载，请稍后重试")
+            return
+        }
         Task {
             DownloadNotifier.shared.requestAuthorizationIfNeeded()
             DownloadNotifier.shared.archiveDidStart(gid: info.gid)

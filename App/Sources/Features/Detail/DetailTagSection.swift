@@ -89,6 +89,7 @@ struct DetailTagSection: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(model.displayNamespace(group))：\(shown)")
+        .accessibilityIdentifier("gallery-tag")
         .accessibilityHint("显示操作")
     }
 

@@ -109,6 +109,11 @@ enum BackgroundDownloads {
         return false
     }
 
+    /// 归档解压时仍需后台时间，手动暂停的归档无需继续运行。
+    private static func hasActiveArchives(_ model: AppModel) async -> Bool {
+        await model.archiver.hasRunningTasks || !status.importingArchiveGids.isEmpty
+    }
+
     /// 刷新后台运行状态标记（供设置切换或空闲时同步）
     static func refreshStatusState(hasActive: Bool) {
         guard hasActive else {
@@ -139,9 +144,8 @@ enum BackgroundDownloads {
             _ = model.downloads.hasActiveDownloads
         } onChange: {
             Task { @MainActor in
-                let hasGallery = model.downloads.hasActiveDownloads
-                let hasArchives = !(await model.archiver.activeGids).isEmpty
-                let hasActive = hasGallery || hasArchives
+                let hasArchives = await hasActiveArchives(model)
+                let hasActive = model.downloads.hasActiveDownloads || hasArchives
                 if hasActive {
                     refreshStatusState(hasActive: true)
                     if UIApplication.shared.applicationState == .active {
@@ -208,20 +212,20 @@ enum BackgroundDownloads {
         guard let model else { return }
         guard isContinuedEnabled else {
             Task { @MainActor in
-                let hasArchives = !(await model.archiver.activeGids).isEmpty
+                let hasArchives = await hasActiveArchives(model)
                 refreshStatusState(hasActive: model.downloads.hasActiveDownloads || hasArchives)
             }
             return
         }
         if #available(iOS 26, *) {
             Task { @MainActor in
-                let hasArchives = !(await model.archiver.activeGids).isEmpty
+                let hasArchives = await hasActiveArchives(model)
                 ContinuedDownloadSession.submitIfNeeded(model: model, hasArchives: hasArchives, reason: reason)
                 refreshStatusState(hasActive: model.downloads.hasActiveDownloads || hasArchives)
             }
         } else {
             Task { @MainActor in
-                let hasArchives = !(await model.archiver.activeGids).isEmpty
+                let hasArchives = await hasActiveArchives(model)
                 refreshStatusState(hasActive: model.downloads.hasActiveDownloads || hasArchives)
             }
         }
@@ -240,7 +244,7 @@ enum BackgroundDownloads {
         }
         if let model {
             Task { @MainActor in
-                let hasArchives = !(await model.archiver.activeGids).isEmpty
+                let hasArchives = await hasActiveArchives(model)
                 refreshStatusState(hasActive: model.downloads.hasActiveDownloads || hasArchives)
             }
         }
@@ -252,7 +256,7 @@ enum BackgroundDownloads {
         guard let model else { return }
         let needsGalleryTime = model.downloads.enterBackground()
         Task { @MainActor in
-            let needsArchiveTime = !(await model.archiver.activeGids).isEmpty
+            let needsArchiveTime = await hasActiveArchives(model)
             let needsTime = needsGalleryTime || needsArchiveTime
             log("进入后台：\(needsTime ? "有下载" : "无下载")\(isContinuedRunning ? "，持续处理任务运行中" : "")")
             guard needsTime, backgroundTask == .invalid, !isContinuedRunning else { return }
@@ -314,7 +318,9 @@ enum BackgroundDownloads {
         // 以“前台”语义恢复队列，期间每隔几秒检查是否下载完
         downloads.enterForeground()
         let watcher = Task { @MainActor in
-            while !Task.isCancelled, downloads.hasActiveDownloads {
+            while !Task.isCancelled {
+                let running = await hasActiveArchives(model)
+                if !downloads.hasActiveDownloads && !running { break }
                 try? await Task.sleep(for: .seconds(5))
             }
             if !Task.isCancelled {
@@ -324,10 +330,12 @@ enum BackgroundDownloads {
         }
         task.expirationHandler = {
             Task { @MainActor in
+                guard !completed else { return }
                 watcher.cancel()
                 log("后台处理任务到期")
                 downloads.backgroundTimeWillExpire()
-                if downloads.hasActiveDownloads || !downloads.waitList.isEmpty { schedule() }
+                let running = await hasActiveArchives(model)
+                if downloads.hasActiveDownloads || running { schedule() }
                 finishOnce(success: false)
             }
         }
@@ -453,7 +461,8 @@ final class ContinuedDownloadSession {
         let dm = model.downloads
         let active = [dm.currentGid].compactMap { $0 } + dm.waitList
         for gid in active where gidSet.insert(gid).inserted { gids.append(gid) }
-        let activeArchives = (await model.archiver.activeGids).sorted()
+        let registered = await model.archiver.activeGids
+        let activeArchives = Set(registered).union(BackgroundDownloads.status.importingArchiveGids).sorted()
         for gid in activeArchives where archiveSet.insert(gid).inserted { archives.append(gid) }
 
         let activeSet = Set(active)
@@ -545,7 +554,7 @@ final class ContinuedDownloadSession {
         lastTotalItems = totalItems
         lastCompletedItems = completedItems
         lastFailedItems = failedItems
-        lastActiveArchiveCount = activeArchives.count
+        lastActiveArchiveCount = archiveProgresses.filter { $0.importing || $0.progress?.paused != true }.count
         hasTicked = true
 
         // 同步到全局可观察状态，供应用内“下载”页总览卡复用
@@ -573,7 +582,7 @@ final class ContinuedDownloadSession {
             lastBackgroundLog = Date()
             BackgroundDownloads.log("后台下载中：\(title) | \(subtitle)，总进度 \(clampedDone * 100 / safeTotal)%")
         }
-        return dm.hasActiveDownloads || !activeArchives.isEmpty
+        return dm.hasActiveDownloads || lastActiveArchiveCount > 0 || !st.importingArchiveGids.isEmpty
     }
 
     /// 首次提交任务时的初始文案

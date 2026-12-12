@@ -71,6 +71,7 @@ struct DownloadsTab: View {
                                      tagSuggestions = []
                                  })
                 .environment(\.editMode, $editMode)
+                .disabled(model.isMigratingDownloads)
                 .confirmationDialog(deleteTitle, isPresented: deleteDialogBinding, titleVisibility: .visible) {
                     if model.setting(\.removeImageFiles) {
                         Button("删除下载及文件", role: .destructive) { performDelete(deleteFiles: true) }
@@ -803,7 +804,7 @@ struct DownloadsTab: View {
         commitActiveSearchIfNeeded()
         let title = model.title(of: info.galleryInfo)
         if DownloadManager.isLocalArchive(info), let url = DownloadDisplay.resolvedArchiveURL(info, model: model) {
-            model.openReader(ReaderRequest(source: .archive(url, title: title)))
+            model.openReader(ReaderRequest(source: .archive(url, title: title, gid: info.gid)))
         } else if DownloadManager.isLocalAlbum(info) {
             if let dir = downloads.downloadDirectory(for: info.gid) {
                 model.openReader(ReaderRequest(source: .directory(dir, title: title)))

@@ -99,7 +99,7 @@ final class ReaderViewModel {
         self.request = request
         switch request.source {
         case let .gallery(info): title = info.title ?? info.titleJpn ?? "\(info.gid)"
-        case let .directory(_, title), let .archive(_, title): self.title = title
+        case let .directory(_, title), let .archive(_, title, _): self.title = title
         }
     }
 
@@ -157,9 +157,9 @@ final class ReaderViewModel {
             let s = LocalDirectorySource(directory: url)
             stream = s.events
             src = s
-        case let .archive(url, _):
+        case let .archive(url, _, gid):
             if url.startAccessingSecurityScopedResource() { securityScopedURL = url }
-            let s = ArchiveSource(archiveURL: url)
+            let s = ArchiveSource(archiveURL: url, startPageStore: model.downloads.spiderInfoCache, gid: gid)
             stream = s.events
             src = s
         }

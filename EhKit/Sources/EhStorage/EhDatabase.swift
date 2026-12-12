@@ -60,10 +60,11 @@ public final class EhDatabase: @unchecked Sendable {
     // MARK: - Downloads（DOWNLOADS）
 
     /// 对应 `getAllDownloadInfo`：按 TIME 降序；WAIT / DOWNLOAD 状态修正为 NONE（仅内存）
-    public func allDownloadInfo() throws -> [DownloadInfo] {
+    public func allDownloadInfo(preservingPending: Bool = false) throws -> [DownloadInfo] {
         var list = try dbQueue.read { db in
             try DownloadInfo.order(Column(Col.time).desc).fetchAll(db)
         }
+        if preservingPending { return list }
         for i in list.indices where list[i].state == DownloadInfo.stateWait || list[i].state == DownloadInfo.stateDownload {
             list[i].state = DownloadInfo.stateNone
         }
@@ -96,11 +97,29 @@ public final class EhDatabase: @unchecked Sendable {
         try dbQueue.write { db in try info.save(db) }
     }
 
+    /// 导入和恢复时一起提交下载项与目录映射，避免列表已更新却找不到文件。
+    public func saveDownload(_ info: DownloadInfo, dirname: String) throws {
+        try dbQueue.write { db in
+            try info.save(db)
+            try DownloadDirname(gid: info.gid, dirname: dirname).save(db)
+        }
+    }
+
     public func removeDownloadInfo(gid: Int64) throws {
         _ = try dbQueue.write { db in try DownloadInfo.deleteOne(db, key: gid) }
     }
 
     // MARK: - Download dirname（DOWNLOAD_DIRNAME）
+
+    /// 保护仍由下载项引用的目录，包含目录名与 gid 前缀不一致的旧记录。
+    public func referencedDownloadDirectories() throws -> Set<String> {
+        try dbQueue.read { db in
+            try Set(String.fetchAll(db, sql: """
+                SELECT d.DIRNAME FROM DOWNLOAD_DIRNAME d JOIN DOWNLOADS i ON i.GID = d.GID
+                WHERE d.DIRNAME IS NOT NULL
+                """))
+        }
+    }
 
     public func downloadDirname(gid: Int64) throws -> String? {
         try dbQueue.read { db in try DownloadDirname.fetchOne(db, key: gid)?.dirname }

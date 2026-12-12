@@ -47,6 +47,9 @@ enum DownloadImporter {
     }
 
     static func run(_ kind: DownloadImportKind, urls: [URL], label: String?, model: AppModel) async -> Summary {
+        guard !model.isMigratingDownloads else {
+            return Summary(failures: ["正在迁移下载，请稍后再导入"])
+        }
         var summary = Summary()
         let manager = model.downloads
         let restoreOriginalLabel = (label == nil)

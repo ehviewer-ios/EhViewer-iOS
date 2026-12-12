@@ -209,7 +209,8 @@ The app's interface is in Chinese; the menu names below are given in Chinese wit
   - Downloads: copy the Android download folder to the iPhone's Files app, then use 下载 → 导入 → 导入 Android 下载目录 (Downloads → Import → Import Android download folder).
   - Data: import a data file exported by the Android app in 我的 → 设置 → 高级 → 导入数据 (Me → Settings → Advanced → Import data). This covers the download list, history, quick searches, local favorites, filters and more.
   - Settings: use 我的 → 设置 → 高级 → 导入 Android 设置 (Me → Settings → Advanced → Import Android settings), and pick `com.xjs.ehviewer_preferences.xml` from the Android app's `shared_prefs` folder.
-- **Downloaded files** are visible in the Files app under On My iPhone → EhViewer → download.
+- **Download location**　New installations store downloads and imported archives privately and exclude them from iCloud Backup. Previously visible downloads stay visible after an upgrade. Toggle 在“文件”中隐藏下载 under 我的 → 设置 → 下载 (Me → Settings → Downloads). When off, Files shows `download` and `archive` under On My iPhone → EhViewer. A name conflict stops the entire migration. Back up and check both copies first.
+- **Recovery and cleanup**　Import the database and the Android download folder in either order. If the files are already in the download folder, run 恢复下载项 (Restore download items) first. Review the list of verified unlisted gallery folders before confirming cleanup.
 
 ## FAQ
 
@@ -242,7 +243,7 @@ Free accounts can register at most 10 bundle IDs every 7 days. Wait a few days, 
 
 - No, as long as the bundle ID and the team stay the same: installing over the old version keeps your data.
 - Yes, if you delete the app, or change the bundle ID (which installs a separate app).
-- You can back up important data in 我的 → 设置 → 高级 → 导出数据 (Me → Settings → Advanced → Export data).
+- Back up your database under 我的 → 设置 → 高级 → 导出数据 (Me → Settings → Advanced → Export data). The `.db` contains records only. Save image folders and archives separately or export CBZ files from Downloads. Check the exported count and any skipped items before deleting the app.
 
 ## Differences from the Android app
 

@@ -37,7 +37,7 @@ final class BrowseUITests: XCTestCase {
         snap("1-submitted")
         XCTAssertTrue(quick.isHittable, "搜索后快速搜索按钮不可点")
         XCTAssertEqual(app.searchFields.firstMatch.value as? String, "chinese")
-        XCTAssertTrue(app.buttons["重置条件"].exists, "条件栏应显示重置")
+        XCTAssertTrue(app.buttons["重置"].exists, "条件栏应显示重置")
 
         // 修改后取消：列表与搜索框恢复为已提交的搜索
         tapSearchButton()
@@ -66,7 +66,7 @@ final class BrowseUITests: XCTestCase {
         cancelSearch()
         sleep(2)
         snap("1-cleared")
-        XCTAssertFalse(app.buttons["重置条件"].exists, "清除后应回到首页")
+        XCTAssertFalse(app.buttons["重置"].exists, "清除后应回到首页")
         XCTAssertNotEqual(app.searchFields.firstMatch.value as? String, "chinese")
         XCTAssertTrue(firstGallery.waitForExistence(timeout: 30))
     }
@@ -93,7 +93,7 @@ final class BrowseUITests: XCTestCase {
         XCTAssertTrue(firstGallery.waitForExistence(timeout: 30))
         snap("4-history-searched")
         XCTAssertEqual(app.searchFields.firstMatch.value as? String, "chinese")
-        XCTAssertTrue(app.buttons["重置条件"].exists, "点历史后搜索没有生效")
+        XCTAssertTrue(app.buttons["重置"].exists, "点历史后搜索没有生效")
     }
 
     // MARK: 标签建议只填入搜索框，不提交
@@ -123,7 +123,7 @@ final class BrowseUITests: XCTestCase {
         XCTAssertTrue(firstGallery.waitForExistence(timeout: 30))
         firstGallery.tap()
         XCTAssertTrue(element("gallery-detail").waitForExistence(timeout: 10))
-        let tag = app.buttons.matching(NSPredicate(format: "label CONTAINS '：'")).firstMatch
+        let tag = app.buttons.matching(identifier: "gallery-tag").firstMatch
         XCTAssertTrue(tag.waitForExistence(timeout: 30))
         snap("2-detail")
         tag.tap()
@@ -132,12 +132,16 @@ final class BrowseUITests: XCTestCase {
         searchTag.tap()
 
         XCTAssertTrue(firstGallery.waitForExistence(timeout: 30))
+        // 从详情压入的列表可能默认收起搜索栏，先通过导航栏打开并核对已提交的标签。
+        tapSearchButton()
         let search = app.searchFields.firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 10))
         let tagQuery = search.value as? String ?? ""
         snap("2-tag-list")
         XCTAssertTrue(tagQuery.contains(":"), "搜索框应为标签搜索语法：\(tagQuery)")
 
+        cancelSearch()
+        XCTAssertTrue(firstGallery.waitForExistence(timeout: 10))
         // 打开结果：详情页不能被列表盖住
         firstGallery.tap()
         XCTAssertTrue(element("gallery-detail").waitForExistence(timeout: 10))
@@ -158,7 +162,7 @@ final class BrowseUITests: XCTestCase {
         XCTAssertTrue(firstGallery.waitForExistence(timeout: 30))
         snap("2-refined")
         XCTAssertEqual(app.searchFields.firstMatch.value as? String, tagQuery + " -zzqqxx")
-        XCTAssertTrue(app.buttons["重置条件"].exists, "条件栏应显示重置")
+        XCTAssertTrue(app.buttons["重置"].exists, "条件栏应显示重置")
 
         firstGallery.tap()
         XCTAssertTrue(element("gallery-detail").waitForExistence(timeout: 10))
@@ -211,7 +215,7 @@ final class BrowseUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars.buttons["快速搜索"].waitForExistence(timeout: 10))
         XCTAssertTrue(firstGallery.waitForExistence(timeout: 30))
         snap("7-submitted")
-        XCTAssertTrue(app.buttons["重置条件"].isHittable, "新的搜索结果应从顶部开始")
+        XCTAssertTrue(app.buttons["重置"].isHittable, "新的搜索结果应从顶部开始")
         XCTAssertEqual(app.searchFields.firstMatch.value as? String, "chinese")
 
         // 翻到搜索结果很后面：搜索按钮打开的搜索栏显示当前搜索词
@@ -225,7 +229,7 @@ final class BrowseUITests: XCTestCase {
         cancelSearch()
         sleep(1)
         snap("7-results-cancelled")
-        let reset = app.buttons["重置条件"]
+        let reset = app.buttons["重置"]
         XCTAssertFalse(reset.exists && reset.isHittable, "取消后应留在原来的位置")
         XCTAssertTrue(app.navigationBars.buttons["快速搜索"].exists)
 
@@ -238,7 +242,7 @@ final class BrowseUITests: XCTestCase {
         XCTAssertTrue(firstGallery.waitForExistence(timeout: 30))
         snap("7-refined")
         XCTAssertEqual(app.searchFields.firstMatch.value as? String, "chinese -zzqqxx")
-        XCTAssertTrue(app.buttons["重置条件"].isHittable, "新的搜索结果应从顶部开始")
+        XCTAssertTrue(app.buttons["重置"].isHittable, "新的搜索结果应从顶部开始")
 
         // 收藏、下载、历史同样有搜索按钮
         for tab in ["收藏", "下载", "历史"] {
@@ -289,11 +293,11 @@ final class BrowseUITests: XCTestCase {
         sleep(1)
         snap("6-submitted")
         XCTAssertEqual(app.searchFields.firstMatch.value as? String, filled.trimmingCharacters(in: .whitespaces))
-        XCTAssertTrue(app.buttons["清除筛选"].exists)
+        XCTAssertTrue(app.buttons["清除搜索"].exists)
 
-        app.buttons["清除筛选"].tap()
+        app.buttons["清除搜索"].tap()
         sleep(1)
-        XCTAssertFalse(app.buttons["清除筛选"].exists)
+        XCTAssertFalse(app.buttons["清除搜索"].exists)
         XCTAssertNotEqual(app.searchFields.firstMatch.value as? String, filled.trimmingCharacters(in: .whitespaces))
     }
 

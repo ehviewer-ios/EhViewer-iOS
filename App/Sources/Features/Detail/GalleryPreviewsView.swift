@@ -92,7 +92,7 @@ struct GalleryPreviewsView: View {
                 Task {
                     if jumpByImagePage {
                         let target = await vm.jumpToImage(position: value - 1, model)
-                        scrollTarget = target ?? -1
+                        if let target { scrollTarget = target }
                     } else {
                         await vm.jump(to: value - 1, model)
                         scrollTarget = -1
@@ -165,12 +165,15 @@ final class GalleryPreviewsModel {
     private(set) var loadingPrevious = false
     private(set) var error: Error?
     @ObservationIgnored private var generation = 0
+    /// 跨跳页保留容量。末页可能只有一张，不能用它的数量估算。
+    private var previewsPerPage: Int?
 
     init(detail: GalleryDetail) {
         self.detail = detail
         totalPages = detail.previewPages
         isLarge = detail.previewSet?.isLarge ?? false
         if let set = detail.previewSet, !set.isEmpty {
+            previewsPerPage = set.items.count
             pages[0] = set.items
             lastPage = 0
         }
@@ -205,6 +208,7 @@ final class GalleryPreviewsModel {
             guard gen == generation else { return }
             if r.previewPages > 0 { totalPages = r.previewPages }
             isLarge = r.isLarge
+            rememberCapacity(page: page, items: r.items)
             pages[page] = r.items
             lastPage = page
             error = nil
@@ -225,6 +229,7 @@ final class GalleryPreviewsModel {
             guard gen == generation else { return }
             if r.previewPages > 0 { totalPages = r.previewPages }
             isLarge = r.isLarge
+            rememberCapacity(page: page, items: r.items)
             pages[page] = r.items
             firstPage = page
         } catch {
@@ -233,8 +238,17 @@ final class GalleryPreviewsModel {
         }
     }
 
+    private func rememberCapacity(page: Int, items: [GalleryPreview]) {
+        if page == 0, !items.isEmpty {
+            previewsPerPage = items.count
+        } else if page > 0, let start = items.first?.position, start > 0, start.isMultiple(of: page) {
+            previewsPerPage = start / page
+        }
+    }
+
     /// 跳到指定页（从 0 开始），使在途分页失效并丢弃旧范围
-    func jump(to page: Int, _ app: AppModel) async {
+    @discardableResult
+    func jump(to page: Int, _ app: AppModel) async -> Bool {
         generation += 1
         let gen = generation
         isLoading = true
@@ -242,47 +256,43 @@ final class GalleryPreviewsModel {
         defer { if gen == generation { isLoading = false } }
         do {
             let r = try await fetch(page, app)
-            guard gen == generation else { return }
+            guard gen == generation else { return false }
             if r.previewPages > 0 { totalPages = r.previewPages }
             isLarge = r.isLarge
+            rememberCapacity(page: page, items: r.items)
             pages = [page: r.items]
             firstPage = page
             lastPage = page
             error = nil
+            return true
         } catch {
-            guard gen == generation else { return }
+            guard gen == generation else { return false }
             if !GalleryDetailModel.isCancellation(error) { app.toast.error(error) }
+            return false
         }
     }
 
     /// 按画廊真实页码（从 0 开始）跳转并定位到对应缩略图；返回最终应滚动到的 position
     func jumpToImage(position: Int, _ app: AppModel) async -> Int? {
-        // 已加载列表中直接命中，无需额外请求
+        guard position >= 0 else { return nil }
+        // 新请求即使直接命中，也要使先前仍在等待响应的跳页失效。
         if items.contains(where: { $0.position == position }) {
+            generation += 1
+            isLoading = false
+            loadingPrevious = false
             return position
         }
-        let perPage: Int = {
-            if let c = pages[0]?.count, c > 0 { return c }
-            if let c = pages.values.first(where: { !$0.isEmpty })?.count, c > 0 { return c }
-            if totalPages > 0, detail.info.pages > 0 {
-                return max(1, (detail.info.pages + totalPages - 1) / totalPages)
-            }
-            return isLarge ? 20 : 40
-        }()
-        let maxPage = max(totalPages - 1, 0)
-        var targetPage = min(max(position / perPage, 0), maxPage)
-        await jump(to: targetPage, app)
-        if items.contains(where: { $0.position == position }) { return position }
-        // 若服务器每页数量与估算略有偏差，向邻近一页修正一次
-        if let firstPos = items.first?.position, position < firstPos, targetPage > 0 {
-            targetPage -= 1
-            await jump(to: targetPage, app)
-        } else if let lastPos = items.last?.position, position > lastPos, targetPage < maxPage {
-            targetPage += 1
-            await jump(to: targetPage, app)
+        var attempted = Set<Int>()
+        // 第一次估算不准时，使用返回页的起始序号修正容量，再试一次。
+        for _ in 0..<2 {
+            let perPage = previewsPerPage ?? (isLarge ? 20 : 40)
+            let page = min(position / max(1, perPage), max(totalPages - 1, 0))
+            guard attempted.insert(page).inserted else { break }
+            guard await jump(to: page, app) else { return nil }
+            if items.contains(where: { $0.position == position }) { return position }
         }
-        if items.contains(where: { $0.position == position }) { return position }
-        return items.first?.position
+        app.toast.showError("未找到第 \(position + 1) 页，请刷新预览后重试")
+        return nil
     }
 }
 

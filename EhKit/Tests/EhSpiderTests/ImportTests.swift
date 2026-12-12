@@ -262,6 +262,7 @@ final class FakeArchiveProvider: ArchiveProvider, @unchecked Sendable {
             return ImageFiles.fileSize(zip) == 5_000
         })
         #expect(await downloader.progress(gid: 901)?.paused == true)
+        #expect(await !downloader.hasRunningTasks)
         // 状态已持久化
         #expect(FileManager.default.fileExists(atPath: dirs.root.appendingPathComponent("archiver/pending.json").path))
 

@@ -544,6 +544,10 @@ struct FavoritesTab: View {
 
     /// 批量下载：逐个加入下载队列，只汇总提示一次
     private func downloadSelected() {
+        guard !model.isMigratingDownloads else {
+            model.toast.showError("正在迁移下载，请稍后重试")
+            return
+        }
         let targets = selectedItems
         exitEditing()
         guard !targets.isEmpty else { return }

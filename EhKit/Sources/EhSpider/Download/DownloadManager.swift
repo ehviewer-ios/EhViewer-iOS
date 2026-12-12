@@ -51,6 +51,8 @@ public final class DownloadManager {
     /// 因后台时间耗尽而暂停（回到前台后自动继续）
     public private(set) var isSuspended = false
     public private(set) var isInBackground = false
+    var activeImports = 0
+    public var isImporting: Bool { activeImports > 0 }
 
     // MARK: 内部
 
@@ -65,9 +67,9 @@ public final class DownloadManager {
 
     /// - Parameters:
     ///   - restorePending: 为 true 时把数据库中处于 WAIT / DOWNLOAD 的项重新排队（用于 App 被系统终止后恢复）。
-    ///     Android 启动时一律重置为 NONE（默认行为）
+    ///     传 false 时按 Android 的规则将等待与下载状态重置为 NONE
     public init(database: EhDatabase, registry: GalleryLoaderRegistry, location: DownloadLocation,
-                spiderInfoCache: SpiderInfoCache? = nil, downloadOrderAsc: Bool = true, restorePending: Bool = false,
+                spiderInfoCache: SpiderInfoCache? = nil, downloadOrderAsc: Bool = true, restorePending: Bool = true,
                 now: @escaping @Sendable () -> Int64 = EhDatabase.currentTimeMillis) {
         self.database = database
         self.registry = registry
@@ -81,7 +83,7 @@ public final class DownloadManager {
     /// 从数据库重新加载（保留正在进行与排队的下载运行时状态，避免运行期刷新清空队列）
     public func reloadFromDatabase(restorePending: Bool = false) {
         var labels = (try? database.allDownloadLabels()) ?? []
-        let all = (try? database.allDownloadInfo()) ?? []
+        guard let all = try? database.allDownloadInfo(preservingPending: restorePending) else { return }
         let activeGid = currentGid
         let existingInfos = infos
         let existingWait = waitList
@@ -102,13 +104,20 @@ public final class DownloadManager {
                 info.remaining = running.remaining
             } else if existingWait.contains(info.gid) {
                 info.state = DownloadInfo.stateWait
-            } else if restorePending, let raw = try? database.downloadInfo(gid: info.gid),
-                      raw.state == DownloadInfo.stateWait || raw.state == DownloadInfo.stateDownload {
+            } else if restorePending, info.state == DownloadInfo.stateWait || info.state == DownloadInfo.stateDownload {
                 info.state = DownloadInfo.stateWait
                 pending.append(info.gid)
             }
             if map[info.gid] == nil { ids.append(info.gid) }
             map[info.gid] = info
+        }
+        if restorePending, !pending.isEmpty, let url = suspendedQueueURL,
+           let data = try? Data(contentsOf: url), let saved = try? JSONDecoder().decode([Int64].self, from: data) {
+            // 快照仅用于还原顺序。以数据库为准，手动停止和已完成的任务不会重新入队。
+            var remaining = Set(pending)
+            let ordered = saved.filter { remaining.remove($0) != nil }
+            pending = ordered + pending.filter { remaining.contains($0) }
+            try? FileManager.default.removeItem(at: url)
         }
         var mergedWait = existingWait.filter { $0 != activeGid && map[$0] != nil }
         for gid in pending where gid != activeGid && !mergedWait.contains(gid) {
@@ -416,6 +425,41 @@ public final class DownloadManager {
         try? database.putDownloadInfo(info)
     }
 
+    func applyDirectoryCheck(_ info: DownloadInfo, dirname: String?) throws {
+        if let dirname {
+            try database.saveDownload(info, dirname: dirname)
+        } else if infos[info.gid]?.state != info.state || infos[info.gid]?.legacy != info.legacy {
+            try database.putDownloadInfo(info)
+        }
+        infos[info.gid] = info
+    }
+
+    /// 仅在确认目录内容后登记。补齐仅有数据库记录的画廊时保留已有标题、标签与排序。
+    @discardableResult
+    public func registerDirectory(_ incoming: DownloadInfo, dirname: String) throws -> DownloadInfo {
+        var info = incoming
+        if let old = infos[info.gid] {
+            guard old.archiveUri == nil, old.token == info.token, currentGid != info.gid,
+                  !waitList.contains(info.gid) else { throw SpiderImportError.alreadyImported }
+            info.time = old.time
+            info.label = old.label ?? info.label
+            info.title = old.title ?? info.title
+            info.titleJpn = old.titleJpn ?? info.titleJpn
+            info.thumb = old.thumb ?? info.thumb
+            info.uploader = old.uploader ?? info.uploader
+            info.posted = old.posted ?? info.posted
+            info.simpleLanguage = old.simpleLanguage ?? info.simpleLanguage
+            if old.category != EhCategory.unknown.rawValue { info.category = old.category }
+            if old.rating > 0 { info.rating = old.rating }
+        }
+        try database.saveDownload(info, dirname: dirname)
+        ensureLabelExists(info.label)
+        if infos[info.gid] == nil { order.append(info.gid) }
+        infos[info.gid] = info
+        sortOrderByTimeDesc()
+        return info
+    }
+
     /// 标记为已完成（归档导入等）
     func markFinished(_ gid: Int64, pages: Int) {
         waitList.removeAll { $0 == gid }
@@ -510,6 +554,7 @@ public final class DownloadManager {
         try? database.removeDownloadInfo(gid: info.gid)
         infos.removeValue(forKey: info.gid)
         order.removeAll { $0 == info.gid }
+        if Self.isLocalArchive(info) { spiderInfoCache?.remove(gid: info.gid) }
         guard deleteFiles else { return }
         if let dir = location.existingGalleryDownloadDir(gid: info.gid) {
             try? FileManager.default.removeItem(at: dir)
@@ -653,6 +698,10 @@ public final class DownloadManager {
         return hasActiveDownloads
     }
 
+    private var suspendedQueueURL: URL? {
+        spiderInfoCache?.directory.appendingPathComponent("suspended-queue.json")
+    }
+
     /// 后台时间即将耗尽时调用：暂停当前下载并放回队首（状态保持 WAIT），回到前台后自动继续
     public func backgroundTimeWillExpire() {
         guard let gid = currentGid else {
@@ -662,12 +711,17 @@ public final class DownloadManager {
         isSuspended = true
         stopCurrentDownloadInternal(newState: DownloadInfo.stateWait)
         waitList.insert(gid, at: 0)
+        if let url = suspendedQueueURL, let data = try? JSONEncoder().encode(waitList) {
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: url, options: .atomic)
+        }
     }
 
     /// 回到前台时调用：恢复因后台暂停的下载
     public func enterForeground() {
         isInBackground = false
         if isSuspended {
+            if let url = suspendedQueueURL { try? FileManager.default.removeItem(at: url) }
             isSuspended = false
             ensureDownload()
         }

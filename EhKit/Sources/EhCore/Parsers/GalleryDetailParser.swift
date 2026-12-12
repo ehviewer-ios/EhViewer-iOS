@@ -27,18 +27,12 @@ public enum GalleryDetailParser {
     static let patternNormalPreview = Regex2(
         #"<div class="gdtm"[^<>]*>\s*<div[^<>]*width:(\d+)[^<>]*height:(\d+)[^<>]*\((.+?)\)[^<>]*-(\d+)px[^<>]*>\s*<a[^<>]*href="(.+?)"[^<>]*>\s*<img alt="([\d,]+)""#
     )
-    static let patternNormalPreviewNew = Regex2(
-        #"<a href="(.+?)">[^<>]*<div[^<>]*title="Page (\d+):[^<>]*width:(\d+)[^<>]*height:(\d+)[^<>]*\((.+?)\)[^<>]*"></div>[^<>]*</a>"#
-    )
-    static let patternNormalPreviewNewWithLabel = Regex2(
-        #"<a href="(.+?)">[^<>]*<div>[^<>]*<div[^<>]*title="Page (\d+):[^<>]*width:(\d+)[^<>]*height:(\d+)[^<>]*\((.+?)\)[^<>]*">"#
-    )
+    // 对应 Android GalleryDetailParser.PATTERN_SMALL_PREVIEW。新版雪碧图会换行，
+    // 分别提取背景图地址与后面的坐标，兼容无偏移、单轴、双轴及带标签的缩略图。
     static let patternSmallPreview = Regex2(
-        #"<a href="(.+?)">[^<>]*<div[^<>]*title="Page (\d+):[^<>]*width:(\d+)[^<>]*height:(\d+)[^<>]*\((.+?)\)[^<>]*-(\d+)px[^<>]*>"#
+        #"<a href="([^"]+)">[^<>]*(?:<div>[^<>]*)?<div[^<>]*title="Page (\d+):[^<>]*width:(\d+)[^<>]*height:(\d+)[^<>]*\(([^<>]+?)\)([^<>]*)>"#
     )
-    static let patternSmallPreviewWithLabel = Regex2(
-        #"<a href="(.+?)">[^<>]*<div>[^<>]*<div[^<>]*title="Page (\d+):[^<>]*width:(\d+)[^<>]*height:(\d+)[^<>]*\((.+?)\)[^<>]*-(\d+)px[^<>]*>"#
-    )
+    static let patternPreviewPosition = Regex2(#"^\s*-?(\d+)(?:px)?(?:\s+-?(\d+)(?:px)?)?(?:\s|;|$)"#)
     static let patternLargePreview = Regex2(#"<div class="gdtl".+?<a href="(.+?)"><img alt="([\d,]+)".+?src="(.+?)""#)
     static let patternLargePreviewNew = Regex2(#"<a href="(.+?)">[^<>]*<div title="Page (\d+):[^<>]*\((.+?)\)[^<>]*0 0[^<>]*>"#)
 
@@ -481,10 +475,8 @@ public enum GalleryDetailParser {
 
     private static func parseNormalPreviewSet(_ body: String, fixThumbUrl: Bool) -> PreviewSet {
         var set = PreviewSet(isLarge: false)
-        for regex in [patternSmallPreview, patternNormalPreviewNew, patternSmallPreviewWithLabel, patternNormalPreviewNewWithLabel] {
-            parseNewPreview(regex, body, &set, fixThumbUrl: fixThumbUrl)
-            if !set.isEmpty { return set }
-        }
+        parseNewPreview(patternSmallPreview, body, &set, fixThumbUrl: fixThumbUrl)
+        if !set.isEmpty { return set }
 
         for m in patternNormalPreview.allMatches(in: body) {
             let position = ParserUtils.parseInt(m[6], 0) - 1
@@ -509,14 +501,15 @@ public enum GalleryDetailParser {
             if position < 0 { continue }
             var imageUrl = ParserUtils.trim(m[5])
             if fixThumbUrl { imageUrl = EhURL.fixedPreviewThumbUrl(imageUrl) }
-            // 无偏移分组（groupCount < 6）时 x 偏移为 0
-            let xOffset = m.count > 6 ? ParserUtils.parseInt(m[6], 0) : 0
+            let offsets = patternPreviewPosition.firstMatch(in: m[6] ?? "")
+            let xOffset = ParserUtils.parseInt(offsets?[1], 0)
+            let yOffset = ParserUtils.parseInt(offsets?[2], 0)
             let width = ParserUtils.parseInt(m[3], 0)
             if width <= 0 { continue }
             let height = ParserUtils.parseInt(m[4], 0)
             if height <= 0 { continue }
             let pageUrl = ParserUtils.trim(m[1])
-            set.addNormalItem(position: position, imageUrl: imageUrl, xOffset: xOffset, yOffset: 0,
+            set.addNormalItem(position: position, imageUrl: imageUrl, xOffset: xOffset, yOffset: yOffset,
                               width: width, height: height, pageUrl: pageUrl)
         }
     }

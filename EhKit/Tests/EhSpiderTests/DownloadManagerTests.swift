@@ -232,7 +232,7 @@ final class TestClock: @unchecked Sendable {
         try db.putDownloadInfo(DownloadInfo(galleryInfo(31), state: DownloadInfo.stateDownload, time: 10))
         try db.putDownloadInfo(DownloadInfo(galleryInfo(32), state: DownloadInfo.stateWait, time: 5))
         try db.putDownloadInfo(DownloadInfo(galleryInfo(33), state: DownloadInfo.stateFinish, time: 1))
-        // 默认与 Android 一致：重置为 NONE
+        // 显式关闭队列恢复时，按 Android 的规则重置为 NONE
         let plain = try Fixture([FakeProvider(gid: 31, pages: 1), FakeProvider(gid: 32, pages: 1)], db: db)
         defer { plain.dirs.cleanup() }
         #expect(plain.manager.downloadState(31) == DownloadInfo.stateNone)
@@ -245,6 +245,30 @@ final class TestClock: @unchecked Sendable {
         #expect(f.manager.waitList == [32])
         #expect(await eventually { f.manager.downloadState(32) == DownloadInfo.stateFinish })
         #expect(f.manager.downloadState(33) == DownloadInfo.stateFinish)
+    }
+
+    @Test func expiredQueueRestoresInOrderWithoutManuallyStoppedItems() async throws {
+        let gate = AsyncGate()
+        let providers = (41...43).map { FakeProvider(gid: Int64($0), pages: 1) }
+        for provider in providers { provider.gate = gate }
+        let f = try Fixture(providers)
+        defer { f.dirs.cleanup() }
+        let old = f.manager
+        for gid: Int64 in [41, 42, 43] { old.startDownload(galleryInfo(gid), label: nil) }
+        old.enterBackground()
+        old.backgroundTimeWillExpire()
+        #expect(old.waitList == [41, 42, 43])
+        old.stopDownload(42)
+        // 模拟进程重建时只有磁盘数据延续，加载器注册表随进程重新创建。
+        let registry = GalleryLoaderRegistry(environment: await f.registry.environment)
+        let fresh = DownloadManager(database: f.db, registry: registry, location: old.location,
+                                    spiderInfoCache: old.spiderInfoCache, restorePending: true)
+        #expect(fresh.currentGid == 41)
+        #expect(fresh.waitList == [43])
+        #expect(fresh.downloadState(42) == DownloadInfo.stateNone)
+        await gate.release()
+        #expect(await eventually { fresh.isIdle })
+        #expect(fresh.downloadState(43) == DownloadInfo.stateFinish)
     }
 
     @Test func backgroundSuspendAndResume() async throws {

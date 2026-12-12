@@ -689,13 +689,16 @@ final class TransferViewModel {
             append("文件校验失败（\(gid)）：\(name)", error: true)
         case .downloadLocationUnavailable:
             append("本机下载目录不可用", error: true)
-        case let .directoryCompleted(_, dirname):
+        case let .directoryCompleted(gid, dirname):
             if progress?.direction == .receiving, progress?.kind == .downloadDir,
                let p = progress, p.total > 0, p.current >= p.total {
                 progress = nil
             }
             append("已接收目录：\(dirname)")
-            app?.downloads.reloadFromDatabase()
+            if let downloads = app?.downloads {
+                downloads.reloadFromDatabase()
+                Task { await downloads.reconcileDownloadFiles([gid]) }
+            }
         case let .spiderInfoInvalid(gid, dirname):
             append("目录缺少有效的 .ehviewer（\(gid)）：\(dirname)", error: true)
         case let .error(msg):

@@ -102,7 +102,54 @@ import Testing
         #expect(FileManager.default.fileExists(atPath: oldZip.path))
     }
 
-    @Test func mergesSafelyWithoutOverwritingConflicts() throws {
+    @Test func archiveConflictPreservesRecordsAndAllFiles() throws {
+        for hidden in [true, false] {
+            let root = try makeTempRoot()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let dirs = AppDirectories(root: root)
+            let db = try EhDatabase.inMemory()
+            let source = try #require(dirs.archiveDir(hidden: !hidden)).appendingPathComponent("book.cbz")
+            let other = try #require(dirs.archiveDir(hidden: hidden)).appendingPathComponent("book.cbz")
+            let gallery = try #require(dirs.downloadDir(hidden: !hidden)).appendingPathComponent("42-Forest")
+            try FileManager.default.createDirectory(at: gallery, withIntermediateDirectories: true)
+            try Data([1]).write(to: source)
+            try Data([2]).write(to: other)
+            try db.putDownloadInfo(DownloadInfo(gid: 7, archiveUri: source.absoluteString))
+            let result = try DownloadStorageMigrator.migrate(directories: dirs, database: db, toHidden: hidden)
+            #expect(result == .init(skippedConflicts: 1))
+            #expect(try db.downloadInfo(gid: 7)?.archiveUri == source.absoluteString)
+            #expect(try Data(contentsOf: source) == Data([1]))
+            #expect(try Data(contentsOf: other) == Data([2]))
+            #expect(FileManager.default.fileExists(atPath: gallery.path))
+        }
+    }
+
+    @Test func databaseFailureRollsBackBothDirectories() throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dirs = AppDirectories(root: root)
+        let db = try EhDatabase.inMemory()
+        let book = try #require(dirs.publicArchiveDir).appendingPathComponent("book.cbz")
+        let file = try #require(dirs.defaultDownloadDir).appendingPathComponent("data")
+        try Data([1]).write(to: book)
+        try Data([2]).write(to: file)
+        // 让路径更新在真正写库时失败，验证文件与数据库都能回滚。
+        try db.putDownloadInfo(DownloadInfo(gid: 7, archiveUri: book.absoluteString))
+        try db.writer.write {
+            try $0.execute(sql: """
+                CREATE TRIGGER reject_move BEFORE UPDATE ON DOWNLOADS
+                BEGIN SELECT RAISE(ABORT, 'write failed'); END
+                """)
+        }
+        #expect(throws: (any Error).self) {
+            try DownloadStorageMigrator.migrate(directories: dirs, database: db, toHidden: true)
+        }
+        #expect(try db.downloadInfo(gid: 7)?.archiveUri == book.absoluteString)
+        #expect(try Data(contentsOf: book) == Data([1]))
+        #expect(try Data(contentsOf: file) == Data([2]))
+    }
+
+    @Test func stopsBeforeMovingAnyItemOnConflict() throws {
         let root = try makeTempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let dirs = AppDirectories(root: root)
@@ -120,11 +167,11 @@ import Testing
         try Data("keep".utf8).write(to: dstSame.appendingPathComponent("00000001.jpg"))
 
         let res = try DownloadStorageMigrator.migrate(directories: dirs, database: db, toHidden: true)
-        #expect(res.movedDownloads == 1)
+        #expect(res.movedDownloads == 0)
         #expect(res.skippedConflicts == 1)
         #expect(try Data(contentsOf: dstSame.appendingPathComponent("00000001.jpg")) == Data("keep".utf8))
         #expect(FileManager.default.fileExists(
-            atPath: dirs.privateDownloadDirURL.appendingPathComponent("200-New/00000001.jpg").path
+            atPath: srcNew.appendingPathComponent("00000001.jpg").path
         ))
     }
 }
