@@ -20,7 +20,10 @@ private func be16(_ v: Int) -> [UInt8] { [UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF
 private func jstr(_ s: String) -> [UInt8] { be16(s.utf8.count) + Array(s.utf8) }
 
 private func header(_ mt: UInt8, _ dt: Int, _ pi: Int32, _ ps: Int32, _ flags: Int, _ len: Int) -> [UInt8] {
-    [0x45, 0x48, 0x42, 0x46, 0x01, mt] + be16(dt) + be32(pi) + be32(ps) + be16(flags) + be32(Int32(len))
+    var bytes: [UInt8] = [0x45, 0x48, 0x42, 0x46, 0x01, mt]
+    bytes += be16(dt) + be32(pi) + be32(ps)
+    bytes += be16(flags) + be32(Int32(len))
+    return bytes
 }
 
 @Suite struct TransferFrameTests {
@@ -87,7 +90,9 @@ private func header(_ mt: UInt8, _ dt: Int, _ pi: Int32, _ ps: Int32, _ flags: I
         let data = Data([0xDE, 0xAD, 0xBE, 0xEF])
         let frame = try WiFiFrameCodec.encodeFileChunk(gid: -2, name: "1.jpg", fileMd5: "m", chunkIndex: 3,
                                                        chunkTotal: 4, data: data, lastChunk: true)
-        let payload = be64(-2) + jstr("1.jpg") + jstr("m") + be32(3) + be32(4) + be32(4) + [0xDE, 0xAD, 0xBE, 0xEF]
+        var payload = be64(-2) + jstr("1.jpg") + jstr("m")
+        payload += be32(3) + be32(4) + be32(4)
+        payload += [0xDE, 0xAD, 0xBE, 0xEF]
         let expected = header(2, 1007, 3, 4, 1, payload.count) + payload
         #expect([UInt8](WiFiFrameCodec.encode(frame)) == expected)
         let chunk = try #require(WiFiFrameCodec.decodeFileChunk(frame))
@@ -109,11 +114,13 @@ private func header(_ mt: UInt8, _ dt: Int, _ pi: Int32, _ ps: Int32, _ flags: I
         #expect(WiFiFrameCodec.decodeManifest(bad) == nil)
         #expect(WiFiFrameCodec.decodeAck(bad) == nil)
         #expect(WiFiFrameCodec.decodeFileChunk(bad) == nil)
+        var prefix = be64(1) + jstr("a") + jstr("b")
+        prefix += be32(0) + be32(1)
         // 负数长度
-        let neg = Data(be64(1) + jstr("a") + jstr("b") + be32(0) + be32(1) + be32(-1))
+        let neg = Data(prefix + be32(-1))
         #expect(WiFiFrameCodec.decodeFileChunk(WiFiFrame(messageType: 2, dataType: 1007, payload: neg)) == nil)
         // 长度超出
-        let over = Data(be64(1) + jstr("a") + jstr("b") + be32(0) + be32(1) + be32(10) + [1, 2])
+        let over = Data(prefix + be32(10) + [1, 2])
         #expect(WiFiFrameCodec.decodeFileChunk(WiFiFrame(messageType: 2, dataType: 1007, payload: over)) == nil)
     }
 

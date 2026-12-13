@@ -295,17 +295,30 @@ final class TestClock: @unchecked Sendable {
 
     @Test func speedIsReported() async throws {
         let a = FakeProvider(gid: 51, pages: 20)
-        a.imageDelay = .milliseconds(30)
+        // 保持第一页下载中，避免高负载时下载先于首次测速结束。
+        let gate = AsyncGate()
+        a.imageHook = { index, _, progress in
+            guard index == 0 else { return }
+            progress?(6, 12)
+            await gate.wait()
+        }
         let f = try Fixture([a])
         defer { f.dirs.cleanup() }
         let m = f.manager
         let events = m.events
-        m.startDownload(galleryInfo(51), label: nil)
         var sawProgress = false
-        for await e in events {
-            if case let .progress(info) = e, info.speed > 0 { sawProgress = true }
-            if case .finished = e { break }
+        let observer = Task { @MainActor in
+            for await e in events {
+                if case let .progress(info) = e, info.speed > 0 {
+                    sawProgress = true
+                    return
+                }
+            }
         }
-        #expect(sawProgress)
+        defer { observer.cancel() }
+        m.startDownload(galleryInfo(51), label: nil)
+        #expect(await eventually { sawProgress })
+        await gate.release()
+        #expect(await eventually { m.downloadState(51) == DownloadInfo.stateFinish })
     }
 }

@@ -88,6 +88,11 @@ public actor TagTranslationUpdater {
             return current
         }
 
+        #if os(Linux)
+        // Swift 6.2 的 Linux Foundation 替换已有文件时可能丢失目标。同目录直接原子重命名。
+        guard rename(tempData.path, dataFile.path) == 0,
+              rename(tempSha1.path, sha1File.path) == 0 else { return current }
+        #else
         do {
             if fm.fileExists(atPath: dataFile.path) {
                 _ = try fm.replaceItemAt(dataFile, withItemAt: tempData)
@@ -102,6 +107,7 @@ public actor TagTranslationUpdater {
         } catch {
             return current
         }
+        #endif
 
         if let data = try? Data(contentsOf: dataFile), let t = try? TagTranslation(name: metadata.dataName, data: data) {
             current = t
