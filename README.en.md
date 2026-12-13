@@ -62,7 +62,7 @@ Ehviewer_CN_SXJ only exists for Android. This project ports it to iPhone and iPa
 - **Same behavior, shared data.**
   - The business logic was translated from the Android source, file by file. That covers HTML parsing, search URL building, reader loading (SpiderQueen), download management, the `.ehviewer` file format, the database schema and the Wi-Fi transfer protocol.
   - As a result, you can import the Android app's download folder, data and settings, and exchange downloads with Android devices over Wi-Fi.
-  - The Android unit test fixtures and assertions were ported too; EhKit now has almost 400 unit tests.
+  - EhKit includes the Android test fixtures and assertions. It has over 450 unit tests.
 - **An interface designed for iOS.** It uses a tab bar, search bars, context menus, sheets and swipe actions, following Apple's Human Interface Guidelines.
 
 ## Features
@@ -71,8 +71,9 @@ Ehviewer_CN_SXJ only exists for Android. This project ports it to iPhone and iPa
 |---|---|
 | Browse | Front page, watched, popular, toplists, News; list and grid layouts; keyword, uploader and tag search; tag suggestions with Chinese translations; advanced search; image search; quick search; jump to a page or a date |
 | Gallery details | Info, tags (with Chinese translations), favorites (cloud slots 0–9 or local), rating, comments (post, edit, vote), previews, torrents, archive download (unpacked into downloads automatically), newer versions, similar galleries |
-| Reader | Left-to-right or right-to-left paging, vertical scrolling; scale modes and start position; downsampled decoding; GIF; auto page turning; volume-key and keyboard paging; brightness; save to Photos, share; orientation lock |
-| Downloads | Labels, batch actions, sorting and filters, search by title and tag (same syntax as the site, with tag suggestions), completion notifications; import zip files, folders or the Android download folder; restore downloads, clean up redundant or invalid items |
+| Reader | Left-to-right or right-to-left paging, vertical scrolling, two-page landscape mode on iPad; scale modes and start position; downsampled decoding; GIF; auto page turning; volume-key and keyboard paging; brightness; save to Photos, share; orientation lock |
+| History | See the last page and resume a gallery, local album or archive |
+| Downloads | Labels, batch actions, sorting and filters, search by title and tag (same syntax as the site, with tag suggestions), completion notifications; import zip files, folders or the Android download folder; review recovery results, relink missing files and clean up redundant or invalid items |
 | Background downloads | iOS 26 and later: downloads keep going after you leave the app or lock the screen, and the system shows the progress on the Lock Screen and in the Dynamic Island. iOS 17 and 18: downloads continue for only about 30 seconds in the background, then resume when the system allows. See the [FAQ](#faq) |
 | Account | Sign in with password, cookies or the web page; image limits and reset; My Tags; uconfig |
 | Network | Domain fronting (connect by IP without SNI, verify the certificate against the real host name), built-in hosts, custom hosts, DNS over HTTPS, HTTP/SOCKS proxy |
@@ -210,6 +211,7 @@ The app's interface is in Chinese; the menu names below are given in Chinese wit
   - Data: import a data file exported by the Android app in 我的 → 设置 → 高级 → 导入数据 (Me → Settings → Advanced → Import data). This covers the download list, history, quick searches, local favorites, filters and more.
   - Settings: use 我的 → 设置 → 高级 → 导入 Android 设置 (Me → Settings → Advanced → Import Android settings), and pick `com.xjs.ehviewer_preferences.xml` from the Android app's `shared_prefs` folder.
 - **Download location**　New installations store downloads and imported archives privately and exclude them from iCloud Backup. Previously visible downloads stay visible after an upgrade. Toggle 在“文件”中隐藏下载 under 我的 → 设置 → 下载 (Me → Settings → Downloads). When off, Files shows `download` and `archive` under On My iPhone → EhViewer. A name conflict stops the entire migration. Back up and check both copies first.
+- **Relink files**　Long-press a paused or completed download and choose 检查文件与重新关联. Select the original folder or CBZ for missing or conflicting files. Check the contents of local albums and archives yourself. The app keeps the originals.
 - **Recovery and cleanup**　Import the database and the Android download folder in either order. If the files are already in the download folder, run 恢复下载项 (Restore download items) first. Review the list of verified unlisted gallery folders before confirming cleanup.
 
 ## FAQ
@@ -276,6 +278,7 @@ EhKit/            SwiftPM package (non-UI logic; unit tests use Swift Testing)
   EhSpider        Reader loader, download manager, archive download and extraction, import
   EhTransfer      Wi-Fi transfer (Network.framework)
 App/              SwiftUI app (the reader uses UIKit)
+AppTests/         Offline integration tests
 AppUITests/       UI tests
 Config/           Build settings (xcconfig); your local signing settings go in Signing.xcconfig
 project.yml       XcodeGen project spec (project-uitests.yml adds the UI test target)
@@ -286,6 +289,7 @@ docs/             Porting guide (PORTING.md) and app design (APP_DESIGN.md), in 
 ### Building and testing
 
 - Unit tests: `cd EhKit && swift test`. On macOS this needs the full Xcode; it also runs on Linux with a Swift 6 toolchain.
+- Run `scripts/test-app.sh` for iPhone or `SIM_FAMILY=iPad scripts/test-app.sh` for iPad. Both use offline test data.
 - Simulator build: `scripts/build-sim.sh` prints a summary of errors.
 - Run in the simulator and take a screenshot: `scripts/sim-run.sh shot.png 10`. Screenshots go to `build/shots/`.
 - UI tests: `scripts/ui-test.sh`.

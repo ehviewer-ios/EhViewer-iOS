@@ -6,6 +6,77 @@ import Testing
 @Suite("DownloadNotificationReconciler")
 struct DownloadNotificationReconcilerTests {
 
+    @Test("连续下载期间不逐本提醒，最后只生成一条汇总")
+    func oneSummaryPerQueue() throws {
+        var batch = DownloadNotificationBatch()
+        for gid in 1...15 {
+            batch.record(.succeeded, for: Int64(gid))
+            #expect(batch.finishIfIdle(hasActiveDownloads: true) == nil)
+        }
+        #expect(batch.progressBody("当前 4/44 页") == "已完成 15 项 · 当前 4/44 页")
+        let summaryResult = batch.finishIfIdle(hasActiveDownloads: false)
+        let summary = try #require(summaryResult)
+        #expect(summary.identifier == "download-all")
+        #expect(summary.body == "共完成 15 项任务")
+        #expect(batch.finishIfIdle(hasActiveDownloads: false) == nil)
+        #expect(batch.progressBody("正在处理归档") == "正在处理归档")
+        batch.record(.succeeded, for: 16)
+        let nextResult = batch.finishIfIdle(hasActiveDownloads: false)
+        let next = try #require(nextResult)
+        #expect(next.identifier == summary.identifier)
+        #expect(next.succeededCount == 1)
+    }
+
+    @Test("普通下载与归档共用统计，失败后继续更新页数，重试成功只计一次")
+    func mixedProgressAndRetry() throws {
+        var batch = DownloadNotificationBatch()
+        batch.record(.galleryFailed, for: 10)
+        batch.record(.succeeded, for: 20)
+        #expect(batch.progressBody("当前 1/44 页") == "已完成 1 项，失败 1 项 · 当前 1/44 页")
+        #expect(batch.progressBody("当前 2/44 页") == "已完成 1 项，失败 1 项 · 当前 2/44 页")
+        batch.record(nil, for: 10)
+        #expect(batch.progressBody("正在处理归档") == "已完成 1 项 · 正在处理归档")
+        batch.record(.succeeded, for: 10)
+        batch.record(.succeeded, for: 10)
+        batch.record(.galleryFailed, for: 30)
+        batch.record(.archiveFailed, for: 40)
+        batch.record(.archiveFailed, for: 50)
+        batch.dismissArchiveFailure(for: 50)
+        batch.dismissArchiveFailure(for: 30)
+        let summaryResult = batch.finishIfIdle(hasActiveDownloads: false)
+        let summary = try #require(summaryResult)
+        #expect(summary.body == "成功 2 项，失败 2 项")
+        #expect(summary.failedGalleryGids == [30])
+        #expect(summary.failedArchiveGids == [40])
+    }
+
+    @Test("同一标识的进度和汇总按当前队列状态清理，下一轮移除旧版逐本通知")
+    func progressAndSummaryShareIdentifier() {
+        let id = DownloadNotificationReconciler.batchSummaryIdentifier
+        let progress = DeliveredDownloadNotification(identifier: id, kind: .batchProgress, body: "已完成 1 项，失败 1 项")
+        let summary = DeliveredDownloadNotification(identifier: id, kind: .batchSummary, batchSucceededCount: 1)
+        let legacy = [
+            DeliveredDownloadNotification(identifier: "download-1", kind: .galleryFinished, gid: 1),
+            DeliveredDownloadNotification(identifier: "archive-2", kind: .archiveFinished, gid: 2),
+        ]
+        let states = [Int64(1): DownloadInfo.stateFinish, 2: DownloadInfo.stateFinish]
+        var snapshot = DownloadNotificationSnapshot(galleryStates: states, hasActiveDownloads: true)
+        func removals(_ items: [DeliveredDownloadNotification]) -> [String] {
+            DownloadNotificationReconciler.reconcile(delivered: items, snapshot: snapshot).removeIdentifiers
+        }
+        #expect(removals([progress]).isEmpty)
+        #expect(removals([summary] + legacy) == [id, "download-1", "archive-2"])
+        snapshot.isAppActive = true
+        #expect(removals([progress]) == [id])
+        snapshot.isAppActive = false
+        snapshot.isSuspended = true
+        #expect(removals([progress]) == [id])
+        snapshot.isSuspended = false
+        snapshot.hasActiveDownloads = false
+        #expect(removals([progress]) == [id])
+        #expect(removals([summary]).isEmpty)
+    }
+
     @Test("单画廊失败通知随任务状态变化保留或消除")
     func galleryFailedNotification() {
         let notif = DeliveredDownloadNotification(

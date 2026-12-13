@@ -5,7 +5,7 @@ import EhStorage
 import EhSpider
 
 /// 下载列表的标签筛选。对应 Android `DownloadsScene.mLabel`（null 为默认标签）+ "全部"
-enum DownloadLabelFilter: Hashable {
+enum DownloadLabelFilter: Hashable, Sendable {
     case all
     case defaultLabel
     case label(String)
@@ -43,7 +43,7 @@ enum DownloadLabelFilter: Hashable {
 }
 
 /// 按状态筛选。对应 Android 菜单 download_done / not_started / waiting / downloading / failed / local_import
-enum DownloadStateFilter: String, CaseIterable, Hashable {
+enum DownloadStateFilter: String, CaseIterable, Hashable, Sendable {
     case all, finished, notStarted, waiting, downloading, failed, localImport
 
     var title: String {
@@ -84,7 +84,7 @@ enum DownloadStateFilter: String, CaseIterable, Hashable {
 }
 
 /// 排序。对应 Android 菜单 sort_by_*
-enum DownloadSortOrder: String, CaseIterable, Hashable {
+enum DownloadSortOrder: String, CaseIterable, Hashable, Sendable {
     case `default`, timeDesc, timeAsc, gidDesc, gidAsc, ratingDesc, ratingAsc, nameAsc, nameDesc, sizeDesc, sizeAsc
 
     var title: String {
@@ -221,33 +221,56 @@ enum DownloadDisplay {
 /// 已完成下载的文件大小（后台计算并缓存）。对应 Android `DownloadListInfosExecutor.calculateDownloadDirSize`
 @MainActor @Observable
 final class DownloadSizeCache {
-    private(set) var sizes: [Int64: Int64] = [:]
-    @ObservationIgnored private var pending: Set<Int64> = []
+    private(set) var revision = 0
+    private(set) var sizes: [Int64: Int64] = [:] {
+        didSet { revision &+= 1 }
+    }
+    @ObservationIgnored private var paths: [Int64: URL] = [:]
 
     func size(_ gid: Int64) -> Int64? { sizes[gid] }
 
-    func request(_ info: DownloadInfo, model: AppModel) {
-        let gid = info.gid
-        guard sizes[gid] == nil, !pending.contains(gid) else { return }
-        pending.insert(gid)
-        var target: URL?
-        if DownloadManager.isLocalArchive(info) {
-            target = DownloadDisplay.resolvedArchiveURL(info, model: model)
-        } else {
-            target = model.downloads.downloadDirectory(for: gid)
+    /// 一次索引根目录，分批返回结果。退出下载页或切换排序时停止后续批次。
+    func refresh(model: AppModel) async {
+        guard !model.isMigratingDownloads, let root = model.downloads.location.root else { return }
+        let infos = model.downloads.infos
+        let db = model.database
+        let archive = model.activeArchiveDir
+        let cached = paths
+        let scan = Task.detached(priority: .utility) { () -> ([Int64], [(Int64, URL)])? in
+            guard let index = try? DownloadDirectoryIndex(root: root, database: db) else { return nil }
+            var stale = Set(cached.keys)
+            var pending: [(Int64, URL)] = []
+            for (gid, info) in infos where info.state == DownloadInfo.stateFinish {
+                guard !Task.isCancelled else { return nil }
+                let url = DownloadManager.isLocalArchive(info)
+                    ? DownloadManager.resolvedArchiveURL(for: info, archiveDirectory: archive)
+                    : try? index.directory(for: gid)
+                guard let url else { continue }
+                if cached[gid] == url { stale.remove(gid) }
+                else { pending.append((gid, url)) }
+            }
+            return (Array(stale), pending)
         }
-        guard let target else {
-            pending.remove(gid)
-            return
+        let result = await withTaskCancellationHandler { await scan.value } onCancel: { scan.cancel() }
+        guard !Task.isCancelled, let (stale, pending) = result else { return }
+        if !stale.isEmpty {
+            for gid in stale { paths.removeValue(forKey: gid) }
+            sizes = sizes.filter { paths[$0.key] != nil }
         }
-        Task {
-            let size = await Task.detached(priority: .utility) { Self.computeSize(target) }.value
-            pending.remove(gid)
-            sizes[gid] = size
+        for start in stride(from: 0, to: pending.count, by: 64) {
+            guard !Task.isCancelled, !model.isMigratingDownloads else { return }
+            let batch = pending[start..<min(start + 64, pending.count)]
+            let values = await Task.detached(priority: .utility) {
+                Dictionary(uniqueKeysWithValues: batch.map { ($0.0, Self.computeSize($0.1)) })
+            }.value
+            guard !Task.isCancelled, !model.isMigratingDownloads, model.downloads.location.root == root else { return }
+            for (gid, url) in batch { paths[gid] = url }
+            sizes.merge(values) { _, new in new }
         }
     }
 
     func invalidate(_ gid: Int64) {
+        paths.removeValue(forKey: gid)
         sizes.removeValue(forKey: gid)
     }
 

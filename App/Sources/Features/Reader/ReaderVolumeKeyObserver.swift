@@ -14,7 +14,7 @@ final class ReaderVolumeKeyObserver: NSObject {
 
     private let volumeView = MPVolumeView(frame: CGRect(x: -200, y: -200, width: 100, height: 40))
     private var observation: NSKeyValueObservation?
-    private var interruptionObserver: NSObjectProtocol?
+    private var interruptionObserver: NotificationObservation?
     private var originalVolume: Float = 0.5
     private var baseline: Float = 0.5
     private var attached = false
@@ -25,7 +25,6 @@ final class ReaderVolumeKeyObserver: NSObject {
 
     deinit {
         observation?.invalidate()
-        if let obs = interruptionObserver { NotificationCenter.default.removeObserver(obs) }
     }
 
     func attach(to view: UIView) {
@@ -47,9 +46,7 @@ final class ReaderVolumeKeyObserver: NSObject {
             guard let value = change.newValue else { return }
             Task { @MainActor in self?.volumeChanged(value) }
         }
-        interruptionObserver = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.interruptionNotification, object: session, queue: .main
-        ) { [weak self] notification in
+        interruptionObserver = NotificationObservation(AVAudioSession.interruptionNotification, object: session) { [weak self] notification in
             guard let typeVal = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   AVAudioSession.InterruptionType(rawValue: typeVal) == .ended else { return }
             MainActor.assumeIsolated { self?.activateSession() }
@@ -71,10 +68,7 @@ final class ReaderVolumeKeyObserver: NSObject {
         attached = false
         observation?.invalidate()
         observation = nil
-        if let obs = interruptionObserver {
-            NotificationCenter.default.removeObserver(obs)
-            interruptionObserver = nil
-        }
+        interruptionObserver = nil
         if abs(AVAudioSession.sharedInstance().outputVolume - originalVolume) > 0.01 {
             setSystemVolume(originalVolume)
         }

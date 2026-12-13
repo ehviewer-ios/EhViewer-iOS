@@ -425,6 +425,22 @@ private let jsonType = "application/json; charset=utf-8"
         #expect(mock.requests.allSatisfy { $0.headers["Referer"] == "https://exhentai.org/g/2881867/b5727f74ec/" && $0.method == .get })
     }
 
+    @Test func archiveOptionsOnlyFetchesOnceAndResolvesRelativeActions() async throws {
+        let page = """
+        <div id="db">
+          <div><form action="?gid=42&amp;or=example"><input name="dltype" value="org"></form></div>
+          <div><form action="//example.invalid/form"><input name="dltype" value="res"></form></div>
+          <form id="hathdl_form" action="/archiver.php?gid=42&amp;or=example" method="post"></form>
+        </div>
+        """
+        let (api, mock) = makeAPI(EhAPIEnvironment(site: .ex)) { r in html(r, page) }
+        let (data, list) = try await api.archiveOptions(url: "https://exhentai.org/archiver.php?gid=42", gid: 42, token: "t")
+        #expect(data.originalUrl == "https://exhentai.org/archiver.php?gid=42&or=example")
+        #expect(data.resampleUrl == nil)
+        #expect(list.paramOr == "example")
+        #expect(mock.requests.count == 1)
+    }
+
     @Test func downloadArchive() async throws {
         let (api, mock) = makeAPI { r in html(r, "<html>queued</html>") }
         try await api.downloadArchive(gid: 1, token: "t", or: "abc-123", res: "org")

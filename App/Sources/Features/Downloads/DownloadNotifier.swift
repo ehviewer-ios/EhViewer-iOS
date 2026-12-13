@@ -7,7 +7,7 @@ import EhSpider
 
 /// 下载完成与失败通知。对应 Android `DownloadService` 的通知：
 /// - 订阅 `DownloadManager.events`、`ArchiverDownloader.events` 并监听下载队列状态变更
-/// - App 在前台时用 Toast，在后台时发本地通知（`UNUserNotificationCenter`）
+/// - 前台用 Toast，后台用同一条本地通知显示批次进度和结果
 /// - 首次有下载开始时请求通知权限；支持隐私模式隐藏标题、批次汇总与点击直达“下载”页
 /// - 随任务真实状态自动更新或消除已投递通知：任务重试 / 完成 / 删除 / 重置 / 回前台后不再残留过期失败通知
 ///
@@ -27,6 +27,7 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
     nonisolated private static let batchFailedArchiveGidsKey = "batchFailedArchiveGids"
     nonisolated private static let batchHasFailureKey = "batchHasFailure"
     nonisolated private static let silentUpdateKey = "silentUpdate"
+    private var recoveryBody: String?
 
     private struct ObservationSignature: Equatable {
         var failedGalleryGids: Set<Int64>
@@ -41,11 +42,9 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
     private var tasks: [Task<Void, Never>] = []
     private weak var model: AppModel?
 
-    /// 当前后台/连续批次的完成与失败 gid 集合（队列空闲后汇总并归零）
-    private var batchSucceededGalleryGids: Set<Int64> = []
-    private var batchFailedGalleryGids: Set<Int64> = []
-    private var batchSucceededArchiveGids: Set<Int64> = []
-    private var batchFailedArchiveGids: Set<Int64> = []
+    private var batch = DownloadNotificationBatch()
+    private var batchCheck: Task<Void, Never>?
+    var batchProgressCounts: String? { batch.progressCounts }
 
     /// 当前会话中尚未消除的归档失败原因（gid → 错误文案），供下载页与通知对账共享
     private(set) var failedArchiveErrors: [Int64: String] = [:]
@@ -73,6 +72,7 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
         UNUserNotificationCenter.current().delegate = self
         guard !started else { return }
         started = true
+        removeNotifications(ids: ["download-recovery-progress"]) // 旧版续传通知
         let downloadEvents = model.downloads.events
         let archiverEvents = model.archiver.events
         tasks.append(Task { [weak self] in
@@ -104,14 +104,33 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
 
     /// App 回到前台活跃态：消除“后台下载已暂停”并核对所有已投递通知
     func handleAppDidBecomeActive() {
+        setRecoveryProgress(nil)
         removeNotifications(ids: [DownloadNotificationReconciler.suspendedIdentifier])
         scheduleReconcile(force: true)
+    }
+
+    /// 没有实时活动时，静默进度与最终汇总复用同一标识。
+    func setRecoveryProgress(_ detail: String?) {
+        let body = detail.map(batch.progressBody)
+        guard body != recoveryBody else { return }
+        let starting = recoveryBody == nil
+        recoveryBody = body
+        let id = DownloadNotificationReconciler.batchSummaryIdentifier
+        guard let body else {
+            removeNotifications(ids: [id])
+            return
+        }
+        if starting { removeNotifications(ids: [DownloadNotificationReconciler.suspendedIdentifier]) }
+        enqueueRequest(makeRequest(id: id, title: "下载中", body: body, userInfo: [
+            Self.routeKey: Self.downloadsRoute,
+            Self.kindKey: DownloadNotificationKind.batchProgress.rawValue,
+        ], silent: true))
     }
 
     /// 开始或重试归档下载：清理旧归档失败状态与通知
     func archiveDidStart(gid: Int64) {
         failedArchiveErrors.removeValue(forKey: gid)
-        batchFailedArchiveGids.remove(gid)
+        batch.record(nil, for: gid)
         removeNotifications(ids: [DownloadNotificationReconciler.archiveIdentifier(for: gid)])
         scheduleReconcile()
     }
@@ -119,7 +138,7 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
     /// 用户在下载页移除了归档失败提示行
     func archiveFailureDismissed(gid: Int64) {
         failedArchiveErrors.removeValue(forKey: gid)
-        batchFailedArchiveGids.remove(gid)
+        batch.dismissArchiveFailure(for: gid)
         removeNotifications(ids: [DownloadNotificationReconciler.archiveIdentifier(for: gid)])
         scheduleReconcile()
     }
@@ -232,7 +251,7 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
         guard let model else { return }
         switch event {
         case let .started(info):
-            batchFailedGalleryGids.remove(info.gid)
+            batch.record(nil, for: info.gid)
             removeNotifications(ids: [DownloadNotificationReconciler.galleryIdentifier(for: info.gid)])
             scheduleReconcile()
 
@@ -241,57 +260,26 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
                 quotaRecovered = true
                 removeNotifications(ids: [DownloadNotificationReconciler.quota509Identifier])
             }
-            if model.downloads.isIdle {
-                checkBatchFinished(model: model, silentIfEmpty: true)
-            }
 
         case let .finished(info):
             let ok = info.state == DownloadInfo.stateFinish
-            let galleryNotifID = DownloadNotificationReconciler.galleryIdentifier(for: info.gid)
+            batch.record(ok ? .succeeded : .galleryFailed, for: info.gid)
             let archiveNotifID = DownloadNotificationReconciler.archiveIdentifier(for: info.gid)
             if ok {
                 quotaRecovered = true
-                batchFailedGalleryGids.remove(info.gid)
-                batchSucceededGalleryGids.insert(info.gid)
                 failedArchiveErrors.removeValue(forKey: info.gid)
-                batchFailedArchiveGids.remove(info.gid)
                 removeNotifications(ids: [DownloadNotificationReconciler.quota509Identifier, archiveNotifID])
                 model.syncSidecarMetadata(for: [info.gid])
                 model.downloadTags.refresh(model)
-            } else {
-                batchSucceededGalleryGids.remove(info.gid)
-                batchFailedGalleryGids.insert(info.gid)
             }
             // 下载完成或部分完成后即持久化画廊封面 .thumb（优先命中本地缓存，不额外耗流）
             model.syncDownloadThumbnails(for: [info.gid])
 
-            if isActive {
-                // 前台已有 Toast 与列表反馈：移除可能残留的旧后台失败/完成通知
-                removeNotifications(ids: [galleryNotifID])
-                let body = ok ? "下载完成：\(title(info))" : "下载失败：\(title(info))（\(info.legacy) 页未完成）"
-                if ok {
-                    model.toast.show(body, systemImage: "checkmark.circle")
-                } else {
-                    model.toast.showError(body)
-                }
-            } else {
-                let hideTitles = BackgroundDownloads.shouldHideTitlesOnLockScreen(model: model)
-                if ok {
-                    let pageTag = info.total > 0 ? "（\(info.total) 页）" : ""
-                    let notifTitle = hideTitles ? "下载完成" : "下载完成\(pageTag)"
-                    let notifBody = hideTitles ? "1 个画廊已下载完成\(pageTag)" : title(info)
-                    post(id: galleryNotifID, kind: .galleryFinished, gid: info.gid, title: notifTitle, body: notifBody)
-                } else {
-                    let legacyTag = info.legacy > 0 ? "（剩余 \(info.legacy) 页未完成）" : ""
-                    let notifBody = hideTitles ? "1 个画廊下载失败\(legacyTag)" : "\(title(info))\(legacyTag)"
-                    post(id: galleryNotifID, kind: .galleryFailed, gid: info.gid, title: "下载失败", body: notifBody)
-                }
+            if !ok, isActive {
+                model.toast.showError("下载失败：\(title(info))（\(info.legacy) 页未完成）")
             }
-
             scheduleReconcile()
-            if model.downloads.isIdle {
-                checkBatchFinished(model: model)
-            }
+            checkBatchFinished(model: model)
 
         case .got509:
             quotaRecovered = false
@@ -307,15 +295,11 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
             }
 
         case .progress:
-            if model.downloads.isIdle {
-                checkBatchFinished(model: model, silentIfEmpty: true)
-            }
+            break
 
         case .cancelled:
             scheduleReconcile()
-            if model.downloads.isIdle {
-                checkBatchFinished(model: model, silentIfEmpty: true)
-            }
+            checkBatchFinished(model: model, cancelled: true)
         }
     }
 
@@ -323,10 +307,11 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
         switch event {
         case let .progress(p):
             if failedArchiveErrors.removeValue(forKey: p.gid) != nil {
-                batchFailedArchiveGids.remove(p.gid)
+                batch.dismissArchiveFailure(for: p.gid)
                 removeNotifications(ids: [DownloadNotificationReconciler.archiveIdentifier(for: p.gid)])
                 scheduleReconcile()
             }
+            if p.paused, let model { checkBatchFinished(model: model, cancelled: true) }
 
         case let .success(gid, _, _):
             BackgroundDownloads.setArchiveImporting(gid, importing: true)
@@ -335,53 +320,24 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
         case let .imported(gid, _):
             BackgroundDownloads.setArchiveImporting(gid, importing: false)
             failedArchiveErrors.removeValue(forKey: gid)
-            batchFailedArchiveGids.remove(gid)
-            batchSucceededArchiveGids.insert(gid)
-            batchFailedGalleryGids.remove(gid)
+            batch.record(.succeeded, for: gid)
             let archiveNotifID = DownloadNotificationReconciler.archiveIdentifier(for: gid)
             let galleryNotifID = DownloadNotificationReconciler.galleryIdentifier(for: gid)
-            removeNotifications(ids: [galleryNotifID])
+            removeNotifications(ids: [galleryNotifID, archiveNotifID])
             guard let model else { return }
             model.syncSidecarMetadata(for: [gid])
             model.syncDownloadThumbnails(for: [gid])
             model.downloadTags.refresh(model)
-            let name = BackgroundDownloads.archiveTitle(for: gid, model: model)
-            if isActive {
-                removeNotifications(ids: [archiveNotifID])
-                model.toast.show("归档已导入：\(name)", systemImage: "archivebox")
-            } else {
-                let hideTitles = BackgroundDownloads.shouldHideTitlesOnLockScreen(model: model)
-                post(
-                    id: archiveNotifID,
-                    kind: .archiveFinished,
-                    gid: gid,
-                    title: "归档下载完成",
-                    body: hideTitles ? "1 个归档已解压并导入下载列表" : name
-                )
-            }
             scheduleReconcile()
             checkBatchFinished(model: model)
 
         case let .failure(gid, _, error):
             BackgroundDownloads.setArchiveImporting(gid, importing: false)
             failedArchiveErrors[gid] = error
-            batchSucceededArchiveGids.remove(gid)
-            batchFailedArchiveGids.insert(gid)
+            batch.record(.archiveFailed, for: gid)
             guard let model else { return }
-            let archiveNotifID = DownloadNotificationReconciler.archiveIdentifier(for: gid)
             if isActive {
-                removeNotifications(ids: [archiveNotifID])
                 model.toast.showError("归档下载失败：\(error)")
-            } else {
-                let hideTitles = BackgroundDownloads.shouldHideTitlesOnLockScreen(model: model)
-                let name = BackgroundDownloads.archiveTitle(for: gid, model: model)
-                post(
-                    id: archiveNotifID,
-                    kind: .archiveFailed,
-                    gid: gid,
-                    title: "归档下载失败",
-                    body: hideTitles ? error : "\(name)：\(error)"
-                )
             }
             scheduleReconcile()
             checkBatchFinished(model: model)
@@ -389,40 +345,33 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
         case let .cancelled(gid, _):
             BackgroundDownloads.setArchiveImporting(gid, importing: false)
             failedArchiveErrors.removeValue(forKey: gid)
-            batchFailedArchiveGids.remove(gid)
+            batch.dismissArchiveFailure(for: gid)
             removeNotifications(ids: [DownloadNotificationReconciler.archiveIdentifier(for: gid)])
             scheduleReconcile()
-            if let model { checkBatchFinished(model: model, silentIfEmpty: true) }
+            if let model { checkBatchFinished(model: model, cancelled: true) }
         }
     }
 
-    private func checkBatchFinished(model: AppModel, silentIfEmpty: Bool = false) {
-        Task { @MainActor in
-            let hasArchives = !(await model.archiver.activeGids).isEmpty
-            guard model.downloads.isIdle, !hasArchives else { return }
-            let succeeded = batchSucceededGalleryGids.union(batchSucceededArchiveGids).count
-            let failedGalleries = batchFailedGalleryGids.sorted()
-            let failedArchives = batchFailedArchiveGids.sorted()
-            let failed = batchFailedGalleryGids.union(batchFailedArchiveGids).count
-            batchSucceededGalleryGids.removeAll()
-            batchFailedGalleryGids.removeAll()
-            batchSucceededArchiveGids.removeAll()
-            batchFailedArchiveGids.removeAll()
-            // 仅在后台且本轮包含多项任务时发汇总通知，避免单本下载连发两条重复通知
-            guard !silentIfEmpty, !isActive, succeeded + failed > 1 else {
-                scheduleReconcile()
+    private func checkBatchFinished(model: AppModel, cancelled: Bool = false) {
+        guard model.downloads.isIdle else { return }
+        // 画廊和归档的终态来自两条事件流。合并同轮事件，查询归档后再核对画廊队列。
+        batchCheck?.cancel()
+        batchCheck = Task { @MainActor in
+            await Task.yield()
+            let running = await BackgroundDownloads.hasActiveArchives(model)
+            guard !Task.isCancelled else { return }
+            let busy = model.downloads.hasActiveDownloads || running
+            guard let summary = batch.finishIfIdle(hasActiveDownloads: busy), !cancelled else { return }
+            if isActive {
+                if summary.failedGalleryGids.isEmpty, summary.failedArchiveGids.isEmpty {
+                    model.toast.show(summary.body, systemImage: "checkmark.circle")
+                }
                 return
             }
-            let (title, body) = DownloadNotificationReconciler.batchSummaryContent(succeeded: succeeded, failed: failed)
-            postBatchSummary(
-                identifier: DownloadNotificationReconciler.batchSummaryIdentifier,
-                title: title,
-                body: body,
-                succeededCount: succeeded,
-                failedGalleryGids: failedGalleries,
-                failedArchiveGids: failedArchives,
-                silent: false
-            )
+            // 先交接标识。后台监视器稍后清理进度时不能误删汇总。
+            recoveryBody = nil
+            trackedGalleryGids.formUnion(summary.failedGalleryGids)
+            enqueueRequest(summaryRequest(summary, silent: false))
         }
     }
 
@@ -443,66 +392,57 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
         center.removeDeliveredNotifications(withIdentifiers: ids)
     }
 
-    private func post(
-        id: String,
-        kind: DownloadNotificationKind,
-        gid: Int64? = nil,
-        title: String,
-        body: String
-    ) {
-        mayHaveDeliveredNotifications = true
-        if let gid { trackedGalleryGids.insert(gid) }
-        var userInfo: [AnyHashable: Any] = [
+    private func post(id: String, kind: DownloadNotificationKind, title: String, body: String) {
+        enqueueRequest(makeRequest(id: id, title: title, body: body, userInfo: [
             Self.routeKey: Self.downloadsRoute,
             Self.kindKey: kind.rawValue,
-        ]
-        if let gid { userInfo[Self.gidKey] = NSNumber(value: gid) }
-        addRequest(id: id, title: title, body: body, userInfo: userInfo, silent: false)
+        ], silent: false))
     }
 
-    private func postBatchSummary(
-        identifier: String,
-        title: String,
-        body: String,
-        succeededCount: Int,
-        failedGalleryGids: [Int64],
-        failedArchiveGids: [Int64],
-        silent: Bool
-    ) {
-        mayHaveDeliveredNotifications = true
-        trackedGalleryGids.formUnion(failedGalleryGids)
-        let hasFailure = !failedGalleryGids.isEmpty || !failedArchiveGids.isEmpty
-        var userInfo: [AnyHashable: Any] = [
+    private func summaryRequest(_ summary: BatchSummaryNotificationUpdate, silent: Bool) -> UNNotificationRequest {
+        let hasFailure = !summary.failedGalleryGids.isEmpty || !summary.failedArchiveGids.isEmpty
+        let info: [AnyHashable: Any] = [
             Self.routeKey: Self.downloadsRoute,
             Self.kindKey: DownloadNotificationKind.batchSummary.rawValue,
-            Self.batchSucceededKey: NSNumber(value: succeededCount),
-            Self.batchFailedGalleryGidsKey: failedGalleryGids.map { NSNumber(value: $0) },
-            Self.batchFailedArchiveGidsKey: failedArchiveGids.map { NSNumber(value: $0) },
+            Self.batchSucceededKey: NSNumber(value: summary.succeededCount),
+            Self.batchFailedGalleryGidsKey: summary.failedGalleryGids.map { NSNumber(value: $0) },
+            Self.batchFailedArchiveGidsKey: summary.failedArchiveGids.map { NSNumber(value: $0) },
             Self.batchHasFailureKey: NSNumber(value: hasFailure),
         ]
-        if silent { userInfo[Self.silentUpdateKey] = NSNumber(value: true) }
-        addRequest(id: identifier, title: title, body: body, userInfo: userInfo, silent: silent)
+        return makeRequest(id: summary.identifier, title: summary.title, body: summary.body, userInfo: info, silent: silent)
     }
 
-    private func addRequest(
+    private func makeRequest(
         id: String,
         title: String,
         body: String,
         userInfo: [AnyHashable: Any],
         silent: Bool
-    ) {
-        postGeneration &+= 1
-        mayHaveDeliveredNotifications = true
+    ) -> UNNotificationRequest {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
         content.sound = silent ? nil : .default
-        if silent { content.interruptionLevel = .passive }
         content.threadIdentifier = Self.threadID
         content.userInfo = userInfo
-        let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
-        enqueueNotificationOp {
+        if silent {
+            content.interruptionLevel = .passive
+            content.userInfo[Self.silentUpdateKey] = true
+        }
+        return UNNotificationRequest(identifier: id, content: content, trigger: nil)
+    }
+
+    private func enqueueRequest(_ request: UNNotificationRequest) {
+        postGeneration &+= 1
+        mayHaveDeliveredNotifications = true
+        let isProgress = request.content.userInfo[Self.kindKey] as? String == DownloadNotificationKind.batchProgress.rawValue
+        enqueueNotificationOp { [weak self] in
+            // 对账或上一条投递期间，队列可能已结束，或实时活动已接管。
+            if isProgress, self?.recoveryBody != request.content.body { return }
             try? await UNUserNotificationCenter.current().add(request)
+            if isProgress, self?.recoveryBody == nil {
+                self?.removeNotifications(ids: [request.identifier])
+            }
         }
     }
 
@@ -524,6 +464,7 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
         }
 
         let activeArchives = Set(await model.archiver.activeGids)
+        let runningArchives = await BackgroundDownloads.hasActiveArchives(model)
         var galleryStates: [Int64: Int] = [:]
         galleryStates.reserveCapacity(model.downloads.infos.count)
         for (gid, info) in model.downloads.infos {
@@ -542,7 +483,7 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
             activeArchiveGids: activeArchives,
             visibleFailedArchiveGids: Set(failedArchiveErrors.keys),
             isSuspended: model.downloads.isSuspended,
-            hasActiveDownloads: model.downloads.hasActiveDownloads || !activeArchives.isEmpty,
+            hasActiveDownloads: model.downloads.hasActiveDownloads || runningArchives,
             isAppActive: isActive,
             quotaRecovered: quotaRecovered
         )
@@ -554,23 +495,7 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
         }
 
         if let update = plan.batchSummaryUpdate {
-            let content = UNMutableNotificationContent()
-            content.title = update.title
-            content.body = update.body
-            content.sound = nil
-            content.interruptionLevel = .passive
-            content.threadIdentifier = Self.threadID
-            content.userInfo = [
-                Self.routeKey: Self.downloadsRoute,
-                Self.kindKey: DownloadNotificationKind.batchSummary.rawValue,
-                Self.batchSucceededKey: NSNumber(value: update.succeededCount),
-                Self.batchFailedGalleryGidsKey: update.failedGalleryGids.map { NSNumber(value: $0) },
-                Self.batchFailedArchiveGidsKey: update.failedArchiveGids.map { NSNumber(value: $0) },
-                Self.batchHasFailureKey: NSNumber(value: true),
-                Self.silentUpdateKey: NSNumber(value: true),
-            ]
-            let request = UNNotificationRequest(identifier: update.identifier, content: content, trigger: nil)
-            try? await center.add(request)
+            try? await center.add(summaryRequest(update, silent: true))
         }
 
         let removedSet = Set(plan.removeIdentifiers)

@@ -4,18 +4,21 @@ import EhCore
 
 extension GalleryTags {
     /// 命名空间 -> 列。与 Android `GalleryDetailTagsSyncTask.parserData` 一致
-    static let columns: [(namespace: String, keyPath: WritableKeyPath<GalleryTags, String?>)] = [
-        ("rows", \.rows), ("artist", \.artist), ("cosplayer", \.cosplayer), ("character", \.character),
-        ("female", \.female), ("group", \.group), ("language", \.language), ("male", \.male),
-        ("misc", \.misc), ("mixed", \.mixed), ("other", \.other), ("parody", \.parody),
-        ("reclass", \.reclass), ("location", \.location),
-    ]
+    static var columns: [(namespace: String, keyPath: WritableKeyPath<GalleryTags, String?>)] {
+        [
+            ("rows", \.rows), ("artist", \.artist), ("cosplayer", \.cosplayer), ("character", \.character),
+            ("female", \.female), ("group", \.group), ("language", \.language), ("male", \.male),
+            ("misc", \.misc), ("mixed", \.mixed), ("other", \.other), ("parody", \.parody),
+            ("reclass", \.reclass), ("location", \.location),
+        ]
+    }
 
     /// 由详情页的标签组生成。对应 `GalleryDetailTagsSyncTask.getTags`（同一列中的标签以逗号分隔）
     public init(gid: Int64, groups: [GalleryTagGroup]) {
         self.init(gid: gid)
+        let columns = Self.columns
         for group in groups {
-            guard let column = Self.columns.first(where: { $0.namespace == group.groupName }) else { continue }
+            guard let column = columns.first(where: { $0.namespace == group.groupName }) else { continue }
             let tags = group.tags.filter { !$0.isEmpty }
             self[keyPath: column.keyPath] = tags.isEmpty ? nil : tags.joined(separator: ",")
         }
@@ -74,6 +77,15 @@ extension EhDatabase {
     /// 批量读取指定画廊的标签
     public func galleryTags(gids: [Int64]) throws -> [GalleryTags] {
         guard !gids.isEmpty else { return [] }
-        return try dbQueue.read { db in try GalleryTags.fetchAll(db, keys: gids) }
+        return try dbQueue.read { db in
+            // 大型下载库分批绑定，避免碰到 SQLite 的变量数量上限。
+            let gids = gids.count > 900 ? Array(Set(gids)) : gids
+            var rows: [GalleryTags] = []
+            for start in stride(from: 0, to: gids.count, by: 900) {
+                let end = min(start + 900, gids.count)
+                rows += try GalleryTags.fetchAll(db, keys: Array(gids[start..<end]))
+            }
+            return rows
+        }
     }
 }

@@ -35,40 +35,50 @@ public enum ArchiveParser {
         return result
     }
 
-    /// 归档下载对话框（原图/重采样的花费、大小、表单地址）。对应 `parseArchiver(String)`。
-    /// Java 用 `document.childNode(2).childNode(3).childNode(1)` 定位 `div#db`，这里直接取 `#db`
-    /// （找不到时退回 body 的第一个子元素）。表站与里站布局不同，需传入站点。
-    /// 结构不符时与 Java 一致：静默返回已解析的部分。
+    /// 对应 Android ArchiveParser.parseArchiver。按 dltype 区分选项，避免公告和余额移位后读错费用。
     public static func parseArchiver(_ body: String, site: EhSite) -> ArchiverData {
         var data = ArchiverData()
         guard let document = try? SwiftSoup.parse(body),
-              let bodyElement = (try? document.getElementById("db")) ?? document.body()?.miscChild(0)
+              let container = (try? document.getElementById("db")) ?? document.body()?.miscChild(0)
         else { return data }
-
-        let fundsIndex = site == .e ? 2 : 0
-        let containerIndex = site == .e ? 3 : 1
         do {
-            guard let funds = bodyElement.miscChild(fundsIndex) else { return data }
-            data.funds = try funds.text()
-
-            guard let original = bodyElement.miscChild(containerIndex)?.miscChild(0) else { return data }
-            guard let oc = original.miscChild(0)?.miscChild(0) else { return data }
-            data.originalCost = try oc.text()
-            guard let os = original.miscChild(2)?.miscChild(0) else { return data }
-            data.originalSize = try os.text()
-            guard let of = original.miscChild(1) else { return data }
-            data.originalUrl = try of.attr("action")
-
-            guard let resample = bodyElement.miscChild(containerIndex)?.miscChild(1) else { return data }
-            guard let rc = resample.miscChild(0)?.miscChild(0) else { return data }
-            data.resampleCost = try rc.text()
-            guard let rs = resample.miscChild(2)?.miscChild(0) else { return data }
-            data.resampleSize = try rs.text()
-            guard let rf = resample.miscChild(1) else { return data }
-            data.resampleUrl = try rf.attr("action")
-        } catch {
-            // 与 Java 的 catch (Exception ignore) 一致
-        }
+            for paragraph in try document.select("#db > p, #sidebar p, #sidebar li, #nb p, .funds") {
+                let text = try paragraph.text()
+                if text.range(of: #"(?i)\b[0-9][0-9,.\s]*\s*(GP|Credits?)\b"#, options: .regularExpression) != nil,
+                   text.range(of: #"(?i)\b(cost|spend|price)\b"#, options: .regularExpression) == nil {
+                    data.funds = text
+                    break
+                }
+            }
+            let typed = try container.select("form input[name=dltype]").size() > 0
+            let columns = container.miscChild(site == .e ? 3 : 1)
+            for form in try container.select("form") {
+                guard let column = form.parent() else { continue }
+                let type: String
+                if typed {
+                    guard let input = try form.select("input[name=dltype]").first() else { continue }
+                    type = try input.attr("value")
+                } else {
+                    // 旧页面没有 dltype，仅在列中确有表单时采用原站点布局。
+                    guard form === column.miscChild(1) else { continue }
+                    if column === columns?.miscChild(0) { type = "org" }
+                    else if column === columns?.miscChild(1) { type = "res" }
+                    else { continue }
+                }
+                let cost = try column.select("div > strong").first()?.text()
+                let size = try column.select("p strong").first()?.text()
+                let url = try form.attr("action")
+                if type == "org" {
+                    data.originalCost = cost
+                    data.originalSize = size
+                    data.originalUrl = url
+                } else if type == "res" {
+                    data.resampleCost = cost
+                    data.resampleSize = size
+                    data.resampleUrl = url
+                }
+            }
+        } catch { return data }
         return data
     }
 

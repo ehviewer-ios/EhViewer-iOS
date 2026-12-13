@@ -5,6 +5,7 @@ import EhSpider
 /// 下载设置。对应 Android `DownloadFragment` / `download_settings.xml`
 struct DownloadSettingsView: View {
     @Environment(AppModel.self) private var model
+    @State private var downloadReport: DownloadReport?
     @State private var showRedundancy = false
     @State private var redundant: [RedundantDownload] = []
     @State private var confirmInvalid = false
@@ -221,7 +222,15 @@ struct DownloadSettingsView: View {
                 run("更新画廊元数据") { await backfillMetadata() }
             }
             .disabled(maintenanceRunning != nil || isMigratingStorage || model.downloads.order.isEmpty)
-            Button("恢复下载项") { run("恢复下载项") { await restore() } }
+            Button("恢复下载项") {
+                maintenanceRunning = "恢复下载项"
+                Task {
+                    defer { maintenanceRunning = nil }
+                    do { downloadReport = DownloadReport(checks: try await model.restoreDownloadItems()) }
+                    catch { model.toast.error(error) }
+                }
+            }
+                .sheet(item: $downloadReport) { report in DownloadReportView(report: report) }
                 .disabled(maintenanceRunning != nil || isMigratingStorage)
             Button("清理冗余文件") {
                 maintenanceRunning = "扫描冗余文件"
@@ -289,7 +298,7 @@ struct DownloadSettingsView: View {
         } header: {
             Text("维护")
         } footer: {
-            Text("更新画廊元数据：为已有下载补齐标签（不消耗图片额度）并写入 ComicInfo.xml 与 eh-metadata.json（含中文标签）。\n恢复下载项：扫描下载目录，把不在列表中的画廊重新加入。\n清理冗余文件：核对未入库的画廊目录，确认后删除。含未知文件的目录会保留。\n清理无效下载：删除空的下载文件夹；已下载图片数与画廊页数不符的，删除已下载的图片并重置为未下载。")
+            Text("更新画廊元数据：为已有下载补齐标签（不消耗图片额度）并写入 ComicInfo.xml 与 eh-metadata.json（含中文标签）。\n恢复下载项：找回未登记的画廊，检查缺页、文件冲突和失败原因。可手动关联原文件。\n清理冗余文件：核对未入库的画廊目录，确认后删除。含未知文件的目录会保留。\n清理无效下载：删除空的下载文件夹；已下载图片数与画廊页数不符的，删除已下载的图片并重置为未下载。")
         }
     }
 
@@ -303,11 +312,6 @@ struct DownloadSettingsView: View {
         return result.failed == 0
             ? "已更新 \(result.written) 个画廊的元数据"
             : "已更新 \(result.written) 个画廊，\(result.failed) 个失败"
-    }
-
-    private func restore() async -> String {
-        guard let n = await model.restoreDownloadItems() else { return "下载目录不可用" }
-        return n == 0 ? "没有找到可恢复的下载项" : "已恢复 \(n) 个下载项"
     }
 
     private func run(_ name: String, _ op: @escaping @MainActor () async -> String) {

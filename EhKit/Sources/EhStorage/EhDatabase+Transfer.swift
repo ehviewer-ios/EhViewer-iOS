@@ -1,11 +1,17 @@
 import Foundation
 import GRDB
+import EhCore
 
 /// 数据库导入 / 导出。对应 Android `EhDB.exportDB / importDB`（以及 `DownloadManager.addDownload(List)` /
 /// `addDownloadLabel(List)` 中被导入流程调用的合并逻辑）。
 extension EhDatabase {
     /// 导入结果统计
     public struct ImportSummary: Sendable, Hashable {
+        /// 只返回冲突的编号与原因，保留本机原有记录。
+        public enum DownloadIssue: Sendable, Hashable {
+            case identity, directory
+        }
+        public fileprivate(set) var downloadIssues: [Int64: DownloadIssue] = [:]
         public var downloadLabels = 0
         public var downloads = 0
         public var downloadDirnames = 0
@@ -127,7 +133,14 @@ extension EhDatabase {
             // Downloads（DownloadManager.addDownload(List)）
             var labelTs = time
             for item in snapshot.downloads {
-                if try DownloadInfo.exists(db, key: item.gid) { continue }
+                if let existing = try DownloadInfo.fetchOne(db, key: item.gid) {
+                    if let old = existing.token, !old.isEmpty, let incoming = item.token, !incoming.isEmpty, old != incoming {
+                        s.downloadIssues[item.gid] = .identity
+                    } else if (existing.archiveUri == nil) != (item.archiveUri == nil) {
+                        s.downloadIssues[item.gid] = .identity
+                    }
+                    continue
+                }
                 var info = item
                 if info.state == DownloadInfo.stateWait || info.state == DownloadInfo.stateDownload {
                     info.state = DownloadInfo.stateNone
@@ -144,8 +157,25 @@ extension EhDatabase {
             progress?(50)
 
             // Download dirname：本机已有记录时不覆盖，避免破坏本机已下载目录映射
-            for d in snapshot.downloadDirnames {
-                if try DownloadDirname.exists(db, key: d.gid) { continue }
+            let mapped = try DownloadDirname.fetchAll(db)
+            let byGid = Dictionary(uniqueKeysWithValues: mapped.map { ($0.gid, $0.dirname) })
+            var owners: [String: Set<Int64>] = [:]
+            for row in mapped {
+                if let name = row.dirname { owners[name, default: []].insert(row.gid) }
+            }
+            for row in snapshot.downloadDirnames where s.downloadIssues[row.gid] == nil && byGid[row.gid] == nil {
+                if let name = row.dirname { owners[name, default: []].insert(row.gid) }
+            }
+            for d in snapshot.downloadDirnames where s.downloadIssues[d.gid] == nil {
+                if let existing = byGid[d.gid] {
+                    if existing != d.dirname { s.downloadIssues[d.gid] = .directory }
+                    continue
+                }
+                guard let name = d.dirname, !name.isEmpty, name != ".", name != "..",
+                      name == SpiderNaming.sanitizeFilename(name), owners[name]?.count == 1 else {
+                    s.downloadIssues[d.gid] = .directory
+                    continue
+                }
                 try d.save(db)
                 s.downloadDirnames += 1
             }
@@ -203,6 +233,7 @@ extension EhDatabase {
             // GalleryTags：create_time = update_time = 现在（与 insertGalleryTags 一致）
             let date = Date(timeIntervalSince1970: Double(time) / 1000)
             for t in snapshot.galleryTags where try !GalleryTags.exists(db, key: t.gid) {
+                guard s.downloadIssues[t.gid] != .identity else { continue }
                 var nt = t
                 nt.create_time = date
                 nt.update_time = date

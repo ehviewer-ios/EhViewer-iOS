@@ -48,7 +48,11 @@ public struct LocalGallerySearch: Sendable, Equatable {
 
     public func matches(_ item: Item) -> Bool {
         guard !clauses.isEmpty else { return true }
-        let p = Prepared(item)
+        return matches(Prepared(item))
+    }
+
+    /// 同一份规范化字段可用于连续输入的多次查询。
+    public func matches(_ p: Prepared) -> Bool {
         var hasOptional = false
         var optionalMatched = false
         for c in clauses {
@@ -149,12 +153,12 @@ public struct LocalGallerySearch: Sendable, Equatable {
 
     // MARK: 匹配
 
-    private struct Prepared {
+    public struct Prepared: Sendable {
         var texts: [String]
         var uploader: String
         var tags: [(namespace: String, name: String)]
 
-        init(_ item: Item) {
+        public init(_ item: Item) {
             texts = (item.titles + [item.uploader, item.label].compactMap { $0 })
                 .filter { !$0.isEmpty }
                 .map { $0.lowercased() }

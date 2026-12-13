@@ -12,6 +12,8 @@ final class DownloadTagIndex {
     private(set) var tagsByGid: [Int64: [String]] = [:]
     /// 建议的候选：下载中出现过的标签与出现次数。标签变化后重建
     @ObservationIgnored private var candidates: [Candidate]?
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    private(set) var revision = 0
     /// 本次运行中已尝试补齐的画廊（失败的不重复请求）
     @ObservationIgnored private var attempted: Set<Int64> = []
     @ObservationIgnored private var backfillTask: Task<Void, Never>?
@@ -34,22 +36,35 @@ final class DownloadTagIndex {
 
     /// 读取下载画廊的标签，缺少的在后台通过 gdata 补齐。下载列表出现、下载项增减时调用
     func refresh(_ model: AppModel) {
-        let allInfos = model.downloads.allInfoList
-        let activeGids = Set(allInfos.map(\.gid))
-        let staleKeys = tagsByGid.keys.filter { !activeGids.contains($0) }
-        if !staleKeys.isEmpty {
-            for gid in staleKeys { tagsByGid.removeValue(forKey: gid) }
-            candidates = nil
+        refreshTask?.cancel()
+        let infos = model.downloads.infos
+        let db = database
+        let cached = tagsByGid
+        refreshTask = Task { [weak self, weak model] in
+            let (stale, loaded) = await Task.detached(priority: .utility) {
+                let stale = cached.keys.filter { infos[$0] == nil }
+                let unknown = infos.keys.filter { cached[$0] == nil }
+                let rows = (try? db.galleryTags(gids: unknown)) ?? []
+                return (stale, rows.map { ($0.gid, $0.namespacedTags) })
+            }.value
+            guard !Task.isCancelled, let self, let model else { return }
+            var changed = false
+            for gid in stale where !model.downloads.containDownloadInfo(gid) {
+                tagsByGid.removeValue(forKey: gid)
+                attempted.remove(gid)
+                changed = true
+            }
+            for (gid, tags) in loaded where tagsByGid[gid] == nil && model.downloads.containDownloadInfo(gid) {
+                tagsByGid[gid] = tags
+                changed = true
+            }
+            if changed { candidates = nil; revision &+= 1 }
+            let missing = infos.values.filter {
+                !DownloadDisplay.isLocal($0) && !($0.token ?? "").isEmpty && self.tagsByGid[$0.gid] == nil
+                    && !self.attempted.contains($0.gid) && model.downloads.containDownloadInfo($0.gid)
+            }
+            backfill(missing, model: model)
         }
-        let infos = allInfos.filter { !DownloadDisplay.isLocal($0) && !($0.token ?? "").isEmpty }
-        // 同时读取所有下载项（包括带 ComicInfo.xml 的本地导入压缩包/相册）已落库的标签
-        let unknownAll = allInfos.map(\.gid).filter { tagsByGid[$0] == nil }
-        if !unknownAll.isEmpty, let rows = try? database.galleryTags(gids: unknownAll), !rows.isEmpty {
-            for row in rows { tagsByGid[row.gid] = row.namespacedTags }
-            candidates = nil
-        }
-        let missing = infos.filter { tagsByGid[$0.gid] == nil && !attempted.contains($0.gid) }
-        backfill(missing, model: model)
     }
 
     /// 详情页加载后调用：保存完整标签。`isDownloaded` 时同时更新索引并同步落盘伴生元数据
@@ -70,6 +85,7 @@ final class DownloadTagIndex {
         guard !rows.isEmpty else { return }
         for row in rows { tagsByGid[row.gid] = row.namespacedTags }
         candidates = nil
+        revision &+= 1
     }
 
     private func backfill(_ infos: [DownloadInfo], model: AppModel) {
@@ -109,8 +125,7 @@ final class DownloadTagIndex {
 
     // MARK: 建议
 
-    private func currentCandidates() -> [Candidate] {
-        if let candidates { return candidates }
+    private nonisolated static func makeCandidates(_ tagsByGid: [Int64: [String]]) -> [Candidate] {
         var counts: [String: Int] = [:]
         for tags in tagsByGid.values {
             for tag in Set(tags) { counts[tag, default: 0] += 1 }
@@ -121,7 +136,6 @@ final class DownloadTagIndex {
             let name = colon == tag.startIndex ? tag : String(tag[tag.index(after: colon)...])
             return Candidate(namespace: namespace, name: name, count: count)
         }
-        candidates = list
         return list
     }
 
@@ -129,7 +143,15 @@ final class DownloadTagIndex {
     func suggestions(for keyword: String, translation: TagTranslation?) async -> [DownloadTagSuggestion] {
         let k = keyword.trimmingCharacters(in: .whitespaces)
         guard !k.isEmpty else { return [] }
-        let list = currentCandidates()
+        let list: [Candidate]
+        if let candidates { list = candidates }
+        else {
+            let snapshot = tagsByGid
+            let version = revision
+            list = await Task.detached(priority: .utility) { Self.makeCandidates(snapshot) }.value
+            guard version == revision, !Task.isCancelled else { return [] }
+            candidates = list
+        }
         return await Task.detached(priority: .userInitiated) {
             Self.match(k, in: list, translation: translation)
         }.value

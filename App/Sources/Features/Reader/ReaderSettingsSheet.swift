@@ -35,6 +35,10 @@ struct ReaderSettingsSheet: View {
                     Stepper(value: autoIntervalBinding, in: 1...15) {
                         LabeledContent("自动翻页间隔", value: "\(max(model.setting(\.startTransferTime), 1)) 秒")
                     }
+                    if UIDevice.current.userInterfaceIdiom == .pad {
+                        Toggle("横屏双页阅读", isOn: model.binding(\.landscapeSpreads))
+                            .disabled(model.setting(\.readingDirection) == .topToBottom)
+                    }
                     Toggle("显示页间距", isOn: model.binding(\.showPageInterval))
                 } header: {
                     Text("阅读")

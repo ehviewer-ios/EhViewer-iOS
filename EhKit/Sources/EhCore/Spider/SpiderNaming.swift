@@ -8,7 +8,7 @@ public enum SpiderNaming {
     public static let spiderInfoFilename = ".ehviewer"
 
     /// 支持的图片扩展名（带点，顺序有意义：第一个为兜底）。对应 `GalleryProvider2.SUPPORT_IMAGE_EXTENSIONS`
-    public static let supportImageExtensions = [".jpg", ".jpeg", ".png", ".gif", ".webp"]
+    public static let supportImageExtensions = [".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif"]
 
     /// 对应 `FileUtils.FORBIDDEN_FILENAME_CHARACTERS`
     public static let forbiddenFilenameCharacters: Set<Unicode.Scalar> = ["\\", "/", ":", "*", "?", "\"", "<", ">", "|"]
@@ -106,7 +106,7 @@ public enum SpiderNaming {
         let ext: String
         switch mime {
         case "image/jpeg", "image/jpg", "image/pjpeg": ext = ".jpg"
-        case "image/png": ext = ".png"
+        case "image/png", "image/apng": ext = ".png"
         case "image/gif": ext = ".gif"
         case "image/webp": ext = ".webp"
         default:

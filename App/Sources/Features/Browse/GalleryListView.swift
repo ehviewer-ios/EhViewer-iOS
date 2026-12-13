@@ -325,12 +325,10 @@ struct GalleryListView: View {
                     }
                 }
                 let countText = vm.resultCount.flatMap { $0.isEmpty ? nil : "约 \($0) 个结果" }
-                if countText != nil || vm.isModified {
-                    ResultSummaryBar(
-                        text: countText,
-                        resetTitle: vm.isModified ? "重置" : nil,
-                        onReset: vm.isModified ? resetConditions : nil
-                    )
+                if vm.isModified {
+                    ResultSummaryBar(text: countText, resetTitle: "重置") { resetConditions() }
+                } else if let countText {
+                    ResultSummaryBar(text: countText)
                 }
             }
         }

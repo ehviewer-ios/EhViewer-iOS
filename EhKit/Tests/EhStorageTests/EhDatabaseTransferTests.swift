@@ -41,6 +41,32 @@ private func makeAndroidV6Database(at path: String) throws {
 }
 
 @Suite struct EhDatabaseTransferTests {
+    @Test func importReportsIdentityAndDirectoryConflicts() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let src = dir.appendingPathComponent("backup.db")
+        let source = try makeDB()
+        try source.saveDownload(.init(gid: 1, token: "new"), dirname: "1-New")
+        try source.saveGalleryTags(GalleryTags(gid: 1, namespacedTags: ["language:chinese"]))
+        try source.saveDownload(.init(gid: 2, token: "same"), dirname: "2-Other")
+        try source.saveDownload(.init(gid: 3, token: "same"), dirname: "../Outside")
+        try source.saveDownload(.init(gid: 4, token: "same"), dirname: "Shared")
+        try source.exportDatabase(to: src, includeBlackListAndTags: true)
+        let db = try makeDB()
+        try db.putDownloadInfo(.init(gid: 1, token: "old"))
+        try db.saveDownload(.init(gid: 2, token: "same"), dirname: "2-Local")
+        try db.saveDownload(.init(gid: 5), dirname: "Shared")
+        let result = try db.importDatabase(from: src)
+        #expect(result.downloadIssues == [1: .identity, 2: .directory, 3: .directory, 4: .directory])
+        #expect(try db.downloadInfo(gid: 1)?.token == "old")
+        #expect(try db.queryGalleryTags(gid: 1) == nil)
+        #expect(try db.downloadDirname(gid: 1) == nil)
+        #expect(try db.downloadDirname(gid: 2) == "2-Local")
+        #expect(try db.downloadDirname(gid: 3) == nil)
+        #expect(try db.downloadDirname(gid: 4) == nil)
+        #expect(try db.downloadDirname(gid: 5) == "Shared")
+    }
+
     @Test func importAndroidDatabase() throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -84,7 +110,7 @@ private func makeAndroidV6Database(at path: String) throws {
         #expect(try db.downloadInfo(gid: 200)?.title == "Mine")
         #expect(s.downloads == 2)
 
-        // 目录名全部覆盖
+        // 本机尚无目录映射，且缺少令牌时允许补齐目录名
         #expect(try db.downloadDirname(gid: 200) == "200-overwritten")
         #expect(try db.downloadDirname(gid: 101) == "101-Gallery A")
 

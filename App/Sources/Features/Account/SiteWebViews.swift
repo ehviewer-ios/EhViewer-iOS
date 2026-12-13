@@ -318,16 +318,16 @@ struct EhWebView: UIViewRepresentable {
         coordinator.observation = nil
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate {
         var parent: EhWebView
         var observation: NSKeyValueObservation?
 
         init(_ parent: EhWebView) { self.parent = parent }
 
         func observe(_ webView: WKWebView) {
-            observation = webView.observe(\.estimatedProgress, options: [.new]) { [weak self] wv, _ in
-                let p = wv.estimatedProgress
-                DispatchQueue.main.async { self?.parent.progress = p }
+            observation = webView.observe(\.estimatedProgress, options: [.new]) { [weak self] _, change in
+                guard let progress = change.newValue else { return }
+                Task { @MainActor [weak self] in self?.parent.progress = progress }
             }
         }
 

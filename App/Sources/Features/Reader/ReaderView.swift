@@ -206,7 +206,7 @@ private struct ReaderChrome: View {
                     }
                     Spacer()
                     if config.showClock || config.showProgress || config.showBattery {
-                        ReaderStatusBadge(config: config, page: vm.currentPage, count: vm.pageCount)
+                        ReaderStatusBadge(config: config, pageLabel: vm.pageLabel, count: vm.pageCount)
                             .allowsHitTesting(false)
                     }
                 }
@@ -235,10 +235,10 @@ private struct ReaderChrome: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(vm.title).font(.headline).lineLimit(1)
                 if vm.pageCount > 0 {
-                    Text("\(vm.currentPage + 1) / \(vm.pageCount)")
+                    Text("\(vm.pageLabel) / \(vm.pageCount)")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
-                        .accessibilityLabel("第 \(vm.currentPage + 1) 页，共 \(vm.pageCount) 页")
+                        .accessibilityLabel("第 \(vm.pageLabel) 页，共 \(vm.pageCount) 页")
                 }
             }
             .accessibilityElement(children: .combine)
@@ -394,14 +394,14 @@ private struct ReaderPageBubble: View {
 /// 时钟 / 进度 / 电量角标。对应 Android `GalleryHeader`（clock / progress / battery）
 private struct ReaderStatusBadge: View {
     let config: ReaderConfig
-    let page: Int
+    let pageLabel: String
     let count: Int
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 30)) { context in
             HStack(spacing: 8) {
                 if config.showProgress {
-                    Text("\(page + 1)/\(count)")
+                    Text("\(pageLabel)/\(count)")
                 }
                 if config.showClock {
                     Text(context.date, format: .dateTime.hour().minute())

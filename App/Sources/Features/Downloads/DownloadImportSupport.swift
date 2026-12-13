@@ -29,92 +29,50 @@ enum DownloadImportKind: String, Identifiable {
 /// 执行导入（访问安全作用域资源）。对应 `DownloadArchiveImporter` / `DownloadAlbumImporter`
 @MainActor
 enum DownloadImporter {
-    struct Summary {
-        var imported = 0
-        var skipped = 0
-        var failures: [String] = []
-
-        var message: String {
-            var parts: [String] = []
-            if imported > 0 { parts.append("已导入 \(imported) 项") }
-            if skipped > 0 { parts.append("\(skipped) 项已存在") }
-            if !failures.isEmpty { parts.append("\(failures.count) 项失败") }
-            if parts.isEmpty { return "没有可导入的内容" }
-            var s = parts.joined(separator: "，")
-            if let first = failures.first { s += "：\(first)" }
-            return s
+    static func run(_ kind: DownloadImportKind, urls: [URL], label: String?, model: AppModel) async -> [DownloadCheck] {
+        guard !model.isMigratingDownloads, model.startupError == nil else {
+            return [.init(.failed, name: "下载目录不可用，请稍后再导入")]
         }
-    }
-
-    static func run(_ kind: DownloadImportKind, urls: [URL], label: String?, model: AppModel) async -> Summary {
-        guard !model.isMigratingDownloads else {
-            return Summary(failures: ["正在迁移下载，请稍后再导入"])
-        }
-        var summary = Summary()
         let manager = model.downloads
-        let restoreOriginalLabel = (label == nil)
+        var known = Set(manager.order)
+        var checks: [DownloadCheck] = []
+        func record(_ file: URL, _ result: Result<DownloadInfo, Error>) {
+            let name = file.lastPathComponent
+            switch result {
+            case .success(let info):
+                checks.append(.init(info, success: known.insert(info.gid).inserted ? .added : .repaired))
+            case .failure(SpiderImportError.alreadyImported):
+                checks.append(.init(.existing, name: name))
+            case .failure(SpiderImportError.conflict(let reason)):
+                checks.append(.init(.conflict, name: name, detail: reason))
+            case .failure(let error as DownloadConflict):
+                checks.append(.init(.conflict, name: name, detail: error.reason))
+            case .failure(let error):
+                checks.append(.init(.failed, name: name, detail: error.localizedDescription))
+            }
+        }
         let archiveDir = DownloadDisplay.importedArchiveDirectory(model)
         for url in urls {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            switch kind {
-            case .archive:
-                do {
-                    // 含 Eh 元数据的 CBZ 直接还原为原生下载项；普通压缩包复制进当前归档目录
-                    try await manager.importArchive(url, copyInto: archiveDir,
-                                                    label: label, restoreOriginalLabel: restoreOriginalLabel)
-                    summary.imported += 1
-                } catch {
-                    record(error, name: url.lastPathComponent, into: &summary)
-                }
-            case .folder:
-                // 若文件夹中是批量导出的 .cbz/.zip（含按标签分的子目录）且没有散图/画廊信息，直接批量导入全部压缩包
-                let isArchiveBundle: Bool = await Task.detached {
-                    DownloadManager.isArchiveBundleFolder(url)
-                }.value
-                if isArchiveBundle {
-                    let results = await manager.importArchivesInFolder(url, copyInto: archiveDir,
-                                                                       label: label,
-                                                                       restoreOriginalLabel: restoreOriginalLabel)
-                    for r in results {
-                        switch r {
-                        case .success: summary.imported += 1
-                        case let .failure(error): record(error, name: nil, into: &summary)
-                        }
+            do {
+                switch kind {
+                case .archive:
+                    record(url, .success(try await manager.importArchive(url, copyInto: archiveDir, label: label)))
+                case .folder:
+                    let bundle = await Task.detached { DownloadManager.isArchiveBundleFolder(url) }.value
+                    if bundle {
+                        _ = await manager.importArchivesInFolder(url, copyInto: archiveDir, label: label, onItem: record)
+                    } else {
+                        record(url, .success(try await manager.importFolder(url, label: label)))
                     }
-                } else {
-                    do {
-                        try await manager.importFolder(url, label: label, move: false,
-                                                       restoreOriginalLabel: restoreOriginalLabel)
-                        summary.imported += 1
-                    } catch {
-                        record(error, name: url.lastPathComponent, into: &summary)
-                    }
+                case .downloadRoot:
+                    _ = await manager.importDownloadRoot(url, label: label, onItem: record)
                 }
-            case .downloadRoot:
-                let results = await manager.importDownloadRoot(url, label: label, move: false,
-                                                               restoreOriginalLabel: restoreOriginalLabel)
-                for r in results {
-                    switch r {
-                    case .success: summary.imported += 1
-                    case let .failure(error): record(error, name: nil, into: &summary)
-                    }
-                }
-            }
+            } catch { record(url, .failure(error)) }
         }
-        if summary.imported > 0 {
-            model.downloadTags.refresh(model)
-        }
-        return summary
-    }
-
-    private static func record(_ error: Error, name: String?, into summary: inout Summary) {
-        if let e = error as? SpiderImportError, e == .alreadyImported {
-            summary.skipped += 1
-            return
-        }
-        let msg = error.localizedDescription
-        summary.failures.append(name.map { "\($0)（\(msg)）" } ?? msg)
+        if checks.contains(where: { $0.gid != nil }) { model.downloadTags.refresh(model) }
+        return checks
     }
 
     /// 删除下载项；deleteFiles 时一并删除导入时复制进当前归档目录（私有或公开）的压缩包

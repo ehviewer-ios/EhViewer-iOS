@@ -121,6 +121,81 @@ import Testing
         #expect(dm.downloadState(2) == DownloadInfo.stateFinish)
     }
 
+    @Test func lastMissingPageKeepsNodeAndAttemptAfterYield() async throws {
+        let dirs = TestDirs()
+        defer { dirs.cleanup() }
+        let logs = LockedBox<[String]>([])
+        let a = FakeProvider(gid: 1, pages: 44, perPage: 44)
+        let b = FakeProvider(gid: 2, pages: 1)
+        let gate = AsyncGate()
+        let first = LockedBox(true)
+        a.imageHook = { index, _, _ in
+            guard index == 3, first.withLock({ old in defer { old = false }; return old }) else { return }
+            await gate.wait()
+            throw URLError(.timedOut)
+        }
+        let dm = try manager([a, b], dirs, logs: logs)
+        await dm.registry.updateEnvironment {
+            $0.settings.workerCount = 2
+            $0.settings.downloadTimeout = 30
+        }
+        dm.startDownload(galleryInfo(1), label: nil)
+        dm.startDownload(galleryInfo(2), label: nil)
+        dm.enterBackground()
+        let onlyFourthPageMissing = await eventually { dm.downloadInfo(1)?.finished == 43 }
+        await gate.release()
+        try #require(onlyFourthPageMissing)
+        try #require(await eventually { dm.isIdle })
+        #expect(dm.downloadState(1) == DownloadInfo.stateFinish)
+        #expect(dm.downloadState(2) == DownloadInfo.stateFinish)
+        #expect(a.with { $0.downloads.sorted() } == (Array(0..<44) + [3]).sorted())
+        #expect(a.with { $0.htmlURLs.last?.hasSuffix("/1-4?nl=apikey3") } == true)
+        #expect(logs.get.contains { $0.contains("第 4 页等待超时，画廊移至队尾") })
+        #expect(logs.get.contains { $0.contains("第 4 页 图片 2/5 收到响应") })
+        #expect(!logs.get.contains { $0.contains("失败 0 页") || $0.contains("apikey3") })
+    }
+
+    @Test func yieldingDoesNotGrantExtraAttempts() async throws {
+        let dirs = TestDirs()
+        defer { dirs.cleanup() }
+        let a = FakeProvider(gid: 1, pages: 1)
+        let b = FakeProvider(gid: 2, pages: 1)
+        a.imageHook = { _, _, _ in throw URLError(.timedOut) }
+        let dm = try manager([a, b], dirs)
+        dm.startDownload(galleryInfo(1), label: nil)
+        dm.startDownload(galleryInfo(2), label: nil)
+        try #require(await eventually { dm.isIdle })
+        #expect(dm.downloadState(1) == DownloadInfo.stateFailed)
+        #expect(dm.downloadState(2) == DownloadInfo.stateFinish)
+        #expect(a.with { $0.downloads.count } == GalleryLoader.maxAttempts)
+        #expect(a.with { $0.htmlURLs.last?.hasSuffix("?nl=nlkey1&nl=nlkey2&nl=nlkey3&nl=nlkey4") } == true)
+    }
+
+    @Test func stoppingYieldedGalleryClearsRetryState() async throws {
+        let dirs = TestDirs()
+        defer { dirs.cleanup() }
+        let a = FakeProvider(gid: 1, pages: 1)
+        let b = FakeProvider(gid: 2, pages: 1)
+        let first = LockedBox(true)
+        a.imageHook = { _, _, _ in
+            if first.withLock({ old in defer { old = false }; return old }) { throw URLError(.timedOut) }
+        }
+        let gate = AsyncGate()
+        b.gate = gate
+        let dm = try manager([a, b], dirs)
+        dm.startDownload(galleryInfo(1), label: nil)
+        dm.startDownload(galleryInfo(2), label: nil)
+        let yielded = await eventually { dm.currentGid == 2 && dm.waitList == [1] }
+        dm.stopDownload(1)
+        dm.startDownload(galleryInfo(1), label: nil)
+        await gate.release()
+        try #require(yielded)
+        try #require(await eventually { dm.isIdle })
+        #expect(dm.downloadState(1) == DownloadInfo.stateFinish)
+        let urls = a.with { $0.htmlURLs }
+        #expect(urls.count == 2 && urls.first == urls.last)
+    }
+
     @Test func delayedGrantResumesWithoutForegroundOrStoppedItems() async throws {
         let dirs = TestDirs()
         defer { dirs.cleanup() }
@@ -224,5 +299,56 @@ import Testing
         #expect(speed.partialPageProgress == 0)
         speed.reset()
         #expect(speed.receivedBytes == 0)
+    }
+
+    @Test func systemProgressKeepsMovingWhenPageCountGrows() {
+        var progress = DownloadTaskProgress()
+        progress.update(processed: 940, total: 1000)
+        let before = progress.completedUnits
+        #expect(before == DownloadTaskProgress.totalUnits * 94 / 100)
+        // 下一本拿到真实页数，直接相除会退到 77%。后续每一页都应该推进实时活动。
+        progress.update(processed: 940, total: 1220)
+        #expect(progress.completedUnits == before)
+        for page in 941..<1220 {
+            let previous = progress.completedUnits
+            progress.update(processed: Int64(page), total: 1220)
+            #expect(progress.completedUnits > previous)
+            #expect(progress.completedUnits < DownloadTaskProgress.totalUnits)
+        }
+        let last = progress.completedUnits
+        for _ in 0..<30 { progress.update(processed: 1219, total: 1220) }
+        #expect(progress.completedUnits == last)
+    }
+
+    @Test func liveProgressContinuesAfterFailedGalleryAndRetry() {
+        var progress = DownloadTaskProgress()
+        progress.update(processed: 9, total: 30)
+        progress.update(processed: 10, total: 30)
+        let afterFailure = progress.completedUnits
+        progress.update(processed: 11, total: 30)
+        #expect(progress.completedUnits > afterFailure)
+        let prior = progress.completedUnits
+        progress.update(processed: 8, total: 30)
+        #expect(progress.completedUnits == prior)
+        progress.update(processed: 9, total: 30)
+        #expect(progress.completedUnits > prior)
+        progress.update(processed: 30, total: 30)
+        #expect(progress.completedUnits < DownloadTaskProgress.totalUnits)
+        #expect(DownloadTaskProgress().completedUnits == 0)
+    }
+
+    @Test func recoveryShowsOnlyCurrentWork() {
+        var item = DownloadInfo(gid: 12, title: "secret", state: DownloadInfo.stateDownload)
+        item.finished = 4
+        item.total = 44
+        #expect(DownloadTaskProgress.recoveryDescription(current: item, waiting: 2, hasArchives: false)
+                == "当前 4/44 页 · 2 个画廊等待中")
+        item.finished = 5
+        #expect(DownloadTaskProgress.recoveryDescription(current: item, waiting: 0, hasArchives: false)
+                == "当前 5/44 页")
+        item.state = DownloadInfo.stateFailed
+        #expect(DownloadTaskProgress.recoveryDescription(current: item, waiting: 0, hasArchives: true)
+                == "正在处理归档")
+        #expect(DownloadTaskProgress.recoveryDescription(current: nil, waiting: 0, hasArchives: false) == nil)
     }
 }

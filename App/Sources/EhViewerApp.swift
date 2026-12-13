@@ -1,5 +1,12 @@
 import SwiftUI
 
+#if EH_OFFLINE_TESTS
+/// 测试宿主不创建生产数据库、注册后台任务或发起首页请求。
+@main
+struct OfflineTestHost: App {
+    var body: some Scene { WindowGroup { Color.clear } }
+}
+#else
 @main
 struct EhViewerApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
@@ -29,3 +36,4 @@ struct EhViewerApp: App {
         }
     }
 }
+#endif

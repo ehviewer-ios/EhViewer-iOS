@@ -42,8 +42,23 @@ import Testing
 
     @Test func brokenArchiverReturnsPartial() {
         let d = ArchiveParser.parseArchiver("<html><body><div id=\"db\"><h1>t</h1></div></body></html>", site: .ex)
-        #expect(d.funds == "t")
+        #expect(d.funds == nil)
         #expect(d.originalUrl == nil)
+    }
+
+    @Test func reorderedFormsAndSidebarFunds() {
+        let html = """
+        <div id="db"><h1>Album</h1><p>Download cost: 20 GP</p>
+        <div><div><strong>5 GP</strong></div><form action="/small"><input name="dltype" value="res"></form>
+        <p>Size: <strong>1 MiB</strong></p></div>
+        <div><div><strong>20 GP</strong></div><form action="/full"><input name="dltype" value="org"></form>
+        <p>Size: <strong>8 MiB</strong></p></div></div>
+        """
+        let d = ArchiveParser.parseArchiver(html + "<aside id='sidebar'><p>Available: 1,500 GP</p></aside>", site: .e)
+        #expect(d.funds == "Available: 1,500 GP")
+        #expect(d.originalCost == "20 GP" && d.originalUrl == "/full" && d.originalSize == "8 MiB")
+        #expect(d.resampleCost == "5 GP" && d.resampleUrl == "/small" && d.resampleSize == "1 MiB")
+        #expect(ArchiveParser.parseArchiver(html, site: .ex).funds == nil)
     }
 
     @Test func downloadFlow() throws {

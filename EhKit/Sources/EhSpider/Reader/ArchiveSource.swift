@@ -10,6 +10,7 @@ public enum SpiderImportError: Error, Sendable, Equatable, LocalizedError {
     case notADirectory
     case noImages
     case alreadyImported
+    case conflict(String)
     /// 下载目录不可用（对应 settings_download_invalid_download_location）
     case downloadLocationUnavailable
     case copyFailed(String)
@@ -21,6 +22,7 @@ public enum SpiderImportError: Error, Sendable, Equatable, LocalizedError {
         case .notADirectory: return SpiderMessages.notFolder
         case .noImages: return "没有找到图片"
         case .alreadyImported: return "已经导入过"
+        case let .conflict(reason): return reason
         case .downloadLocationUnavailable: return "下载目录不可用"
         case let .copyFailed(msg): return "复制失败：\(msg)"
         }
@@ -163,16 +165,19 @@ public actor ArchiveSource: ReaderPageSource {
     public func setPreloadCount(_ count: Int) {}
 
     public func startPage() -> Int {
-        if let store = startPageStore, let gid = startPageKey, let info = store.read(gid: gid) { return info.startPage }
+        if let store = startPageStore, let gid = startPageKey, let info = store.read(gid: gid),
+           info.gid == gid, info.token == "archive" {
+            return min(max(0, info.startPage), max(0, (entries?.count ?? info.pages) - 1))
+        }
         return memoryStartPage
     }
 
     public func putStartPage(_ page: Int) {
         memoryStartPage = page
         guard let store = startPageStore, let gid = startPageKey else { return }
-        var info = store.read(gid: gid) ?? SpiderInfo(gid: gid, token: "archive", pages: max(entries?.count ?? 1, 1))
-        info.startPage = page
-        store.write(info)
+        let count = max(entries?.count ?? 1, 1)
+        let start = min(max(0, page), count - 1)
+        store.write(SpiderInfo(startPage: start, gid: gid, token: "archive", pages: count))
     }
 
     public nonisolated func imageFilename(at index: Int) -> String {

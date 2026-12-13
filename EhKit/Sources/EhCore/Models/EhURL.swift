@@ -39,6 +39,10 @@ public enum EhURL {
         site.host + "s/\(pToken)/\(gid)-\(index + 1)"
     }
 
+    public static func multiPageViewer(_ site: EhSite, gid: Int64, token: String) -> String {
+        site.host + "mpv/\(gid)/\(token)/"
+    }
+
     public static func addFavorites(_ site: EhSite, gid: Int64, token: String) -> String {
         site.host + "gallerypopups.php?gid=\(gid)&t=\(token)&act=addfav"
     }

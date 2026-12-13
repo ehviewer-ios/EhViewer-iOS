@@ -24,7 +24,7 @@ struct ImageSearchSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    PhotosPicker(selection: $item, matching: .images, photoLibrary: .shared()) {
+                    PhotosPicker(selection: $item, matching: .images, photoLibrary: .shared()) { [image, loading] in
                         ZStack {
                             if let image {
                                 Image(uiImage: image)

@@ -1,6 +1,7 @@
 import SwiftUI
 import EhCore
 import EhStorage
+import EhSpider
 
 /// 历史标签页。对应 Android `HistoryScene`：
 /// 列表（`observeHistory`，按时间降序，今天 / 昨天 / 更早 分组并显示浏览时间）、点击进入详情、
@@ -208,27 +209,17 @@ struct HistoryTab: View {
             info.favoriteSlot = -1
             info.favoriteName = "本地收藏"
         }
-        return NavigationLink(value: Route.gallery(info)) {
-            GalleryRow(info: info, thumbWidth: model.setting(\.detailSize) == .short ? 64 : 84) {
-                HStack(spacing: 6) {
-                    Image(systemName: "clock").font(.caption2)
-                    Text(timeText(h, bucket: bucket)).font(.caption2.monospacedDigit())
-                    Spacer()
-                    if let state = model.downloadState(gid: info.gid) {
-                        GalleryDownloadBadge(state: state)
-                    }
-                }
-                .foregroundStyle(.secondary)
-            }
-        }
+        return HistoryEntry(info: info, time: timeText(h, bucket: bucket))
         .contextMenu {
-            GalleryContextMenu(info: info, onFavoriteChanged: { slot, name in
-                if slot >= 0 {
-                    favOverrides[info.gid] = (slot, name)
-                } else {
-                    favOverrides.removeValue(forKey: info.gid)
-                }
-            })
+            if !info.token.isEmpty, info.token != DownloadManager.localToken {
+                GalleryContextMenu(info: info, onFavoriteChanged: { slot, name in
+                    if slot >= 0 {
+                        favOverrides[info.gid] = (slot, name)
+                    } else {
+                        favOverrides.removeValue(forKey: info.gid)
+                    }
+                })
+            }
             Section {
                 Button(role: .destructive) {
                     delete(h)
@@ -237,7 +228,9 @@ struct HistoryTab: View {
                 }
             }
         } preview: {
-            GalleryContextPreview(info: info).environment(model)
+            if !info.token.isEmpty, info.token != DownloadManager.localToken {
+                GalleryContextPreview(info: info).environment(model)
+            }
         }
         .swipeActions(edge: .trailing) {
             Button(role: .destructive) {
@@ -282,6 +275,54 @@ struct HistoryTab: View {
             clearedTick += 1
         } catch {
             model.toast.error(error)
+        }
+    }
+}
+
+/// 对应 Android HistoryScene。独立按钮避免阅读与详情同时触发，进度只为可见行加载。
+private struct HistoryEntry: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.navigate) private var navigate
+    let info: GalleryInfo
+    let time: String
+    @State private var page: Int?
+
+    var body: some View {
+        let local = info.token.isEmpty || info.token == DownloadManager.localToken
+        let showProgress = model.setting(\.showReadProgress)
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                if local { model.resumeReading(info) }
+                else { navigate(.gallery(info)) }
+            } label: {
+                GalleryRow(info: info, thumbWidth: model.setting(\.detailSize) == .short ? 64 : 84) {
+                    HStack(spacing: 6) {
+                        Label(time, systemImage: "clock").font(.caption2.monospacedDigit())
+                        Spacer()
+                        if let state = model.downloadState(gid: info.gid) { GalleryDownloadBadge(state: state) }
+                    }
+                    .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Button { model.resumeReading(info) } label: {
+                HStack {
+                    if showProgress, let page {
+                        Text("上次读到第 \(page + 1) 页").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Label(page == nil ? "阅读" : "继续阅读", systemImage: "book").font(.subheadline.weight(.medium))
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityIdentifier("history-read-\(info.gid)")
+        }
+        .task(id: model.readingProgressRevision) {
+            let progress = await model.readProgress(gid: info.gid, token: info.token)
+            if !Task.isCancelled { page = progress }
         }
     }
 }

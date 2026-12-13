@@ -11,6 +11,7 @@ struct ReaderConfig: Equatable {
     var scaling: EhSettings.PageScaling
     var startPosition: EhSettings.StartPosition
     var showPageInterval: Bool
+    var landscapeSpreads: Bool
     var volumePage: Bool
     var reverseVolumePage: Bool
     var keepScreenOn: Bool
@@ -31,6 +32,7 @@ struct ReaderConfig: Equatable {
         scaling = model.setting(\.pageScaling)
         startPosition = model.setting(\.startPosition)
         showPageInterval = model.setting(\.showPageInterval)
+        landscapeSpreads = model.setting(\.landscapeSpreads)
         volumePage = model.setting(\.volumePage)
         reverseVolumePage = model.setting(\.reverseVolumePage)
         keepScreenOn = model.setting(\.keepScreenOn)
@@ -54,6 +56,8 @@ final class ReaderViewModel {
     private(set) var title: String
     private(set) var pageCount = 0
     private(set) var currentPage = 0
+    var showingSpread = false
+    var pageLabel: String { ReaderSpread.pageLabel(currentPage, pages: pageCount, paired: showingSpread) }
     private(set) var isPreparing = true
     private(set) var loadError: String?
     /// 工具栏。VoiceOver 运行时默认显示（读屏用户无法感知点按区域）
@@ -99,7 +103,7 @@ final class ReaderViewModel {
         self.request = request
         switch request.source {
         case let .gallery(info): title = info.title ?? info.titleJpn ?? "\(info.gid)"
-        case let .directory(_, title), let .archive(_, title, _): self.title = title
+        case let .directory(_, title, _), let .archive(_, title, _): self.title = title
         }
     }
 
@@ -152,12 +156,14 @@ final class ReaderViewModel {
             galleryLoader = loader
             src = loader
             stream = events
-        case let .directory(url, _):
+        case let .directory(url, _, gid):
+            if let info = model.downloads.downloadInfo(gid) { try? model.database.putHistoryInfo(info.galleryInfo) }
             if url.startAccessingSecurityScopedResource() { securityScopedURL = url }
             let s = LocalDirectorySource(directory: url)
             stream = s.events
             src = s
         case let .archive(url, _, gid):
+            if let gid, let info = model.downloads.downloadInfo(gid) { try? model.database.putHistoryInfo(info.galleryInfo) }
             if url.startAccessingSecurityScopedResource() { securityScopedURL = url }
             let s = ArchiveSource(archiveURL: url, startPageStore: model.downloads.spiderInfoCache, gid: gid)
             stream = s.events
@@ -209,6 +215,7 @@ final class ReaderViewModel {
         let src = source
         let loader = galleryLoader
         let registry = model?.loaderRegistry
+        let app = model
         let page = currentPage
         let hasPages = pageCount > 0
         let scoped = securityScopedURL
@@ -216,7 +223,10 @@ final class ReaderViewModel {
         galleryLoader = nil
         model = nil
         Task {
-            if let src, hasPages { await src.putStartPage(page) }
+            if let src, hasPages {
+                await src.putStartPage(page)
+                app?.readingProgressRevision &+= 1
+            }
             if let loader, let registry {
                 await registry.release(loader, mode: .read)
             } else {

@@ -61,7 +61,7 @@ Ehviewer_CN_SXJ 只有 Android 版，这个项目把它移植到 iPhone 和 iPad
 - **行为一致、数据互通**：
   - 业务逻辑逐个对照 Android 源码翻译，包括 HTML 解析、搜索 URL 构造、阅读加载调度（SpiderQueen）、下载管理、`.ehviewer` 文件格式、数据库表结构和 Wi-Fi 互传协议。
   - 因此可以导入 Android 版的下载目录、数据和设置，也能和 Android 设备通过 Wi-Fi 互传下载内容。
-  - Android 版的单元测试样本和断言也移植了过来，EhKit 目前有近 400 个单元测试。
+  - Android 版的单元测试样本和断言也移植了过来，EhKit 目前有超过 450 个单元测试。
 - **按 iOS 习惯设计界面**：底部标签栏、搜索栏、长按菜单、sheet、左右滑动操作，参照 Apple 人机界面指南（HIG）。
 
 ## 功能
@@ -70,8 +70,9 @@ Ehviewer_CN_SXJ 只有 Android 版，这个项目把它移植到 iPhone 和 iPad
 |---|---|
 | 浏览 | 首页、订阅、热门、排行榜、News；列表与网格两种布局；关键词、上传者、标签搜索；标签中文翻译建议；高级搜索；图片搜索；快速搜索；按页码或日期跳页 |
 | 详情 | 信息、标签（中文翻译）、收藏（云端 0–9 或本地）、评分、评论（发表、编辑、投票）、预览、种子、归档下载（自动解压入库）、新版本、相似画廊 |
-| 阅读器 | 左→右 / 右→左翻页、纵向条漫；缩放模式与起始位置；降采样解码；GIF；自动翻页；音量键与键盘翻页；亮度；保存到相册、分享；屏幕方向锁定 |
-| 下载 | 标签管理、批量操作、排序与筛选、按标题与标签搜索（语法与站点相同，带标签建议）、完成通知；导入 zip、文件夹或 Android 下载目录；恢复下载项、清理冗余、清理无效 |
+| 阅读器 | 左→右 / 右→左翻页、纵向条漫、iPad 横屏双页；缩放模式与起始位置；降采样解码；GIF；自动翻页；音量键与键盘翻页；亮度；保存到相册、分享；屏幕方向锁定 |
+| 历史 | 显示上次阅读页码，直接继续阅读画廊、本地相册和压缩包 |
+| 下载 | 标签管理、批量操作、排序与筛选、按标题与标签搜索（语法与站点相同，带标签建议）、完成通知；导入 zip、文件夹或 Android 下载目录；查看恢复明细、重新关联缺失文件、清理冗余、清理无效 |
 | 后台下载 | iOS 26 及以上：切到后台或锁屏后继续下载，系统在锁屏和灵动岛上显示进度。iOS 17、18：切到后台后只能继续约 30 秒，之后在系统允许时继续。详见[常见问题](#常见问题) |
 | 账号 | 账号密码、Cookie、网页三种登录；额度查询与重置；我的标签；uconfig |
 | 网络 | 域前置（直连 IP、不发 SNI，按真实域名校验证书）、内置 hosts、自定义 hosts、DoH、HTTP/SOCKS 代理 |
@@ -209,6 +210,7 @@ open EhViewer.xcodeproj
   - 数据：Android 版导出的数据文件，在 我的 → 设置 → 高级 → 导入数据 中导入。导入内容包括下载列表、历史、快速搜索、本地收藏、过滤器等。
   - 设置：我的 → 设置 → 高级 → 导入 Android 设置，选择 Android 端 `shared_prefs` 文件夹中的 `com.xjs.ehviewer_preferences.xml`。
 - **下载位置**　新安装默认将下载和导入的压缩包保存在 App 私有目录，并排除 iCloud 备份。旧版升级时，原来可见的下载仍然可见。可在“我的 → 设置 → 下载”中切换“在‘文件’中隐藏下载”。关闭后可在“文件 → 我的 iPhone → EhViewer”下查看 `download` 和 `archive`。若两处有同名项目，App 会停止整批迁移。请先备份并核对原件。
+- **重新关联**　长按暂停或已完成的下载项，选择“检查文件与重新关联”。有缺失或冲突时，可选择原画廊目录或 CBZ。普通本地相册和压缩包需要自行核对内容。操作保留原文件。
 - **恢复和清理**　导入数据库和 Android 下载目录可以按任意顺序进行。若文件已经在下载目录中，请先使用“恢复下载项”。“清理冗余文件”只会列出经过核对的未入库画廊目录。确认删除前请检查清单。
 
 ## 常见问题
@@ -275,6 +277,7 @@ EhKit/            SwiftPM 包（非 UI 逻辑，单元测试用 Swift Testing）
   EhSpider        阅读加载器、下载管理、归档下载与解压、导入
   EhTransfer      Wi-Fi 互传（Network.framework）
 App/              SwiftUI 应用（阅读器为 UIKit）
+AppTests/         离线集成测试
 AppUITests/       UI 测试
 Config/           构建设置（xcconfig），本机签名设置在 Signing.xcconfig
 project.yml       XcodeGen 工程定义（project-uitests.yml 另加 UI 测试 target）
@@ -285,6 +288,7 @@ docs/             移植规范（PORTING.md）与 App 设计（APP_DESIGN.md）
 ### 编译与测试
 
 - 单元测试：`cd EhKit && swift test`。macOS 上需要完整的 Xcode；也能在装了 Swift 6 工具链的 Linux 上跑。
+- 运行 `scripts/test-app.sh` 测试 iPhone，运行 `SIM_FAMILY=iPad scripts/test-app.sh` 测试 iPad。两者都使用离线数据。
 - 模拟器编译：`scripts/build-sim.sh`，输出错误摘要。
 - 模拟器运行并截图：`scripts/sim-run.sh shot.png 10`，截图在 `build/shots/`。
 - UI 测试：`scripts/ui-test.sh`。

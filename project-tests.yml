@@ -1,0 +1,33 @@
+# 离线集成测试工程。仅该工程启用空白测试宿主，正常构建和 UI 测试保持原入口。
+include:
+  - project.yml
+
+targets:
+  EhViewer:
+    settings:
+      base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) EH_OFFLINE_TESTS"
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.ehviewer-ios.test-host
+  EhViewerTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: AppTests
+    dependencies:
+      - target: EhViewer
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.ehviewer-ios.tests
+        SWIFT_VERSION: "5.0"
+
+schemes:
+  EhViewerTests:
+    build:
+      targets:
+        EhViewer: all
+        EhViewerTests: [test]
+    test:
+      config: Debug
+      targets:
+        - EhViewerTests

@@ -7,6 +7,7 @@ public enum DownloadNotificationKind: String, Sendable, Hashable {
     case galleryFinished = "gallery_finished"
     case archiveFailed = "archive_failed"
     case archiveFinished = "archive_finished"
+    case batchProgress = "batch_progress"
     case batchSummary = "batch_summary"
     case suspended = "suspended"
     case quota509 = "quota_509"
@@ -61,7 +62,7 @@ public struct DownloadNotificationSnapshot: Sendable, Hashable {
     public var visibleFailedArchiveGids: Set<Int64>
     /// 队列是否因后台时间耗尽 / 系统资源回收而暂挂等待恢复
     public var isSuspended: Bool
-    /// 是否有活跃下载（画廊或归档）
+    /// 是否有活跃下载（含等待和解压，不含手动暂停的归档）
     public var hasActiveDownloads: Bool
     /// App 当前是否位于前台活跃状态
     public var isAppActive: Bool
@@ -110,6 +111,55 @@ public struct BatchSummaryNotificationUpdate: Sendable, Hashable {
         self.succeededCount = succeededCount
         self.failedGalleryGids = failedGalleryGids
         self.failedArchiveGids = failedArchiveGids
+    }
+}
+
+/// 对应 Android DownloadService 的批次通知。画廊和归档共用一条通知，同一本只计最后一次结果。
+public struct DownloadNotificationBatch: Sendable {
+    public enum Result: Sendable {
+        case succeeded, galleryFailed, archiveFailed
+    }
+
+    private var results: [Int64: Result] = [:]
+
+    public init() {}
+
+    /// 传入 nil 表示该项重新入队，等待新的结果。
+    public mutating func record(_ result: Result?, for gid: Int64) {
+        results[gid] = result
+    }
+
+    public mutating func dismissArchiveFailure(for gid: Int64) {
+        if results[gid] == .archiveFailed { results[gid] = nil }
+    }
+
+    /// 实时活动和普通后台通知共用一份统计。
+    public var progressCounts: String? {
+        guard !results.isEmpty else { return nil }
+        let succeeded = results.values.reduce(0) { $1 == .succeeded ? $0 + 1 : $0 }
+        let failed = results.count - succeeded
+        return failed == 0 ? "已完成 \(succeeded) 项" : "已完成 \(succeeded) 项，失败 \(failed) 项"
+    }
+
+    /// 保留当前页数和等待数量，避免上一项失败时正文停在失败提示。
+    public func progressBody(_ detail: String) -> String {
+        [progressCounts, detail].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    /// 只有两类任务都结束时才取走统计。进度事件和队列切换不能提前清空结果。
+    public mutating func finishIfIdle(hasActiveDownloads: Bool) -> BatchSummaryNotificationUpdate? {
+        guard !hasActiveDownloads, !results.isEmpty else { return nil }
+        defer { results.removeAll() }
+        let galleries = results.compactMap { $0.value == .galleryFailed ? $0.key : nil }.sorted()
+        let archives = results.compactMap { $0.value == .archiveFailed ? $0.key : nil }.sorted()
+        let failed = galleries.count + archives.count
+        let succeeded = results.count - failed
+        let content = DownloadNotificationReconciler.batchSummaryContent(succeeded: succeeded, failed: failed)
+        return BatchSummaryNotificationUpdate(
+            identifier: DownloadNotificationReconciler.batchSummaryIdentifier,
+            title: content.title, body: content.body, succeededCount: succeeded,
+            failedGalleryGids: galleries, failedArchiveGids: archives
+        )
     }
 }
 
@@ -216,7 +266,7 @@ public enum DownloadNotificationReconciler {
 
             case .galleryFinished:
                 guard let gid = item.gid else { continue }
-                if snapshot.galleryStates[gid] != DownloadInfo.stateFinish {
+                if snapshot.hasActiveDownloads || snapshot.galleryStates[gid] != DownloadInfo.stateFinish {
                     toRemove.append(item.identifier)
                 }
 
@@ -228,7 +278,7 @@ public enum DownloadNotificationReconciler {
 
             case .archiveFinished:
                 guard let gid = item.gid else { continue }
-                if snapshot.activeArchiveGids.contains(gid) || snapshot.galleryStates[gid] == nil {
+                if snapshot.hasActiveDownloads || snapshot.activeArchiveGids.contains(gid) || snapshot.galleryStates[gid] == nil {
                     toRemove.append(item.identifier)
                 }
 
@@ -242,7 +292,17 @@ public enum DownloadNotificationReconciler {
                     toRemove.append(item.identifier)
                 }
 
+            case .batchProgress:
+                if snapshot.isAppActive || snapshot.isSuspended || !snapshot.hasActiveDownloads {
+                    toRemove.append(item.identifier)
+                }
+
             case .batchSummary:
+                // 新一轮已由实时活动或静默进度接管，上一轮的汇总不再并列显示。
+                if snapshot.hasActiveDownloads {
+                    toRemove.append(item.identifier)
+                    continue
+                }
                 let trackedFailedGalleries = uniquePreservingOrder(item.batchFailedGalleryGids)
                 let trackedFailedArchives = uniquePreservingOrder(item.batchFailedArchiveGids)
                 let hasTrackedFailures = !trackedFailedGalleries.isEmpty || !trackedFailedArchives.isEmpty

@@ -94,14 +94,13 @@ struct OverlayWindowInstaller: UIViewRepresentable {
 final class SceneActivity {
     enum Phase { case active, inactive, background }
     private(set) var phase: Phase
-    @ObservationIgnored private var observers: [NSObjectProtocol] = []
+    @ObservationIgnored private var observers: [NotificationObservation] = []
 
     init(scene: UIScene) {
         phase = scene.activationState == .foregroundActive ? .active
             : (scene.activationState == .background ? .background : .inactive)
-        let nc = NotificationCenter.default
-        func on(_ name: Notification.Name, _ handler: @escaping @MainActor (SceneActivity) -> Void) {
-            observers.append(nc.addObserver(forName: name, object: scene, queue: .main) { [weak self] _ in
+        func on(_ name: Notification.Name, _ handler: @escaping @MainActor @Sendable (SceneActivity) -> Void) {
+            observers.append(NotificationObservation(name, object: scene) { [weak self] _ in
                 MainActor.assumeIsolated { if let self { handler(self) } }
             })
         }
@@ -109,10 +108,6 @@ final class SceneActivity {
         on(UIScene.willDeactivateNotification) { $0.phase = .inactive }
         on(UIScene.didEnterBackgroundNotification) { $0.phase = .background }
         on(UIScene.willEnterForegroundNotification) { $0.phase = .inactive }
-    }
-
-    deinit {
-        for obs in observers { NotificationCenter.default.removeObserver(obs) }
     }
 }
 

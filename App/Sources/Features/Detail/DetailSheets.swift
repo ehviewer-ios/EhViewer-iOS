@@ -387,12 +387,9 @@ struct ArchiveSheet: View {
             }
 
             if let a = archiver {
-                if let funds = a.funds, !funds.isEmpty {
-                    Section {
-                        LabeledContent("当前拥有", value: funds)
-                    } header: {
-                        Text("账户")
-                    }
+                Section {
+                    LabeledContent("画廊", value: model.title(of: detail.info))
+                    LabeledContent("当前拥有", value: a.funds.flatMap { $0.isEmpty ? nil : $0 } ?? "余额未知")
                 }
                 Section {
                     archiveOption(title: "原始档案", cost: a.originalCost, size: a.originalSize,
@@ -477,18 +474,13 @@ struct ArchiveSheet: View {
     private func load() async {
         loading = true
         defer { loading = false }
-        let api = model.api
-        let url = archiveUrl
-        let gid = detail.gid, token = detail.token
-        async let a = archiveCapture { try await api.getArchiver(url: url, gid: gid, token: token) }
-        async let h = archiveCapture { try await api.getArchiveList(url: url, gid: gid, token: token) }
-        let (ra, rh) = await (a, h)
-        archiver = try? ra.get()
-        hath = try? rh.get()
-        if archiver == nil, hath == nil {
-            if case let .failure(e) = ra { error = e }
-        } else {
+        do {
+            let options = try await model.api.archiveOptions(url: archiveUrl, gid: detail.gid, token: detail.token)
+            archiver = options.0
+            hath = options.1
             error = nil
+        } catch {
+            self.error = error
         }
     }
 
@@ -534,10 +526,6 @@ struct ArchiveSheet: View {
             }
         }
     }
-}
-
-private func archiveCapture<T: Sendable>(_ body: @Sendable () async throws -> T) async -> Result<T, Error> {
-    do { return .success(try await body()) } catch { return .failure(error) }
 }
 
 // MARK: - 画廊信息（对应 GalleryInfoScene）

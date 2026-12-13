@@ -111,6 +111,8 @@ public enum ImageFiles {
         if b.count >= 3, b[0] == 0xFF, b[1] == 0xD8, b[2] == 0xFF { return ".jpg" }
         if b.count >= 8, b[0 ..< 8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] { return ".png" }
         if b.count >= 6, b[0 ..< 4] == [0x47, 0x49, 0x46, 0x38] { return ".gif" }
+        if b.count >= 12, b[4..<8].elementsEqual("ftyp".utf8),
+           b[8..<12].elementsEqual("avif".utf8) || b[8..<12].elementsEqual("avis".utf8) { return ".avif" }
         if b.count >= 12, b[0 ..< 4] == [0x52, 0x49, 0x46, 0x46], b[8 ..< 12] == [0x57, 0x45, 0x42, 0x50] { return ".webp" }
         return nil
     }

@@ -43,6 +43,7 @@ final class WebProfileFetcher: NSObject, WKNavigationDelegate {
 }
 
 /// 网页数据存储中的站点 Cookie 管理（退出登录时清除）
+@MainActor
 enum WebSiteData {
     static func clearEhCookies() async {
         let store = WKWebsiteDataStore.default().httpCookieStore

@@ -48,7 +48,7 @@ struct ReaderRequest: Identifiable, Hashable {
         /// 在线画廊（若已下载会自动读取下载目录）
         case gallery(GalleryInfo)
         /// 本地目录（导入的文件夹）
-        case directory(URL, title: String)
+        case directory(URL, title: String, gid: Int64)
         /// zip 归档
         case archive(URL, title: String, gid: Int64? = nil)
     }
@@ -130,22 +130,59 @@ extension AppModel {
         downloads.deleteDownload(gid, deleteFiles: deleteFiles)
     }
 
-    /// 阅读进度（起始页，从 0 开始）；与 GalleryLoader 一致：取下载目录 .ehviewer 与阅读缓存中较大者。无进度返回 nil
-    func readProgress(gid: Int64) async -> Int? {
-        let downloadDir = downloads.downloadDirectory(for: gid)
-        let cacheDir = directories.spiderInfoCacheDir
-        let page = await Task.detached { () -> Int in
-            var best = 0
-            if let downloadDir,
-               let info = SpiderInfo.read(contentsOf: downloadDir.appendingPathComponent(SpiderNaming.spiderInfoFilename),
-                                          includePTokens: false) {
-                best = max(best, info.startPage)
+    /// 下载与历史共用阅读入口。本地项目失效后不使用本地编号发起网络请求。
+    func resumeReading(_ gallery: GalleryInfo) {
+        if let info = downloads.downloadInfo(gallery.gid), info.token == gallery.token {
+            let title = title(of: info.galleryInfo)
+            if DownloadManager.isLocalArchive(info) {
+                guard let file = DownloadDisplay.resolvedArchiveURL(info, model: self),
+                      FileManager.default.fileExists(atPath: file.path) else {
+                    toast.showError("找不到压缩包，请在下载页重新关联")
+                    return
+                }
+                openReader(.init(source: .archive(file, title: title, gid: info.gid)))
+                return
             }
-            if let cacheDir, let info = SpiderInfoCache(directory: cacheDir).read(gid: gid) {
-                best = max(best, info.startPage)
+            if DownloadManager.isLocalAlbum(info) {
+                guard let dir = downloads.downloadDirectory(for: info.gid) else {
+                    toast.showError("找不到相册，请在下载页重新关联")
+                    return
+                }
+                openReader(.init(source: .directory(dir, title: title, gid: info.gid)))
+                return
             }
-            return best
-        }.value
-        return page > 0 ? page : nil
+        }
+        guard !gallery.token.isEmpty, gallery.token != DownloadManager.localToken else {
+            toast.showError("本地项目已移除，请重新导入")
+            return
+        }
+        openReader(gallery)
     }
+
+    /// 与 GalleryLoader 相同，取目录和缓存中有效进度的较大值。历史行只读头部，不扫描根目录。
+    func readProgress(gid: Int64, token: String? = nil) async -> Int? {
+        let download = downloads.downloadInfo(gid)
+        let root = downloads.location.root
+        let db = database
+        let cache = downloads.spiderInfoCache
+        let expected = token ?? download?.token
+        return await Task.detached(priority: .utility) {
+            var best = 0
+            func read(_ url: URL, token: String?) {
+                guard let info = SpiderInfo.read(contentsOf: url, includePTokens: false),
+                      info.gid == gid, token == nil || info.token == token, info.pages > 0 else { return }
+                best = max(best, min(info.startPage, info.pages - 1))
+            }
+            if let root, download != nil, let name = try? db.downloadDirname(gid: gid),
+               !name.isEmpty, name != ".", name != "..", name == SpiderNaming.sanitizeFilename(name) {
+                read(root.appendingPathComponent(name).appendingPathComponent(SpiderNaming.spiderInfoFilename), token: expected)
+            }
+            if let cache, expected != DownloadManager.localToken {
+                let isArchive = download.map(DownloadManager.isLocalArchive) == true
+                read(cache.fileURL(gid: gid), token: isArchive ? "archive" : expected)
+            }
+            return best > 0 ? best : nil
+        }.value
+    }
+
 }

@@ -89,6 +89,11 @@ public final class EhHTTPClient: @unchecked Sendable {
         return EhHTTPRequest(method: method, url: url, headers: h, body: body)
     }
 
+    /// 预览与正文使用图片类型的 Accept。其余请求头和 Cookie 仍由客户端统一处理。
+    public func makeImageRequest(_ url: URL, referer: String?) -> EhHTTPRequest {
+        makeRequest(url, referer: referer, headers: ["Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"])
+    }
+
     static func url(_ s: String) throws -> URL {
         guard let u = URL(string: s), u.scheme != nil, u.host != nil else { throw EhError.other("无效 URL：\(s)") }
         return u
@@ -280,7 +285,7 @@ public final class EhHTTPClient: @unchecked Sendable {
     @discardableResult
     public func downloadImage(_ url: String, referer: String? = nil, to fileURL: URL, followRedirects: Bool = false,
                               progress: EhDownloadProgress? = nil) async throws -> EhHTTPResponse {
-        var r = makeRequest(try Self.url(url), referer: referer)
+        var r = makeImageRequest(try Self.url(url), referer: referer)
         r.timeout = config.imageTimeout
         r.followRedirects = followRedirects
         return try await download(r, to: fileURL, progress: progress)

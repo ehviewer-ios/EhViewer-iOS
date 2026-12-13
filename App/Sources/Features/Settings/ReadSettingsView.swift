@@ -25,12 +25,17 @@ struct ReadSettingsView: View {
                 SettingsPicker("起始位置", selection: model.binding(\.startPosition),
                                options: EhSettings.StartPosition.allCases) { $0.title }
                     .disabled(isVertical)
+                if UIDevice.current.userInterfaceIdiom == .pad {
+                    Toggle("横屏双页阅读", isOn: model.binding(\.landscapeSpreads)).disabled(isVertical)
+                }
                 Toggle("显示页间距", isOn: model.binding(\.showPageInterval))
             } header: {
                 Text("版式")
             } footer: {
                 if isVertical {
                     Text("条漫模式下图片默认适应宽度连续滚动，缩放方式与起始位置不适用。")
+                } else if UIDevice.current.userInterfaceIdiom == .pad {
+                    Text("横屏且窗口足够宽时，每屏显示两页。按方向键或空格翻页，按 Home 或 End 跳到首尾。")
                 }
             }
 

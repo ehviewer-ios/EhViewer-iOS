@@ -41,7 +41,11 @@ public final class DownloadManager {
     /// gid → 下载项
     public private(set) var infos: [Int64: DownloadInfo] = [:]
     /// 全部下载项的顺序（对应 mAllInfoList，默认 TIME 降序）
-    public private(set) var order: [Int64] = []
+    public private(set) var order: [Int64] = [] {
+        didSet { listRevision &+= 1 }
+    }
+    /// 影响列表筛选和排序的修改。速度、进度变化不使搜索缓存失效。
+    public private(set) var listRevision = 0
     /// 标签（TIME 升序）。不含默认标签（nil）
     public private(set) var labelList: [DownloadLabel] = []
     /// 等待队列（gid）
@@ -63,8 +67,8 @@ public final class DownloadManager {
     @ObservationIgnored private var registryChain: Task<Void, Never>?
     @ObservationIgnored private var speedTask: Task<Void, Never>?
     @ObservationIgnored private let speed = SpeedReminder()
-    /// 同一轮排队中，单个画廊至多因最后一页无数据而让位一次。
-    @ObservationIgnored private var yieldedGids = Set<Int64>()
+    /// 每本至多让位一次。仅在本轮队列内保留换节点参数和重试次数，不写入磁盘。
+    @ObservationIgnored private var yieldedPages: [Int64: GalleryLoader.DeferredPage] = [:]
 
     /// 已接收但尚未校验入库的图片按各自的字节比例折算成页数。
     public var partialPageProgress: Double { speed.partialPageProgress }
@@ -93,11 +97,13 @@ public final class DownloadManager {
         let activeGid = currentGid
         let existingInfos = infos
         let existingWait = waitList
+        let waiting = Set(existingWait)
+        var knownLabels = Set(labels.compactMap(\.label))
         var map: [Int64: DownloadInfo] = [:]
         var ids: [Int64] = []
         var pending: [Int64] = []
         for var info in all {
-            if let label = info.label, !labels.contains(where: { $0.label == label }) {
+            if let label = info.label, knownLabels.insert(label).inserted {
                 if let added = try? database.addDownloadLabel(label) { labels.append(added) }
             }
             if info.gid == activeGid, let running = existingInfos[info.gid] {
@@ -108,7 +114,7 @@ public final class DownloadManager {
                 info.legacy = running.legacy
                 info.speed = running.speed
                 info.remaining = running.remaining
-            } else if existingWait.contains(info.gid) {
+            } else if waiting.contains(info.gid) {
                 info.state = DownloadInfo.stateWait
             } else if restorePending, info.state == DownloadInfo.stateWait || info.state == DownloadInfo.stateDownload {
                 info.state = DownloadInfo.stateWait
@@ -126,7 +132,7 @@ public final class DownloadManager {
             try? FileManager.default.removeItem(at: url)
         }
         var mergedWait = existingWait.filter { $0 != activeGid && map[$0] != nil }
-        for gid in pending where gid != activeGid && !mergedWait.contains(gid) {
+        for gid in pending where gid != activeGid && !waiting.contains(gid) {
             mergedWait.append(gid)
         }
         labelList = labels
@@ -185,7 +191,13 @@ public final class DownloadManager {
 
     private func update(_ gid: Int64, persist shouldPersist: Bool = false, _ body: (inout DownloadInfo) -> Void) {
         guard var info = infos[gid] else { return }
+        let previous = info
         body(&info)
+        if previous.state != info.state || previous.label != info.label || previous.title != info.title
+            || previous.titleJpn != info.titleJpn || previous.uploader != info.uploader
+            || previous.rating != info.rating || previous.category != info.category || previous.time != info.time {
+            listRevision &+= 1
+        }
         infos[gid] = info
         if shouldPersist { try? database.putDownloadInfo(info) }
     }
@@ -244,32 +256,34 @@ public final class DownloadManager {
 
         let galleryInfo = info.galleryInfo
         let registry = registry
+        let download = GalleryLoader.DownloadContext(resume: yieldedPages[gid]) { [weak self] page in
+            guard let self, self.currentGeneration == generation, !self.waitList.isEmpty,
+                  !self.isSuspended, self.yieldedPages[gid] == nil else { return false }
+            self.yieldedPages[gid] = page
+            self.stopCurrentDownloadInternal(newState: DownloadInfo.stateWait)
+            self.waitList.append(gid)
+            if self.isInBackground { self.saveBackgroundQueue() }
+            self.ensureDownload()
+            return true
+        }
         // obtain 也走串行链；await Task.value 不受取消影响，保证拿到的加载器一定会被释放
         let previous = registryChain
         let obtainTask = Task {
             await previous?.value
-            return await registry.obtainWithEvents(galleryInfo, mode: .download)
+            return await registry.obtainWithEvents(galleryInfo, mode: .download, download: download)
         }
         registryChain = Task { _ = await obtainTask.value }
         currentObtain = obtainTask
         eventTask = Task { [weak self] in
-            let (loader, events) = await obtainTask.value
+            let (_, events) = await obtainTask.value
             guard let self, self.currentGeneration == generation, !Task.isCancelled else { return }
-            await loader.onLastPageStalled { [weak self] in
-                guard let self, self.currentGeneration == generation, !self.waitList.isEmpty,
-                      !self.isSuspended, self.yieldedGids.insert(gid).inserted else { return false }
-                self.stopCurrentDownloadInternal(newState: DownloadInfo.stateWait)
-                self.waitList.append(gid)
-                if self.isInBackground { self.saveBackgroundQueue() }
-                self.ensureDownload()
-                return true
-            }
             for await event in events {
                 guard self.currentGeneration == generation else { break }
                 self.handle(event, gid: gid)
             }
             // 若事件流在未发 .finished 的情况下提前结束，兜底清理并推进队列，避免死锁
             if self.currentGeneration == generation, self.currentGid == gid {
+                self.yieldedPages[gid] = nil
                 self.stopSpeedReminder()
                 self.releaseCurrentLoader()
                 self.currentGid = nil
@@ -335,7 +349,7 @@ public final class DownloadManager {
     /// 对应 NotifyTask TYPE_ON_FINISH
     private func finishCurrent(_ gid: Int64, progress: LoaderProgress) {
         guard currentGid == gid else { return }
-        yieldedGids.remove(gid)
+        yieldedPages[gid] = nil
         speed.onFinish()
         releaseCurrentLoader()
         currentGid = nil
@@ -445,10 +459,12 @@ public final class DownloadManager {
     func applyDirectoryCheck(_ info: DownloadInfo, dirname: String?) throws {
         if let dirname {
             try database.saveDownload(info, dirname: dirname)
-        } else if infos[info.gid]?.state != info.state || infos[info.gid]?.legacy != info.legacy {
+        } else if infos[info.gid]?.state != info.state || infos[info.gid]?.legacy != info.legacy
+                    || infos[info.gid]?.archiveUri != info.archiveUri {
             try database.putDownloadInfo(info)
         }
         infos[info.gid] = info
+        listRevision &+= 1
     }
 
     /// 仅在确认目录内容后登记。补齐仅有数据库记录的画廊时保留已有标题、标签与排序。
@@ -502,7 +518,7 @@ public final class DownloadManager {
         if currentGid == gid { return stopCurrentDownloadInternal() }
         if let i = waitList.firstIndex(of: gid) {
             waitList.remove(at: i)
-            yieldedGids.remove(gid)
+            yieldedPages[gid] = nil
             update(gid, persist: true) { $0.state = DownloadInfo.stateNone }
             return infos[gid]
         }
@@ -517,7 +533,7 @@ public final class DownloadManager {
         currentGid = nil
         stopSpeedReminder()
         guard let gid else { return nil }
-        if newState != DownloadInfo.stateWait { yieldedGids.remove(gid) }
+        if newState != DownloadInfo.stateWait { yieldedPages[gid] = nil }
         update(gid, persist: true) { $0.state = newState }
         if let info = infos[gid] { broadcaster.yield(.cancelled(info)) }
         return infos[gid]
@@ -536,8 +552,10 @@ public final class DownloadManager {
         if let c = currentGid, set.contains(c) { stopCurrentDownloadInternal() }
         let stopped = waitList.filter { set.contains($0) }
         waitList.removeAll { set.contains($0) }
-        yieldedGids.subtract(stopped)
-        for gid in stopped { update(gid, persist: true) { $0.state = DownloadInfo.stateNone } }
+        for gid in stopped {
+            yieldedPages[gid] = nil
+            update(gid, persist: true) { $0.state = DownloadInfo.stateNone }
+        }
         ensureDownload()
     }
 
@@ -545,7 +563,7 @@ public final class DownloadManager {
     public func stopAllDownload() {
         for gid in waitList { update(gid, persist: true) { $0.state = DownloadInfo.stateNone } }
         waitList.removeAll()
-        yieldedGids.removeAll()
+        yieldedPages.removeAll()
         stopCurrentDownloadInternal()
         clearBackgroundQueue()
         isSuspended = false
@@ -573,7 +591,7 @@ public final class DownloadManager {
     }
 
     private func removeEntry(_ info: DownloadInfo, deleteFiles: Bool) {
-        yieldedGids.remove(info.gid)
+        yieldedPages[info.gid] = nil
         try? database.removeDownloadInfo(gid: info.gid)
         infos.removeValue(forKey: info.gid)
         order.removeAll { $0 == info.gid }

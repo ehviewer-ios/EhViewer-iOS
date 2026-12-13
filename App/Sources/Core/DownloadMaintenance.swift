@@ -18,13 +18,16 @@ extension AppModel {
     }
 
     /// 恢复下载项：扫描下载目录中不在列表里的画廊目录（.ehviewer、eh-metadata.json 或 ComicInfo.xml 中有 gid/token），
-    /// 优先用本地伴生元数据离线恢复完整信息与标签，缺失时再通过 API 补全。返回恢复数量；nil 表示下载目录不可用
-    func restoreDownloadItems() async -> Int? {
-        guard startupError == nil, !isMigratingDownloads, let root = downloadRoot else { return nil }
+    /// 优先用本地伴生元数据离线恢复完整信息与标签，缺失时再通过 API 补全。列出未能恢复的项目及原因。
+    func restoreDownloadItems() async throws -> [DownloadCheck] {
+        guard startupError == nil, !isMigratingDownloads, !downloads.isImporting, let root = downloadRoot else {
+            throw SpiderImportError.downloadLocationUnavailable
+        }
+        let db = database
+        let index = try await Task.detached { try DownloadDirectoryIndex(root: root, database: db) }.value
+        guard root == downloadRoot, !isMigratingDownloads else { throw SpiderImportError.downloadLocationUnavailable }
         let known = Set(downloads.order)
-        // 旧版恢复过的完整目录可能仍显示未下载。只修正页码完整的已有记录。
-        let pending = Set(downloads.allInfoList.filter { $0.state == DownloadInfo.stateNone }.map(\.gid))
-        let repaired = await downloads.reconcileDownloadFiles(pending)
+        var checks = await downloads.checkDownloadFiles(known, archiveDirectory: activeArchiveDir, index: index)
         struct Candidate: Sendable {
             let gid: Int64
             let token: String
@@ -33,16 +36,23 @@ extension AppModel {
             let comicInfo: ComicInfo?
             let pages: Int
             let finished: Int
+            let missing: [Int]
         }
-        let candidates: [Candidate] = await Task.detached {
+        let (found, problems) = await Task.detached {
             var result: [Candidate] = []
-            for dir in Self.subdirectories(of: root) {
+            var issues: [DownloadCheck] = []
+            for dir in index.directories.values {
                 var gid: Int64 = -1
                 var token: String?
                 var pages = 0
-                let meta = GalleryMetadataWriter.read(in: dir)
-                let siURL = dir.appendingPathComponent(SpiderNaming.spiderInfoFilename)
-                if let data = try? Data(contentsOf: siURL), let si = SpiderInfo.readHeader(data),
+                let meta: (spider: SpiderInfo?, sidecar: GallerySidecarMetadata?, comicInfo: ComicInfo?)
+                do {
+                    meta = try DownloadManager.recoveryMetadata(in: dir)
+                } catch {
+                    issues.append(.init(.conflict, name: dir.lastPathComponent, detail: error.localizedDescription))
+                    continue
+                }
+                if let si = meta.spider,
                    si.gid >= 0, let t = si.token, !t.isEmpty, t != DownloadManager.localToken {
                     gid = si.gid
                     token = t
@@ -58,21 +68,50 @@ extension AppModel {
                     token = r.token
                     pages = meta.comicInfo?.pageCount ?? 0
                 }
-                guard gid > 0, let token, !known.contains(gid),
-                      let finished = try? DownloadManager.downloadedPages(in: dir, total: pages) else { continue }
+                let name = dir.lastPathComponent
+                guard gid > 0, let token else {
+                    if let prefix = name.split(separator: "-").first, let id = Int64(prefix), !known.contains(id) {
+                        issues.append(.init(.failed, name: name, detail: "缺少有效的画廊元数据"))
+                    }
+                    continue
+                }
+                guard !known.contains(gid) else { continue }
+                let (finished, missing): (Int, [Int])
+                do {
+                    try index.validate(name, for: gid)
+                    try DownloadManager.validateIdentity(gid: gid, token: token, spider: meta.spider,
+                                                         sidecar: meta.sidecar, comic: meta.comicInfo)
+                    guard (0...SpiderInfo.maxPages).contains(pages) else {
+                        issues.append(.init(.failed, name: name, detail: "元数据中的总页数无效"))
+                        continue
+                    }
+                    (finished, missing) = try DownloadManager.downloadPageSummary(in: dir, total: pages)
+                } catch let error as DownloadConflict {
+                    issues.append(.init(.conflict, name: name, detail: error.reason))
+                    continue
+                } catch {
+                    issues.append(.init(.failed, name: name, detail: "读取图片失败"))
+                    continue
+                }
                 result.append(Candidate(gid: gid, token: token, dirname: dir.lastPathComponent,
-                                        sidecar: meta.sidecar, comicInfo: meta.comicInfo, pages: pages, finished: finished))
+                                        sidecar: meta.sidecar, comicInfo: meta.comicInfo, pages: pages, finished: finished, missing: missing))
             }
-            return result
+            return (result, issues)
         }.value
-        guard !candidates.isEmpty else { return repaired }
+        checks += problems
+        let groups = Dictionary(grouping: found, by: \.gid)
+        let candidates = found.filter { c in
+            if groups[c.gid]?.count == 1 { return true }
+            checks.append(.init(.conflict, name: c.dirname, detail: "多个目录指向同一画廊，未自动选择"))
+            return false
+        }
+        guard !candidates.isEmpty else { return checks }
 
         // 仅对本地伴生元数据缺少标题或标签的条目联网补全
         let needApi = candidates.filter { ($0.sidecar?.title?.isEmpty ?? true) || ($0.sidecar?.tags.isEmpty ?? true) }
         let placeholders = needApi.map { GalleryInfo(gid: $0.gid, token: $0.token) }
         let filled = placeholders.isEmpty ? [] : await api.fillGalleryListByApiBestEffort(placeholders, referer: site.referer)
         let byGid = Dictionary(filled.map { ($0.gid, $0) }, uniquingKeysWith: { a, _ in a })
-        var count = repaired
         var restoredGids: [Int64] = []
         for c in candidates {
             var info: GalleryInfo
@@ -100,7 +139,10 @@ extension AppModel {
             }
             if info.title?.isEmpty ?? true { info.title = c.dirname.isEmpty ? String(c.gid) : c.dirname }
             let restoredLabel = c.sidecar?.downloadLabel
-            guard !downloads.containDownloadInfo(c.gid), downloadRoot == root, !isMigratingDownloads else { continue }
+            guard !downloads.containDownloadInfo(c.gid), downloadRoot == root, !isMigratingDownloads else {
+                checks.append(.init(.conflict, name: c.dirname, detail: "下载列表或存储位置已变化"))
+                continue
+            }
             let complete = c.pages > 0 && c.finished == c.pages
             var item = DownloadInfo(info, state: complete ? DownloadInfo.stateFinish : DownloadInfo.stateNone,
                                     time: EhDatabase.currentTimeMillis(), label: restoredLabel)
@@ -108,19 +150,27 @@ extension AppModel {
             item.downloaded = c.finished
             item.finished = c.finished
             item.legacy = max(0, item.total - c.finished)
-            guard (try? downloads.registerDirectory(item, dirname: c.dirname)) != nil else { continue }
+            do { try downloads.registerDirectory(item, dirname: c.dirname) }
+            catch {
+                checks.append(.init(.failed, name: c.dirname, detail: "保存下载记录失败"))
+                continue
+            }
             let localTags = c.sidecar?.namespacedTags ?? c.comicInfo?.extractNamespacedTags() ?? byGid[c.gid]?.simpleTags ?? []
             if !localTags.isEmpty {
-                try? database.saveGalleryTags(GalleryTags(gid: c.gid, namespacedTags: localTags))
+                do { try database.saveGalleryTags(GalleryTags(gid: c.gid, namespacedTags: localTags)) }
+                catch {
+                    checks.append(.init(.failed, name: c.dirname, detail: "已恢复图片，保存标签失败"))
+                    continue
+                }
             }
             restoredGids.append(c.gid)
-            count += 1
+            checks.append(.init(item, success: .added, missingPages: c.missing))
         }
         downloadTags.refresh(self)
         if !restoredGids.isEmpty {
             syncDownloadThumbnails(for: restoredGids)
         }
-        return count
+        return checks
     }
 
     func redundantDownloads() async throws -> [RedundantDownload] {

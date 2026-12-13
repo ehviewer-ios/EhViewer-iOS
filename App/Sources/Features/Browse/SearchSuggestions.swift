@@ -247,8 +247,9 @@ enum SearchFieldCaret {
     @MainActor static func install() {
         NotificationCenter.default.addObserver(forName: UITextField.textDidBeginEditingNotification,
                                                object: nil, queue: .main) { note in
+            guard let field = note.object as? UISearchTextField else { return }
             MainActor.assumeIsolated {
-                guard let field = note.object as? UISearchTextField, !(field.text ?? "").isEmpty else { return }
+                guard !(field.text ?? "").isEmpty else { return }
                 // 等系统按点按位置放好光标之后再移动
                 DispatchQueue.main.async {
                     let end = field.endOfDocument

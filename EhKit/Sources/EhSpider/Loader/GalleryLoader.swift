@@ -169,7 +169,10 @@ public actor GalleryLoader: ReaderPageSource {
     /// 失败但可以在补下轮次中重试的页
     private var retryablePages: Set<Int> = []
     /// 暂时让出 worker 时保留换节点参数和剩余尝试次数，不能把重排当成一次新下载。
-    private struct DeferredPage {
+    struct DeferredPage: Sendable {
+        let index: Int
+        let site: EhSite
+        let pToken: String
         let attempt: Int
         let skipKey: String?
         let usedKeys: [String]
@@ -179,11 +182,13 @@ public actor GalleryLoader: ReaderPageSource {
     }
     private var deferredPages: [Int: DeferredPage] = [:]
     private var deferredOrder: [Int] = []
-    private var yieldToNextGallery: (@MainActor @Sendable () -> Bool)?
-
-    func onLastPageStalled(_ action: @escaping @MainActor @Sendable () -> Bool) {
-        yieldToNextGallery = action
+    /// 下载管理器在启动 worker 前交接最后一张缺图，避免新加载器从原节点重新开始。
+    struct DownloadContext: Sendable {
+        var resume: DeferredPage?
+        let yieldToNextGallery: @MainActor @Sendable (DeferredPage) -> Bool
+        var didYield = false
     }
+    private var downloadContext: DownloadContext?
 
     private var retryRound = 0
     private var downloadEpoch: UInt64 = 0
@@ -193,6 +198,7 @@ public actor GalleryLoader: ReaderPageSource {
     private var showKey: String?
     private let showKeyMutex = AsyncMutex()
     private let pTokenMutex = AsyncMutex()
+    private var triedViewerTokens = false
 
     /// 统计：网络请求次数（测试 / 调试用）
     public private(set) var previewPageRequests = 0
@@ -311,10 +317,12 @@ public actor GalleryLoader: ReaderPageSource {
 
     // MARK: - 模式与引用计数（对应 setMode / clearMode / updateMode）
 
-    func retain(_ mode: LoaderMode) {
+    func retain(_ mode: LoaderMode, download: DownloadContext? = nil) {
         switch mode {
         case .read: readReference += 1
-        case .download: downloadReference += 1
+        case .download:
+            downloadReference += 1
+            downloadContext = download
         }
         // Android 此处抛 IllegalStateException；这里收敛为 1，避免崩溃
         assert(downloadReference <= 1, "downloadReference 不能超过 1")
@@ -349,7 +357,7 @@ public actor GalleryLoader: ReaderPageSource {
             downloadPage = -1
             deferredPages.removeAll()
             deferredOrder.removeAll()
-            yieldToNextGallery = nil
+            downloadContext = nil
             downloadEpoch &+= 1
             retrySleepTask?.cancel()
             retrySleepTask = nil
@@ -564,7 +572,14 @@ public actor GalleryLoader: ReaderPageSource {
         var fromDownload: SpiderInfo?
         if let dir = den.downloadDir {
             let read = SpiderInfo.read(contentsOf: dir.appendingPathComponent(SpiderNaming.spiderInfoFilename))
-            if isValid(read) { fromDownload = read }
+            if isValid(read) {
+                fromDownload = read
+            } else if read == nil,
+                      let metadata = try? DownloadManager.checkedDirectory(dir, gid: gid, token: galleryInfo.token),
+                      isValid(metadata) {
+                // 旧下载可能只有 JSON 或 ComicInfo，核对身份后仍可离线打开。
+                fromDownload = metadata
+            }
         }
         var fromCache = env.spiderInfoCache?.read(gid: gid)
         if !isValid(fromCache) { fromCache = nil }
@@ -627,6 +642,25 @@ public actor GalleryLoader: ReaderPageSource {
         return token
     }
 
+    /// 预览返回成功但缺少该页时，尝试一次多页查看器。复用 pTokenMutex，合并并发补取。
+    private func missingViewerToken(_ index: Int) async -> String? {
+        guard !triedViewerTokens, !Task.isCancelled, !isStopped, cooldownUntil == nil else { return nil }
+        triedViewerTokens = true
+        do {
+            let tokens = try await env.provider.fetchViewerTokens(gid: gid, token: galleryInfo.token)
+            guard !Task.isCancelled, !isStopped, !tokens.isEmpty, var current = spiderInfo else { return nil }
+            for (page, value) in tokens where page >= 0 && page < current.pages && current.pTokenMap[page] == nil {
+                current.pTokenMap[page] = value
+            }
+            spiderInfo = current
+            writeSpiderInfoToLocal()
+            return current.pTokenMap[index]
+        } catch {
+            if Self.classify(error) == .throttled { noteThrottled("多页查看器", error) }
+            return nil
+        }
+    }
+
     /// 对应 `getPTokenFromInternet`
     private func pTokenFromInternet(_ index: Int) async -> String? {
         await waitForCooldown()
@@ -643,7 +677,8 @@ public actor GalleryLoader: ReaderPageSource {
             Self.readPreviews(result, index: previewIndex, into: &current)
             spiderInfo = current
             writeSpiderInfoToLocal()
-            return current.pTokenMap[index]
+            if let token = current.pTokenMap[index] { return token }
+            return await missingViewerToken(index)
         } catch {
             if Self.classify(error) == .throttled { noteThrottled("预览页", error) }
             log("获取第 \(index + 1) 页的 pToken 失败：\(PageTransfer.reason(error))")
@@ -658,7 +693,8 @@ public actor GalleryLoader: ReaderPageSource {
         workerTasks.removeValue(forKey: id)
         workerCount -= 1
         if workerCount < 0 { workerCount = 0 }
-        if workerCount == 0, !isStopped {
+        // 移到队尾时旧加载器尚未释放，不能把缺页作为下载结束上报。
+        if workerCount == 0, !isStopped, downloadContext?.didYield != true {
             notifyFinish()
         }
     }
@@ -690,7 +726,7 @@ public actor GalleryLoader: ReaderPageSource {
         }
         guard index >= 0, index < size else { return true }
 
-        let retry = deferredPages.removeValue(forKey: index)
+        var retry = deferredPages.removeValue(forKey: index)
         let state = states[index]
         if state == .downloading || (!force && state.isDone) { return true }
         updatePageState(index, .downloading)
@@ -719,6 +755,13 @@ public actor GalleryLoader: ReaderPageSource {
             updatePageState(index, .failed, error: SpiderMessages.getPTokenError)
             retryablePages.insert(index)
             return true
+        }
+        // 队尾等待期间，阅读器可能已补齐图片。先核对本地文件和当前页，再接续重试。
+        if let resume = downloadContext?.resume, resume.index == index {
+            downloadContext?.resume = nil
+            if !force, retry == nil, resume.site == env.site, resume.pToken == pToken {
+                retry = resume
+            }
         }
         return await downloadImage(index: index, pToken: pToken, previousPToken: previousPToken, retry: retry, force: force)
     }
@@ -901,7 +944,7 @@ public actor GalleryLoader: ReaderPageSource {
         }
 
         /// 请求出错：被停止时中断；否则按类型决定重试或放弃。返回 true 表示进行下一次尝试
-        func shouldRetry(_ e: Error, attempt: Int) async -> Bool {
+        func shouldRetry(_ e: Error, attempt: Int, isolation: isolated (any Actor)? = #isolation) async -> Bool {
             if Task.isCancelled || isStopped {
                 error = SpiderMessages.interrupted
                 interrupt = true
@@ -929,15 +972,20 @@ public actor GalleryLoader: ReaderPageSource {
             if attempt > firstAttempt, mode == .download, !Task.isCancelled, !isStopped {
                 _ = pagePercents.withLock { $0.removeValue(forKey: index) }
                 broadcaster.yield(.pageProgress(index: index, received: 0, total: nil))
+                let next = DeferredPage(index: index, site: env.site, pToken: pToken, attempt: attempt,
+                                        skipKey: skipHathKey, usedKeys: skipHathKeys, pageURL: pageURLString,
+                                        forceHTML: forceHtml, exhausted: leakSkipHathKey)
                 if canDefer {
-                    deferredPages[index] = DeferredPage(attempt: attempt, skipKey: skipHathKey, usedKeys: skipHathKeys,
-                                                        pageURL: pageURLString, forceHTML: forceHtml, exhausted: leakSkipHathKey)
+                    deferredPages[index] = next
                     updatePageState(index, .none)
                     log("\(what)延后重试，先下载其余页")
                     return true
                 }
                 if stalled, mode == .download, epoch == downloadEpoch, !force, readReference == 0,
-                   finishedPages + 1 == pageStates?.count, let yieldToNextGallery, await yieldToNextGallery() {
+                   finishedPages + 1 == pageStates?.count, let yieldToNextGallery = downloadContext?.yieldToNextGallery,
+                   await yieldToNextGallery(next) {
+                    if epoch == downloadEpoch { downloadContext?.didYield = true }
+                    updatePageState(index, .none)
                     log("\(what)等待超时，画廊移至队尾")
                     return false
                 }

@@ -449,6 +449,8 @@ enum CommentHTMLRenderer {
             return last == "\n"
         }
 
+        typealias Link = AttributeScopes.FoundationAttributes.LinkAttribute
+        typealias Intent = AttributeScopes.FoundationAttributes.InlinePresentationIntentAttribute
         func container() -> AttributeContainer {
             var c = AttributeContainer()
             var intent: InlinePresentationIntent = []
@@ -461,9 +463,9 @@ enum CommentHTMLRenderer {
                 if f.underline { underline = true }
                 if let l = f.link { link = l }
             }
-            if !intent.isEmpty { c.inlinePresentationIntent = intent }
+            if !intent.isEmpty { c[Intent.self] = intent }
             if underline { c[AttributeScopes.SwiftUIAttributes.UnderlineStyleAttribute.self] = .single }
-            if let link { c.link = link }
+            if let link { c[Link.self] = link }
             return c
         }
 
@@ -476,7 +478,7 @@ enum CommentHTMLRenderer {
             }
             guard !text.isEmpty else { return }
             let attrs = container()
-            if attrs.link == nil, let detector = linkDetector {
+            if attrs[Link.self] == nil, let detector = linkDetector {
                 let tns = text as NSString
                 var pos = 0
                 for m in detector.matches(in: text, range: NSRange(location: 0, length: tns.length)) {
@@ -485,7 +487,7 @@ enum CommentHTMLRenderer {
                         out.append(AttributedString(tns.substring(with: NSRange(location: pos, length: m.range.location - pos)), attributes: attrs))
                     }
                     var linkAttrs = attrs
-                    linkAttrs.link = url
+                    linkAttrs[Link.self] = url
                     out.append(AttributedString(tns.substring(with: m.range), attributes: linkAttrs))
                     pos = m.range.location + m.range.length
                 }
@@ -551,8 +553,8 @@ enum CommentHTMLRenderer {
                 ))
             case "img":
                 var c = container()
-                if c.link == nil, let src = attrs["src"].map(decodeEntities), let url = makeURL(src) {
-                    c.link = url
+                if c[Link.self] == nil, let src = attrs["src"].map(decodeEntities), let url = makeURL(src) {
+                    c[Link.self] = url
                 }
                 out.append(AttributedString("[图片]", attributes: c))
             default:

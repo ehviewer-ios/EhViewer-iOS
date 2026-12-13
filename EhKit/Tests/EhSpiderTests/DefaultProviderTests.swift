@@ -54,6 +54,24 @@ func html(_ body: String, _ url: URL, status: Int = 200, headers: [(String, Stri
         #expect(result.pTokens == [0: "0123456789", 1: "abcdefabcd"])
     }
 
+    @Test func multiPageViewerPreservesPositionsAndReferer() async throws {
+        let viewer = """
+        <script>var imagelist =
+        [{"k":"0123456789","t":"first; page"},null,{"k":"bad"},{"k":"abcdef1234"}];</script>
+        """
+        let transport = RecordingTransport { req in html(viewer, req.url) }
+        let provider = DefaultGalleryPageProvider(client: EhHTTPClient(transport: transport), site: .ex)
+        let tokens = try await provider.fetchViewerTokens(gid: 42, token: "tok")
+        #expect(tokens == [0: "0123456789", 3: "abcdef1234"])
+        let req = try #require(transport.requests.first)
+        #expect(req.url.absoluteString == "https://exhentai.org/mpv/42/tok/")
+        #expect(req.headers["Referer"] == "https://exhentai.org/g/42/tok/")
+        #expect(GalleryMultiPageViewerParser.parsePTokens("unavailable").isEmpty)
+        let image = provider.client.makeImageRequest(req.url, referer: "https://exhentai.org")
+        #expect(image.headers["Accept"]?.contains("image/webp") == true)
+        #expect(image.headers["Referer"] == "https://exhentai.org")
+    }
+
     @Test func pageHTMLAndAPI() async throws {
         let pageHTML = ##"<img id="img" src="https://h.example/h/abc/keystamp/1.jpg" style="x"><a href="#" onclick="return nl('12345-678')">reload</a><script>var showkey="abc123def";</script>"##
         let apiJSON = ##"{"i3":"<a onclick=\"return load_image(2, 'xx')\" href=\"#\"><img id=\"img\" src=\"https://h.example/2.jpg\" style=\"height:1px\" /></a>","i6":" &nbsp; <a href=\"#\" id=\"loadfail\" onclick=\"return nl('999-1')\">Reload broken image</a>","i7":null}"##

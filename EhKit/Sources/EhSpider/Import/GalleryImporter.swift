@@ -53,7 +53,7 @@ extension DownloadManager {
     // MARK: - 压缩包（对应 DownloadArchiveImporter，扩展支持 CBZ 元数据还原）
 
     /// 从压缩包中提取的内嵌元数据快照
-    private struct ArchiveMetadataSnapshot: Sendable {
+    struct ArchiveMetadataSnapshot: Sendable {
         let imageCount: Int
         let sidecar: GallerySidecarMetadata?
         let comicInfo: ComicInfo?
@@ -61,7 +61,7 @@ extension DownloadManager {
     }
 
     /// 读取压缩包内的 `eh-metadata.json`、`ComicInfo.xml`、`.ehviewer` 与图片数
-    private nonisolated static func inspectArchiveMetadata(_ url: URL) throws -> ArchiveMetadataSnapshot {
+    nonisolated static func inspectArchiveMetadata(_ url: URL) throws -> ArchiveMetadataSnapshot {
         let archive = try ArchiveSource.openArchive(url)
         let imageEntries = ArchiveSource.imageEntryPaths(of: archive)
         if imageEntries.isEmpty { throw SpiderImportError.noImages }
@@ -210,7 +210,7 @@ extension DownloadManager {
         return infos[gid] ?? info
     }
 
-    private nonisolated static func extractEhIdentity(from snapshot: ArchiveMetadataSnapshot) -> (gid: Int64, token: String)? {
+    nonisolated static func extractEhIdentity(from snapshot: ArchiveMetadataSnapshot) -> (gid: Int64, token: String)? {
         if let sidecar = snapshot.sidecar, sidecar.hasValidEhIdentity {
             return (sidecar.gid, sidecar.token)
         }
@@ -227,7 +227,7 @@ extension DownloadManager {
     private func checkImportIdentity(gid: Int64, token: String) throws {
         guard let old = infos[gid] else { return }
         guard old.archiveUri == nil, !token.isEmpty, old.token == token else {
-            throw SpiderImportError.copyFailed("画廊 \(gid) 与已有记录不符，已保留原记录")
+            throw SpiderImportError.conflict("画廊 \(gid) 与已有记录不符，已保留原记录")
         }
         guard currentGid != gid, !waitList.contains(gid), downloadDirectory(for: gid) == nil else {
             throw SpiderImportError.alreadyImported
@@ -242,6 +242,8 @@ extension DownloadManager {
         label: String?,
         restoreOriginalLabel: Bool
     ) async throws -> DownloadInfo {
+        try Self.validateIdentity(gid: gid, token: token, spider: snapshot.spiderInfo,
+                                  sidecar: snapshot.sidecar, comic: snapshot.comicInfo)
         try checkImportIdentity(gid: gid, token: token)
         guard let root = location.root else { throw SpiderImportError.downloadLocationUnavailable }
 
@@ -315,7 +317,7 @@ extension DownloadManager {
             }
 
             if fm.fileExists(atPath: dir.path) {
-                throw SpiderImportError.copyFailed("目标目录已存在：\(dir.lastPathComponent)")
+                throw SpiderImportError.conflict("目标目录已存在：\(dir.lastPathComponent)")
             }
             try fm.moveItem(at: staging, to: dir)
             spiderInfoCache?.write(si)
@@ -379,7 +381,8 @@ extension DownloadManager {
         _ root: URL,
         copyInto: URL? = nil,
         label: String? = nil,
-        restoreOriginalLabel: Bool = true
+        restoreOriginalLabel: Bool = true,
+        onItem: ((URL, Result<DownloadInfo, Error>) -> Void)? = nil
     ) async -> [Result<DownloadInfo, Error>] {
         activeImports += 1
         defer { activeImports -= 1 }
@@ -393,6 +396,7 @@ extension DownloadManager {
             } catch {
                 results.append(.failure(error))
             }
+            if let last = results.last { onItem?(file, last) }
         }
         return results
     }
@@ -433,16 +437,36 @@ extension DownloadManager {
         _ root: URL,
         label: String? = nil,
         move: Bool = false,
-        restoreOriginalLabel: Bool = true
+        restoreOriginalLabel: Bool = true,
+        onItem: ((URL, Result<DownloadInfo, Error>) -> Void)? = nil
     ) async -> [Result<DownloadInfo, Error>] {
         activeImports += 1
         defer { activeImports -= 1 }
-        let children = ((try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [])
-            .filter { ImageFiles.isDirectory($0) }
-            .sorted { NaturalComparator.compare($0.lastPathComponent, $1.lastPathComponent) < 0 }
+        let children: [URL]
+        do {
+            children = try await Task.detached {
+                let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+                return try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(keys),
+                                                                   options: [.skipsHiddenFiles])
+                    .filter {
+                        let values = try $0.resourceValues(forKeys: keys)
+                        return values.isDirectory == true && values.isSymbolicLink != true
+                    }
+                    .sorted { NaturalComparator.compare($0.lastPathComponent, $1.lastPathComponent) < 0 }
+            }.value
+        } catch {
+            onItem?(root, .failure(error))
+            return [.failure(error)]
+        }
         var results: [Result<DownloadInfo, Error>] = []
         for dir in children {
-            guard let (_, info, sidecar, comic) = Self.detectEhDirectory(in: dir, recurseSingleChild: false) else { continue }
+            let detected = await Task.detached { Self.detectEhDirectory(in: dir, recurseSingleChild: false) }.value
+            guard let (_, info, sidecar, comic) = detected else {
+                if let onItem {
+                    onItem(dir, .failure(SpiderImportError.copyFailed("缺少可识别的画廊元数据")))
+                }
+                continue
+            }
             do {
                 results.append(.success(try await importAndroidDownloadDirectory(
                     dir,
@@ -456,6 +480,7 @@ extension DownloadManager {
             } catch {
                 results.append(.failure(error))
             }
+            if let last = results.last { onItem?(dir, last) }
         }
         return results
     }
@@ -508,71 +533,13 @@ extension DownloadManager {
         return name
     }
 
-    /// .db 和 Wi-Fi 的下载记录可能先于图片到达。仅在目录身份和页码都吻合时标记完成。
-    @discardableResult
-    public func reconcileDownloadFiles(_ gids: Set<Int64>) async -> Int {
-        guard !gids.isEmpty, let root = location.root else { return 0 }
-        let records = gids.compactMap { infos[$0] }.filter {
-            $0.archiveUri == nil && ($0.state == DownloadInfo.stateNone || $0.state == DownloadInfo.stateFinish)
-        }
-        guard !records.isEmpty else { return 0 }
-        activeImports += 1
-        defer { activeImports -= 1 }
-        let db = database
-        let checked = await Task.detached {
-            var result: [(DownloadInfo, Int, Int, String?)] = []
-            // 备份可能没有目录映射，或只记录了旧目录名。一次枚举，避免逐条扫描整个根目录。
-            let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
-            guard let mappings = try? db.allDownloadDirnames(),
-                  let entries = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(keys))
-            else { return result }
-            var stored: [Int64: String] = [:]
-            for entry in mappings { stored[entry.gid] = entry.dirname }
-            var directories: [String: URL] = [:]
-            var byGid: [Int64: [String]] = [:]
-            for url in entries {
-                guard let values = try? url.resourceValues(forKeys: keys),
-                      values.isDirectory == true, values.isSymbolicLink != true else { continue }
-                let name = url.lastPathComponent
-                directories[name] = url
-                if let dash = name.firstIndex(of: "-"), let gid = Int64(name[..<dash]) {
-                    byGid[gid, default: []].append(name)
-                }
-            }
-            for row in records {
-                let mapped = stored[row.gid].flatMap { directories[$0] }
-                let names = byGid[row.gid] ?? []
-                // 多个同编号目录时不猜测。只有身份一致才补写映射。
-                let candidate = mapped ?? (names.count == 1 ? directories[names[0]] : nil)
-                guard let dir = candidate, dir.lastPathComponent == SpiderNaming.sanitizeFilename(dir.lastPathComponent),
-                      let (_, si, _, _) = Self.detectEhDirectory(in: dir, recurseSingleChild: false),
-                      si.gid == row.gid, si.token == row.token, si.pages > 0,
-                      let count = try? Self.downloadedPages(in: dir, total: si.pages) else {
-                    if row.state == DownloadInfo.stateFinish { result.append((row, 0, 0, nil)) }
-                    continue
-                }
-                result.append((row, si.pages, count, mapped == nil ? dir.lastPathComponent : nil))
-            }
-            return result
-        }.value
-        var restored = 0
-        for (row, pages, finished, dirname) in checked {
-            guard location.root == root, infos[row.gid] == row else { continue }
-            var info = row
-            let complete = pages > 0 && pages == finished
-            info.state = complete ? DownloadInfo.stateFinish : DownloadInfo.stateNone
-            info.total = pages
-            info.finished = finished
-            info.downloaded = finished
-            info.legacy = pages - finished
-            guard (try? applyDirectoryCheck(info, dirname: dirname)) != nil else { continue }
-            if complete, row.state != DownloadInfo.stateFinish { restored += 1 }
-        }
-        return restored
-    }
-
     /// 导入和恢复使用相同的页码校验。排除空文件、符号链接、重复扩展名和越界页。
     public nonisolated static func downloadedPages(in dir: URL, total: Int) throws -> Int {
+        try downloadPageSummary(in: dir, total: total).finished
+    }
+
+    /// 缺页按阅读器页码（从 1 开始）显示。大画廊只保留前 10 个缺页，避免报告占用大量内存。
+    public nonisolated static func downloadPageSummary(in dir: URL, total: Int) throws -> (finished: Int, missing: [Int]) {
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
         let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys))
         var indices = Set<Int>()
@@ -584,7 +551,9 @@ extension DownloadManager {
                 indices.insert(index)
             }
         }
-        return indices.count
+        guard total > indices.count else { return (indices.count, []) }
+        let missing = (0..<total).lazy.filter { !indices.contains($0) }.prefix(10).map { $0 + 1 }
+        return (indices.count, Array(missing))
     }
 
     private func importAndroidDownloadDirectory(
@@ -599,6 +568,7 @@ extension DownloadManager {
         let gid = spiderInfo.gid
         guard let root = location.root else { throw SpiderImportError.downloadLocationUnavailable }
         let token = spiderInfo.token ?? sidecar?.token ?? ""
+        try Self.validateIdentity(gid: gid, token: token, spider: spiderInfo, sidecar: sidecar, comic: comicInfo)
         try checkImportIdentity(gid: gid, token: token)
         let sourceName = source.lastPathComponent
         let title = sidecar?.title ?? comicInfo?.title ?? Self.title(fromDirname: sourceName, gid: gid)
@@ -612,7 +582,7 @@ extension DownloadManager {
             let dst = root.appendingPathComponent(dirname, isDirectory: true)
             if dst.standardizedFileURL.path != source.standardizedFileURL.path {
                 if fm.fileExists(atPath: dst.path) {
-                    throw SpiderImportError.copyFailed("目标目录已存在：\(dirname)")
+                    throw SpiderImportError.conflict("目标目录已存在：\(dirname)")
                 }
                 do {
                     if move { try fm.moveItem(at: source, to: dst) } else { try fm.copyItem(at: source, to: dst) }

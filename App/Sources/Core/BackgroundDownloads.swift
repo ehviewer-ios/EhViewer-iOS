@@ -68,6 +68,7 @@ enum BackgroundDownloads {
     static let status = BackgroundDownloadStatus()
 
     private static var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private static var limitedMonitor: Task<Void, Never>?
     private static weak var model: AppModel?
     private static var archiveTitles: [Int64: String] = [:]
     private static var continuedRegistrationFailed = false
@@ -113,7 +114,7 @@ enum BackgroundDownloads {
     }
 
     /// 归档解压时仍需后台时间，手动暂停的归档无需继续运行。
-    private static func hasActiveArchives(_ model: AppModel) async -> Bool {
+    static func hasActiveArchives(_ model: AppModel) async -> Bool {
         await model.archiver.hasRunningTasks || !status.importingArchiveGids.isEmpty
     }
 
@@ -156,6 +157,7 @@ enum BackgroundDownloads {
                     }
                 } else {
                     endBackgroundTask()
+                    DownloadNotifier.shared.setRecoveryProgress(nil)
                     cancelRecovery()
                     if #available(iOS 26, *) {
                         ContinuedDownloadSession.cancelPendingIfIdle()
@@ -286,6 +288,9 @@ enum BackgroundDownloads {
                 schedule()
                 endBackgroundTask()
             }
+            if backgroundTask != .invalid {
+                limitedMonitor = watchBackgroundQueue(model) { endBackgroundTask() }
+            }
         }
     }
 
@@ -304,6 +309,9 @@ enum BackgroundDownloads {
 
     private static func endBackgroundTask() {
         guard backgroundTask != .invalid else { return }
+        limitedMonitor?.cancel()
+        limitedMonitor = nil
+        DownloadNotifier.shared.setRecoveryProgress(nil)
         UIApplication.shared.endBackgroundTask(backgroundTask)
         backgroundTask = .invalid
     }
@@ -337,6 +345,28 @@ enum BackgroundDownloads {
         }
     }
 
+    /// 没有实时活动时，用同一条静默通知跟踪有限后台时间和系统批准的后台续传。
+    private static func watchBackgroundQueue(_ model: AppModel, onIdle: @escaping @MainActor () -> Void) -> Task<Void, Never> {
+        Task { @MainActor in
+            let downloads = model.downloads
+            while !Task.isCancelled {
+                let running = await hasActiveArchives(model)
+                guard !Task.isCancelled else { return }
+                if !downloads.hasActiveDownloads && !running {
+                    onIdle()
+                    return
+                }
+                if !isContinuedRunning, !downloads.isSuspended, UIApplication.shared.applicationState == .background {
+                    let current = downloads.currentGid.flatMap { downloads.downloadInfo($0) }
+                    let body = DownloadTaskProgress.recoveryDescription(
+                        current: current, waiting: downloads.waitList.count, hasArchives: running)
+                    DownloadNotifier.shared.setRecoveryProgress(body)
+                }
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
+    }
+
     private static func handle(_ task: BGProcessingTask) {
         recoveryScheduled = false
         guard let model else { task.setTaskCompleted(success: false); return }
@@ -352,20 +382,14 @@ enum BackgroundDownloads {
             guard !completed else { return }
             completed = true
             finishProcessing = nil
+            DownloadNotifier.shared.setRecoveryProgress(nil)
             task.setTaskCompleted(success: success)
         }
         downloads.enterBackground()
         downloads.resumeSuspendedQueue()
-        let watcher = Task { @MainActor in
-            while !Task.isCancelled {
-                let running = await hasActiveArchives(model)
-                if !downloads.hasActiveDownloads && !running { break }
-                try? await Task.sleep(for: .seconds(5))
-            }
-            if !Task.isCancelled {
-                log("后台处理任务完成")
-                finishOnce(success: true)
-            }
+        let watcher = watchBackgroundQueue(model) {
+            log("后台处理任务完成")
+            finishOnce(success: true)
         }
         finishProcessing = {
             watcher.cancel()
@@ -409,6 +433,7 @@ final class ContinuedDownloadSession {
 
     private let task: BGContinuedProcessingTask
     private let model: AppModel
+    private var reported = DownloadTaskProgress()
     private var gids: [Int64] = []
     private var gidSet: Set<Int64> = []
     private var galleryWeights: [Int64: Int64] = [:]
@@ -477,7 +502,11 @@ final class ContinuedDownloadSession {
 
     private static func start(_ task: BGContinuedProcessingTask, model: AppModel, identifier: String) {
         guard pendingIdentifier == identifier, BackgroundDownloads.isContinuedEnabled else {
-            task.setTaskCompleted(success: false)
+            // 取消申请后系统仍可能回调。这个申请已无工作，不能把它显示成当前下载失败。
+            if pendingIdentifier == identifier { pendingIdentifier = nil }
+            task.updateTitle("后台任务已取消", subtitle: "本次申请已撤销")
+            task.setTaskCompleted(success: true)
+            BackgroundDownloads.log("持续处理任务：已撤销的申请延迟到达")
             return
         }
         pendingIdentifier = nil
@@ -494,6 +523,7 @@ final class ContinuedDownloadSession {
     }
 
     private func run() {
+        task.progress.totalUnitCount = DownloadTaskProgress.totalUnits
         task.expirationHandler = { [weak self] in
             DispatchQueue.main.async { self?.expire() }
         }
@@ -511,10 +541,10 @@ final class ContinuedDownloadSession {
     /// 更新加权总进度与系统卡片文案；返回是否还有下载
     private func tick() async -> Bool {
         let dm = model.downloads
-        let active = [dm.currentGid].compactMap { $0 } + dm.waitList
-        for gid in active where gidSet.insert(gid).inserted { gids.append(gid) }
         let registered = await model.archiver.activeGids
         guard Self.current === self, !Task.isCancelled else { return false }
+        let active = [dm.currentGid].compactMap { $0 } + dm.waitList
+        for gid in active where gidSet.insert(gid).inserted { gids.append(gid) }
         let activeArchives = Set(registered).union(BackgroundDownloads.status.importingArchiveGids).sorted()
         for gid in activeArchives where archiveSet.insert(gid).inserted { archives.append(gid) }
 
@@ -589,8 +619,10 @@ final class ContinuedDownloadSession {
         guard Self.current === self, !Task.isCancelled else { return false }
         let safeTotal = max(totalUnits, 1)
         let clampedDone = min(doneUnits, safeTotal)
-        task.progress.totalUnitCount = safeTotal
-        task.progress.completedUnitCount = clampedDone
+        reported.update(processed: clampedDone, total: safeTotal)
+        if task.progress.completedUnitCount != reported.completedUnits {
+            task.progress.completedUnitCount = reported.completedUnits
+        }
 
         let totalItems = gids.count + archives.count
         lastTotalItems = totalItems
@@ -622,7 +654,8 @@ final class ContinuedDownloadSession {
         }
         if UIApplication.shared.applicationState == .background, Date().timeIntervalSince(lastBackgroundLog) >= 30 {
             lastBackgroundLog = Date()
-            BackgroundDownloads.log("后台下载中：\(title)，本次接收 \(dm.receivedBytes) B，总进度 \(clampedDone * 100 / safeTotal)%")
+            let systemPercent = reported.completedUnits * 100 / DownloadTaskProgress.totalUnits
+            BackgroundDownloads.log("后台下载中：\(title)，本次接收 \(dm.receivedBytes) B，队列 \(clampedDone * 100 / safeTotal)%，系统 \(systemPercent)%")
         }
         return dm.hasActiveDownloads || lastActiveArchiveCount > 0 || !st.importingArchiveGids.isEmpty
     }
@@ -653,7 +686,7 @@ final class ContinuedDownloadSession {
     ) -> (String, String) {
         let dm = model.downloads
         let hideTitles = BackgroundDownloads.shouldHideTitlesOnLockScreen(model: model)
-        let failureSuffix = failedItems > 0 ? "\(failedItems) 项失败" : nil
+        let counts = DownloadNotifier.shared.batchProgressCounts ?? (failedItems > 0 ? "\(failedItems) 项失败" : nil)
 
         // 1. 正在下载画廊
         if let gid = dm.currentGid, let info = dm.downloadInfo(gid) {
@@ -663,7 +696,7 @@ final class ContinuedDownloadSession {
             let title = [head, pagePart, speedPart].compactMap { $0 }.joined(separator: " · ")
 
             let etaPart = DownloadDisplay.remainingText(info.remaining)
-            var subParts = [etaPart, failureSuffix].compactMap { $0 }
+            var subParts = [counts, etaPart].compactMap { $0 }
             if hideTitles {
                 if subParts.isEmpty {
                     subParts.append(totalItems > 1 ? "第 \(currentIndex)/\(totalItems) 个画廊" : "画廊下载中")
@@ -681,7 +714,7 @@ final class ContinuedDownloadSession {
             if activeArchive.importing {
                 let title = totalItems > 1 ? "归档导入 (\(currentIndex)/\(totalItems))" : "归档导入中"
                 let sub = hideTitles ? "正在解压并导入本地…" : "正在解压导入 · \(archiveName)"
-                return (title, sub)
+                return (title, [counts, sub].compactMap { $0 }.joined(separator: " · "))
             }
             if let p = activeArchive.progress {
                 let head = totalItems > 1 ? "归档下载 (\(currentIndex)/\(totalItems))" : "归档下载"
@@ -692,7 +725,7 @@ final class ContinuedDownloadSession {
                 let title = [head, sizePart, speedPart].compactMap { $0 }.joined(separator: " · ")
 
                 let etaPart = p.paused ? nil : DownloadDisplay.remainingText(p.remaining)
-                var subParts = [etaPart, failureSuffix].compactMap { $0 }
+                var subParts = [counts, etaPart].compactMap { $0 }
                 if hideTitles {
                     if subParts.isEmpty { subParts.append(p.paused ? "归档任务已暂停" : "归档下载中") }
                 } else {
@@ -701,12 +734,13 @@ final class ContinuedDownloadSession {
                 return (title, subParts.joined(separator: " · "))
             }
             let title = totalItems > 1 ? "归档下载 (\(currentIndex)/\(totalItems))" : "归档下载"
-            return (title, hideTitles ? "正在连接服务器…" : archiveName)
+            let sub = hideTitles ? "正在连接服务器…" : archiveName
+            return (title, [counts, sub].compactMap { $0 }.joined(separator: " · "))
         }
 
         // 3. 队列切换等待中
         let head = totalItems > 1 ? "等待下一项 (\(currentIndex)/\(totalItems))" : "等待下载"
-        let sub = [failureSuffix, "正在准备下载队列…"].compactMap { $0 }.joined(separator: " · ")
+        let sub = [counts, "正在准备下载队列…"].compactMap { $0 }.joined(separator: " · ")
         return (head, sub)
     }
 
@@ -720,15 +754,13 @@ final class ContinuedDownloadSession {
            lastActiveArchiveCount == 0,
            BackgroundDownloads.status.importingArchiveGids.isEmpty {
             BackgroundDownloads.log("持续处理任务：到期时队列已空闲，按完成收尾")
-            BackgroundDownloads.cancelRecovery()
-            BackgroundDownloads.status.resetBatch()
-            task.setTaskCompleted(success: true)
-            Self.current = nil
+            finish()
             return
         }
         let inBackground = UIApplication.shared.applicationState == .background
         BackgroundDownloads.log("持续处理任务：被系统结束（\(inBackground ? "后台" : "前台")），\(lastTitle)，本次接收 \(model.downloads.receivedBytes) B")
         if inBackground {
+            task.updateTitle("后台下载已暂停", subtitle: "进度已保留，打开应用后继续")
             let st = BackgroundDownloads.status
             st.state = .suspendedBySystem
             st.lastSuspendedNotice = lastTotalItems > 0
@@ -739,6 +771,7 @@ final class ContinuedDownloadSession {
             DownloadNotifier.shared.notifyBackgroundSuspended(completed: lastCompletedItems, total: lastTotalItems)
             BackgroundDownloads.schedule()
         } else {
+            task.updateTitle("后台任务已结束", subtitle: "下载在应用内继续")
             BackgroundDownloads.status.state = .idle
         }
         task.setTaskCompleted(success: false)
@@ -755,6 +788,8 @@ final class ContinuedDownloadSession {
     private func finish() {
         guard Self.current === self else { return }
         BackgroundDownloads.log("持续处理任务：下载全部结束")
+        task.updateTitle("本轮下载已结束", subtitle: "可在下载页查看结果")
+        task.progress.completedUnitCount = DownloadTaskProgress.totalUnits
         BackgroundDownloads.cancelRecovery()
         BackgroundDownloads.status.resetBatch()
         task.setTaskCompleted(success: true)
@@ -766,6 +801,7 @@ final class ContinuedDownloadSession {
         guard Self.current === self else { return }
         monitor?.cancel()
         BackgroundDownloads.log("持续处理任务：设置关闭")
+        task.updateTitle("已关闭后台下载", subtitle: "下载在应用内继续")
         BackgroundDownloads.status.state = .continuedDisabled
         task.setTaskCompleted(success: true)
         Self.current = nil

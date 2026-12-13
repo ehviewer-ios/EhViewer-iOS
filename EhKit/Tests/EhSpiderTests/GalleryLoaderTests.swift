@@ -74,6 +74,29 @@ import Testing
         await loader.stop()
     }
 
+    @Test func missingTokensFilledOnceWithoutReplacingKnownPages() async throws {
+        let dirs = TestDirs()
+        defer { dirs.cleanup() }
+        let provider = FakeProvider(pages: 4)
+        provider.missingTokens = [1, 2]
+        provider.viewerTokens = [0: "1234567890", 1: FakeProvider.pToken(1), 2: FakeProvider.pToken(2), 9: "1234567890"]
+        let loader = makeLoader(provider, dirs, settings: LoaderSettings(workerCount: 2, preloadCount: 0))
+        let events = loader.events
+        await loader.start()
+        await loader.request(1)
+        await loader.request(2)
+        let result = await collect(events) { _, list in
+            list.filter { if case .pageLoaded = $0 { return true }; return false }.count == 2
+        }
+        #expect(result != nil)
+        #expect(provider.with { $0.viewerCalls } == 1)
+        let cache = try #require(SpiderInfoCache(directory: dirs.spiderInfo).read(gid: provider.gid))
+        #expect(cache.pTokenMap[0] == FakeProvider.pToken(0))
+        #expect(cache.pTokenMap[2] == FakeProvider.pToken(2))
+        #expect(cache.pTokenMap[9] == nil)
+        await loader.stop()
+    }
+
     @Test func pTokenFetchedByPreviewPage() async throws {
         let dirs = TestDirs()
         defer { dirs.cleanup() }
@@ -567,7 +590,7 @@ import Testing
         }
         // 下载模式从缓存复制，不再下载
         #expect(provider.with { $0.downloads }.count == 3)
-        let dir = try #require(await loader.den.downloadDir)
+        let dir = try #require(loader.den.downloadDir)
         #expect(SpiderNaming.findImageFile(in: dir, index: 2) != nil)
         await registry.release(loader, mode: .download)
         await reader.close()

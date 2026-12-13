@@ -16,6 +16,7 @@ struct AdvancedSettingsView: View {
     @State private var showImporter = false
     @State private var importingKind: ImportKind?
     @State private var importResult: ImportResult?
+    @State private var downloadReport: DownloadReport?
 
     enum ImportKind: Identifiable {
         case database, androidPreferences
@@ -58,6 +59,7 @@ struct AdvancedSettingsView: View {
         } message: { r in
             Text(r.message)
         }
+        .sheet(item: $downloadReport) { report in DownloadReportView(report: report) }
         .sheet(item: $exportedFile) { file in
             ShareSheet(items: [file.url]) {
                 if file.cleanupAfterShare { try? FileManager.default.removeItem(at: file.url) }
@@ -251,9 +253,20 @@ struct AdvancedSettingsView: View {
                 let s = try await Task.detached { try db.importDatabase(from: url) }.value
                 try? model.filter.reload()
                 model.downloads.reloadFromDatabase()
-                await model.downloads.reconcileDownloadFiles(Set(model.downloads.order).subtracting(previous))
+                let added = Set(model.downloads.order).subtracting(previous)
+                let files = await model.downloads.checkDownloadFiles(added, archiveDirectory: model.activeArchiveDir)
+                var checks = files.filter { $0.gid.flatMap { s.downloadIssues[$0] } == nil }
+                for (gid, issue) in s.downloadIssues.sorted(by: { $0.key < $1.key }) {
+                    let name = model.downloads.downloadInfo(gid)?.title ?? String(gid)
+                    let reason = issue == .identity ? "同编号的画廊身份不同，已保留本机记录" : "目录名无效或存在冲突，未覆盖本机目录"
+                    checks.append(.init(.conflict, name: name, gid: gid, detail: reason))
+                }
                 Haptics.success()
-                importResult = ImportResult(title: "导入完成", message: Self.describe(s))
+                if checks.isEmpty {
+                    importResult = ImportResult(title: "导入完成", message: Self.describe(s))
+                } else {
+                    downloadReport = DownloadReport(summary: Self.describe(s), checks: checks)
+                }
             } catch {
                 Haptics.error()
                 importResult = ImportResult(title: "导入失败", message: error.localizedDescription)

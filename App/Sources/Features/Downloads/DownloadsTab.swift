@@ -22,6 +22,8 @@ struct DownloadsTab: View {
     @State private var committedQuery = ""
     @State private var tagSuggestions: [DownloadTagSuggestion] = []
     @State private var suggestTask: Task<Void, Never>?
+    @State private var searchIndex = DownloadSearch()
+    @State private var searchResult: (request: DownloadSearch.Request, gids: [Int64])?
 
     @State private var editMode: EditMode = .inactive
     @State private var selection = Set<Int64>()
@@ -32,7 +34,7 @@ struct DownloadsTab: View {
     @State private var importKind: DownloadImportKind?
     @State private var showImporter = false
     @State private var isImporting = false
-    @State private var importFailureDetails: String?
+    @State private var downloadReport: DownloadReport?
     @State private var exportRequest: CBZExportRequest?
     @State private var sharedCBZ: SharedCBZFile?
     @State private var isPreparingShare = false
@@ -46,8 +48,10 @@ struct DownloadsTab: View {
     private var downloads: DownloadManager { model.downloads }
 
     var body: some View {
+        let request = searchRequest
+        let visible = items
         NavigationStack(path: $path) {
-            content
+            content(visible)
                 .safeAreaInset(edge: .top, spacing: 0) {
                     if search.isPresented, !tagSuggestions.isEmpty {
                         DownloadTagSuggestionList(suggestions: tagSuggestions) { s in
@@ -60,7 +64,7 @@ struct DownloadsTab: View {
                 .toolbarTitleMenu {
                     if !isEditing { labelMenu }
                 }
-                .toolbar { toolbarContent }
+                .toolbar { toolbarContent(visible) }
                 .toolbar(isEditing ? .hidden : .automatic, for: .tabBar)
                 .submittedSearch(search, committed: { committedQuery }, prompt: "搜索标题或标签",
                                  onSubmit: { committedQuery = $0.trimmingCharacters(in: .whitespacesAndNewlines) },
@@ -88,15 +92,12 @@ struct DownloadsTab: View {
                     Button("重置", role: .destructive) {
                         Task {
                             await downloads.resetAllReadingProgress()
+                            model.readingProgressRevision &+= 1
                             model.toast.show("阅读进度已重置", systemImage: "arrow.counterclockwise")
                         }
                     }
                 }
-                .alert("部分文件导入失败", isPresented: Binding(get: { importFailureDetails != nil }, set: { if !$0 { importFailureDetails = nil } })) {
-                    Button("好", role: .cancel) {}
-                } message: {
-                    Text(importFailureDetails ?? "")
-                }
+                .sheet(item: $downloadReport) { report in DownloadReportView(report: report) }
                 .fileImporter(isPresented: $showImporter,
                               allowedContentTypes: importKind?.contentTypes ?? [.zip],
                               allowsMultipleSelection: importKind?.allowsMultipleSelection ?? false) { result in
@@ -129,7 +130,22 @@ struct DownloadsTab: View {
             DownloadNotifier.shared.start(model)
             await archiveTasks.run(model)
         }
-        .task(id: sizeRequestKey) { requestSizes() }
+        .task(id: request) {
+            guard let request else { searchResult = nil; return }
+            do {
+                try await Task.sleep(for: .milliseconds(80))
+                let result = try await searchIndex.run(request, order: downloads.order, infos: downloads.infos,
+                                                       tags: model.downloadTags.tagsByGid, sizes: sizes.sizes)
+                guard !Task.isCancelled, request == searchRequest else { return }
+                searchResult = (request, result)
+            } catch is CancellationError { return }
+            catch { model.toast.error(error) }
+        }
+        .task(id: sizeRequestKey) {
+            guard sizeRequestKey != nil else { return }
+            try? await Task.sleep(for: .milliseconds(150))
+            if !Task.isCancelled { await sizes.refresh(model: model) }
+        }
         // 读取下载画廊的标签，缺少的用 gdata 补齐（标签搜索用）
         .task(id: downloads.order.count) { model.downloadTags.refresh(model) }
         .onChange(of: labelFilterRaw) { _, _ in exitEditing() }
@@ -167,23 +183,26 @@ struct DownloadsTab: View {
         (search.isPresented ? search.text : committedQuery).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// 搜索语法与站点一致（见 `LocalGallerySearch`）：匹配标题、上传者、下载标签与画廊标签
-    private var items: [DownloadInfo] {
-        var list = downloads.allInfoList.filter { labelFilter.matches($0) && stateFilter.matches($0) }
-        if let c = categoryFilter { list = list.filter { $0.category == c } }
-        let query = LocalGallerySearch(activeQuery)
-        if !query.isEmpty {
-            let index = model.downloadTags
-            list = list.filter { info in
-                query.matches(LocalGallerySearch.Item(titles: [info.title, info.titleJpn].compactMap { $0 },
-                                                      uploader: info.uploader, label: info.label,
-                                                      tags: index.tags(for: info.gid)))
-            }
-        }
-        return sortOrder.sorted(list, title: { model.title(of: $0.galleryInfo) }, size: { sizes.size($0) })
+    private var searchRequest: DownloadSearch.Request? {
+        let text = activeQuery
+        guard !text.isEmpty || sortOrder != .default else { return nil }
+        return .init(text: text, label: labelFilter, state: stateFilter, category: categoryFilter, sort: sortOrder,
+                     japanese: model.setting(\.showJpnTitle), records: downloads.listRevision,
+                     tags: text.isEmpty ? 0 : model.downloadTags.revision, sizes: sortOrder.needsFileSize ? sizes.revision : 0)
     }
 
-    /// 可拖动排序：默认排序且未筛选 / 搜索
+    private var items: [DownloadInfo] {
+        if let request = searchRequest {
+            guard let result = searchResult, result.request.hasSameFilters(as: request) else { return [] }
+            return result.gids.compactMap { downloads.downloadInfo($0) }
+        }
+        let label = labelFilter
+        if label == .all && !hasNonTextFilters { return downloads.allInfoList }
+        return downloads.allInfoList.filter {
+            label.matches($0) && stateFilter.matches($0) && (categoryFilter == nil || $0.category == categoryFilter)
+        }
+    }
+
     private var canReorder: Bool {
         sortOrder == .default && stateFilter == .all && categoryFilter == nil && activeQuery.isEmpty
     }
@@ -206,16 +225,9 @@ struct DownloadsTab: View {
         }
     }
 
-    private var sizeRequestKey: String {
-        let finishedCount = downloads.allInfoList.reduce(0) { $0 + ($1.state == DownloadInfo.stateFinish ? 1 : 0) }
-        return "\(showSize)-\(sortOrder.rawValue)-\(downloads.order.count)-\(finishedCount)"
-    }
-
-    private func requestSizes() {
-        guard showSize || sortOrder.needsFileSize else { return }
-        for info in downloads.allInfoList where info.state == DownloadInfo.stateFinish {
-            sizes.request(info, model: model)
-        }
+    private var sizeRequestKey: Int? {
+        guard (showSize || sortOrder.needsFileSize), !model.isMigratingDownloads else { return nil }
+        return downloads.listRevision
     }
 
     private func labelTitle(_ f: DownloadLabelFilter) -> String {
@@ -248,9 +260,10 @@ struct DownloadsTab: View {
     // MARK: 内容
 
     @ViewBuilder
-    private var content: some View {
-        let list = items
-        if list.isEmpty, archiveTasks.items.isEmpty {
+    private func content(_ list: [DownloadInfo]) -> some View {
+        if let request = searchRequest, searchResult?.request.hasSameFilters(as: request) != true {
+            ProgressView("正在筛选…").frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if list.isEmpty, archiveTasks.items.isEmpty {
             emptyView
         } else if model.setting(\.listMode) == .thumb {
             gridView(list)
@@ -298,7 +311,7 @@ struct DownloadsTab: View {
             ArchiveTasksSection(tasks: archiveTasks)
             Section {
                 privacyMigrationBanner
-                filterHeader
+                filterHeader(list.count)
                 if list.isEmpty {
                     emptyView
                         .frame(maxWidth: .infinity)
@@ -369,7 +382,7 @@ struct DownloadsTab: View {
                     }
                 }
                 privacyMigrationBanner
-                filterHeader
+                filterHeader(list.count)
             }
             .padding(.horizontal, 16)
             if list.isEmpty {
@@ -487,7 +500,7 @@ struct DownloadsTab: View {
     }
 
     @ViewBuilder
-    private var filterHeader: some View {
+    private func filterHeader(_ count: Int) -> some View {
         if isFiltered {
             VStack(alignment: .leading, spacing: 6) {
                 if hasNonTextFilters {
@@ -507,7 +520,7 @@ struct DownloadsTab: View {
                     }
                 }
                 ResultSummaryBar(
-                    text: "\(items.count) 项",
+                    text: "\(count) 项",
                     resetTitle: hasNonTextFilters ? "清除筛选" : "清除搜索",
                     onReset: clearFilters
                 )
@@ -557,6 +570,14 @@ struct DownloadsTab: View {
             } label: {
                 Label("重新检查下载", systemImage: "arrow.clockwise")
             }
+        }
+        if !DownloadDisplay.canStop(info) {
+            Button {
+                Task {
+                    let checks = await downloads.checkDownloadFiles([info.gid], archiveDirectory: model.activeArchiveDir)
+                    downloadReport = DownloadReport(checks: checks)
+                }
+            } label: { Label("检查文件与重新关联", systemImage: "link") }
         }
         moveLabelMenu([info.gid])
         if DownloadCBZExportHelper.canExport(info, model: model) {
@@ -612,7 +633,7 @@ struct DownloadsTab: View {
     // MARK: 工具栏
 
     @ToolbarContentBuilder
-    private var toolbarContent: some ToolbarContent {
+    private func toolbarContent(_ items: [DownloadInfo]) -> some ToolbarContent {
         ToolbarItem(placement: .topBarLeading) {
             if isEditing {
                 let visible = items
@@ -640,7 +661,7 @@ struct DownloadsTab: View {
                 } else {
                     importMenu(label: Label("导入", systemImage: "square.and.arrow.down"))
                 }
-                moreMenu
+                moreMenu(items)
                 ListSearchButton { search.present() }
                     .disabled(downloads.order.isEmpty)
             }
@@ -712,7 +733,7 @@ struct DownloadsTab: View {
         }
     }
 
-    private var moreMenu: some View {
+    private func moreMenu(_ items: [DownloadInfo]) -> some View {
         Menu {
             Section {
                 Button {
@@ -802,17 +823,8 @@ struct DownloadsTab: View {
     /// 点击行：已完成 / 下载中 / 已有已下载页 / 本地导入 → 阅读器；其余 → 详情（点击封面始终进入详情）
     private func open(_ info: DownloadInfo) {
         commitActiveSearchIfNeeded()
-        let title = model.title(of: info.galleryInfo)
-        if DownloadManager.isLocalArchive(info), let url = DownloadDisplay.resolvedArchiveURL(info, model: model) {
-            model.openReader(ReaderRequest(source: .archive(url, title: title, gid: info.gid)))
-        } else if DownloadManager.isLocalAlbum(info) {
-            if let dir = downloads.downloadDirectory(for: info.gid) {
-                model.openReader(ReaderRequest(source: .directory(dir, title: title)))
-            } else {
-                model.toast.showError("找不到导入的文件夹")
-            }
-        } else if isReadable(info) {
-            model.openReader(info.galleryInfo)
+        if isReadable(info) {
+            model.resumeReading(info.galleryInfo)
         } else {
             path.append(Route.gallery(info.galleryInfo))
         }
@@ -913,16 +925,12 @@ struct DownloadsTab: View {
             isImporting = true
             let label = labelFilter.labelValue
             Task {
-                let summary = await DownloadImporter.run(kind, urls: urls, label: label, model: model)
+                let checks = await DownloadImporter.run(kind, urls: urls, label: label, model: model)
                 isImporting = false
-                if summary.failures.isEmpty {
-                    Haptics.success()
-                    model.toast.show(summary.message, systemImage: "square.and.arrow.down")
-                } else if summary.failures.count == 1 {
-                    model.toast.showError(summary.message, duration: .seconds(4))
+                if checks.count == 1, let single = checks.first, single.outcome == .added || single.outcome == .existing {
+                    model.toast.show(single.outcome == .added ? "已导入 1 项" : "此项已存在", systemImage: "square.and.arrow.down")
                 } else {
-                    Haptics.error()
-                    importFailureDetails = summary.message + "\n\n" + summary.failures.prefix(8).joined(separator: "\n")
+                    downloadReport = DownloadReport(checks: checks)
                 }
             }
         case let .failure(error):

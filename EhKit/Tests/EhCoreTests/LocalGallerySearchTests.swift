@@ -11,6 +11,14 @@ import Testing
 
     private func match(_ q: String) -> Bool { LocalGallerySearch(q).matches(item) }
 
+    @Test func preparedSearchPreservesMatchingRules() {
+        let prepared = LocalGallerySearch.Prepared(item)
+        for text in ["", "  ", "收藏", "リゼロ", "l:chinese$", "Re:Zero -l:english", "~none ~汉化", #"uploader:"Some Uploader""#] {
+            let query = LocalGallerySearch(text)
+            #expect(query.matches(prepared) == query.matches(item))
+        }
+    }
+
     @Test func tokenize() {
         #expect(LocalGallerySearch.tokenize(#"f:"big breasts$"  l:chinese$"#) == [#"f:"big breasts$""#, "l:chinese$"])
         #expect(LocalGallerySearch.tokenize(#"-"a b" ~c"#) == [#"-"a b""#, "~c"])

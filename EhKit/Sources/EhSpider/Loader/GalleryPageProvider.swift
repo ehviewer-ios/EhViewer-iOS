@@ -53,6 +53,9 @@ public protocol GalleryPageProvider: Sendable {
     /// 对应 `readSpiderInfoFromInternet` / `getPTokenFromInternet`（`EhUrl.getGalleryDetailUrl(gid, token, previewIndex)`）
     func fetchPreviewPage(gid: Int64, token: String, previewIndex: Int) async throws -> PreviewPageResult
 
+    /// 从账号可用的多页查看器中补取预览缺失的令牌。
+    func fetchViewerTokens(gid: Int64, token: String) async throws -> [Int: String]
+
     /// 获取图片页 HTML 并解析（imageUrl / nl key / 原图地址 / showKey）。对应 `EhEngine.getGalleryPage`
     /// - Parameter pageURL: 完整页面地址（可能已带 `nl=` 参数）
     func fetchPage(pageURL: String, gid: Int64, token: String) async throws -> GalleryPageParser.Result
@@ -68,6 +71,10 @@ public protocol GalleryPageProvider: Sendable {
     /// - Parameter timeout: 下载超时（秒）；nil 用默认图片超时
     func downloadImage(_ url: String, referer: String, to fileURL: URL, timeout: TimeInterval?,
                        progress: EhDownloadProgress?) async throws -> ImageDownloadResult
+}
+
+extension GalleryPageProvider {
+    public func fetchViewerTokens(gid: Int64, token: String) async throws -> [Int: String] { [:] }
 }
 
 /// 基于 `EhHTTPClient` + EhCore 解析器的默认实现。请求地址 / 参数 / header 对照 `EhEngine`
@@ -90,6 +97,13 @@ public struct DefaultGalleryPageProvider: GalleryPageProvider {
         let url = EhURL.galleryDetail(site, gid: gid, token: token, page: previewIndex)
         let body = try await client.getText(url, referer: site.referer)
         return try Self.parsePreviewPage(body, fixThumbUrl: fixThumbUrl)
+    }
+
+    public func fetchViewerTokens(gid: Int64, token: String) async throws -> [Int: String] {
+        let url = EhURL.multiPageViewer(site, gid: gid, token: token)
+        let referer = EhURL.galleryDetail(site, gid: gid, token: token)
+        let body = try await client.getText(url, referer: referer)
+        return GalleryMultiPageViewerParser.parsePTokens(body)
     }
 
     static func parsePreviewPage(_ body: String, fixThumbUrl: Bool = false) throws -> PreviewPageResult {
@@ -136,7 +150,7 @@ public struct DefaultGalleryPageProvider: GalleryPageProvider {
     public func downloadImage(_ url: String, referer: String, to fileURL: URL, timeout: TimeInterval?,
                               progress: EhDownloadProgress?) async throws -> ImageDownloadResult {
         guard let u = URL(string: url) else { throw EhError.other("无效 URL：\(url)") }
-        var req = client.makeRequest(u, referer: referer)
+        var req = client.makeImageRequest(u, referer: referer)
         req.followRedirects = true
         if let timeout, timeout > 0 { req.timeout = timeout }
         let counter = LockedBox<Int64>(0)

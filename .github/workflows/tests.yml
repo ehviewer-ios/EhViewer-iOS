@@ -1,0 +1,42 @@
+name: Tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ehkit:
+    runs-on: ubuntu-latest
+    container: swift:6.2
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install SQLite and zlib headers
+        run: apt-get update && apt-get install -y --no-install-recommends libsqlite3-dev zlib1g-dev
+      - name: Test EhKit on Linux
+        working-directory: EhKit
+        run: swift test --jobs 4 -Xswiftc -strict-concurrency=complete
+
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install XcodeGen
+        run: command -v xcodegen || brew install xcodegen
+      - name: Test EhKit on macOS
+        working-directory: EhKit
+        run: swift test -Xswiftc -strict-concurrency=complete
+      - name: Build the app
+        run: scripts/build-sim.sh
+      - name: Run offline integration tests on iPhone
+        run: scripts/test-app.sh SWIFT_STRICT_CONCURRENCY=complete
+      - name: Run offline integration tests on iPad
+        run: SIM_FAMILY=iPad scripts/test-app.sh SWIFT_STRICT_CONCURRENCY=complete

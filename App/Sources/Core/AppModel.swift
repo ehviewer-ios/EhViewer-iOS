@@ -45,6 +45,7 @@ final class AppModel {
     @ObservationIgnored private let migratingDownloadsFlag = LockedBool()
     /// 当前要展示的阅读器
     var readerRequest: ReaderRequest?
+    var readingProgressRevision = 0
     /// 锁屏状态下收到的外部链接，解锁后处理
     @ObservationIgnored var pendingOpenURL: URL?
     /// 外部 `/s/` 链接解析去重标记
@@ -72,17 +73,18 @@ final class AppModel {
         }
     }
 
-    init() {
-        let dirs = AppDirectories.standard()
+    init(directories dirs: AppDirectories = .standard(), settings: EhSettings = EhSettings(),
+         database suppliedDatabase: EhDatabase? = nil, transport: HTTPTransport? = nil,
+         startServices: Bool = true) {
         directories = dirs
-        settings = EhSettings()
+        self.settings = settings
         settings.fixDefaultValue(regionCode: Locale.current.region?.identifier)
         lock = AppLockModel(settings: settings)
 
         var startupError: String?
         let db: EhDatabase
         do {
-            db = try EhDatabase(url: dirs.databaseURL)
+            db = try suppliedDatabase ?? EhDatabase(url: dirs.databaseURL)
         } catch {
             startupError = "数据库打开失败：\(error.localizedDescription)"
             // swiftlint:disable:next force_try
@@ -99,7 +101,7 @@ final class AppModel {
         let cookieFile = dirs.applicationSupport.appendingPathComponent("cookies.json")
         cookieStore = EhCookieStore(persistence: JSONFileCookiePersistence(fileURL: cookieFile))
 
-        http = EhHTTPClient(config: Self.networkConfig(from: settings), cookieStore: cookieStore)
+        http = EhHTTPClient(config: Self.networkConfig(from: settings), cookieStore: cookieStore, transport: transport)
 
         let settingsRef = settings
         let cookieRef = cookieStore
@@ -173,10 +175,10 @@ final class AppModel {
             self?.syncSidecarMetadata(for: gids)
         }
 
+        guard startServices else { return }
         Task {
-            self.syncMissingDownloadThumbnailsFromCacheInBackground()
             _ = await self.loadTagTranslation()
-            self.syncMissingSidecarMetadataInBackground()
+            self.syncMissingDownloadFilesInBackground()
         }
         Task { await self.archiver.resumePending() }
         Task.detached(priority: .utility) {
@@ -292,30 +294,6 @@ final class AppModel {
         }
     }
 
-    /// 启动后静默把已在 Nuke 磁盘缓存中的已下载画廊封面落盘为目录 `.thumb`（纯本地，不发起网络请求）
-    func syncMissingDownloadThumbnailsFromCacheInBackground() {
-        guard !isMigratingDownloads else { return }
-        let items: [(String, URL)] = downloads.allInfoList.compactMap { info in
-            guard !DownloadManager.isLocalArchive(info),
-                  info.thumb != DownloadManager.localThumb,
-                  let thumb = info.thumb, !thumb.isEmpty,
-                  let url = URL(string: thumb), !url.isFileURL,
-                  let dir = downloads.downloadDirectory(for: info.gid) else { return nil }
-            return (thumb, dir)
-        }
-        guard !items.isEmpty else { return }
-        let migratingRef = migratingDownloadsFlag
-        Task.detached(priority: .background) {
-            for (thumb, dir) in items {
-                guard !migratingRef.value else { return }
-                guard !DownloadThumbStore.hasValidThumb(in: dir) else { continue }
-                if let cached = AppImagePipeline.cachedImageData(for: thumb) {
-                    DownloadThumbStore.writeIfValid(cached, to: DownloadThumbStore.thumbURL(in: dir))
-                }
-            }
-        }
-    }
-
     /// 在后台为指定已下载画廊落盘封面 `.thumb`（优先取 Nuke 磁盘缓存，缺失时按需拉取远端封面 URL，绝不用正文首图兜底）
     func syncDownloadThumbnails(for gids: [Int64], fetchIfUncached: Bool = true) {
         guard !gids.isEmpty, !isMigratingDownloads else { return }
@@ -350,25 +328,35 @@ final class AppModel {
         }
     }
 
-    /// 启动后静默为尚未生成伴生元数据的已完成画廊补写 `ComicInfo.xml` 与 `eh-metadata.json`
-    func syncMissingSidecarMetadataInBackground() {
-        let items: [(DownloadInfo, URL)] = downloads.allInfoList.compactMap { info in
-            guard info.state == DownloadInfo.stateFinish,
-                  !DownloadManager.isLocalArchive(info),
-                  let dir = downloads.downloadDirectory(for: info.gid) else { return nil }
-            return (info, dir)
-        }
-        guard !items.isEmpty else { return }
+    /// 启动时只枚举一次根目录。后台同步缺失的封面与伴生元数据，不发网络请求。
+    private func syncMissingDownloadFilesInBackground() {
+        guard !isMigratingDownloads, !downloads.order.isEmpty, let root = downloads.location.root else { return }
         let db = database
+        let infos = downloads.infos
         let site = settings.gallerySite
         let preferJpn = settings.showJpnTitle
         let translation = tagTranslation
+        let migrating = migratingDownloadsFlag
         Task.detached(priority: .background) {
-            let missing = items.filter { !GalleryMetadataWriter.hasSidecarMetadata(in: $0.1) }
+            guard let dirs = try? DownloadDirectoryIndex(root: root, database: db) else { return }
+            var missing: [(DownloadInfo, URL)] = []
+            for info in infos.values {
+                guard !migrating.value, !Task.isCancelled else { return }
+                guard !DownloadManager.isLocalArchive(info), let dir = try? dirs.directory(for: info.gid) else { continue }
+                if let thumb = info.thumb, !thumb.isEmpty, thumb != DownloadManager.localThumb,
+                   let url = URL(string: thumb), !url.isFileURL, !DownloadThumbStore.hasValidThumb(in: dir),
+                   let cached = AppImagePipeline.cachedImageData(for: thumb) {
+                    DownloadThumbStore.writeIfValid(cached, to: DownloadThumbStore.thumbURL(in: dir))
+                }
+                if info.state == DownloadInfo.stateFinish, !GalleryMetadataWriter.hasSidecarMetadata(in: dir) {
+                    missing.append((info, dir))
+                }
+            }
             guard !missing.isEmpty else { return }
             let tagRows = (try? db.galleryTags(gids: missing.map(\.0.gid))) ?? []
             let tagsByGid = Dictionary(tagRows.map { ($0.gid, $0) }, uniquingKeysWith: { _, b in b })
             for (info, dir) in missing {
+                guard !migrating.value, !Task.isCancelled, FileManager.default.fileExists(atPath: dir.path) else { continue }
                 _ = try? GalleryMetadataWriter.write(
                     info: info,
                     tags: tagsByGid[info.gid],
@@ -384,7 +372,7 @@ final class AppModel {
 
     /// 全量补齐缺失 Tag（经 gdata，零图片配额）并为所有已有画廊目录重新落盘最新 `ComicInfo.xml` 与 `eh-metadata.json`
     func backfillAllDownloadMetadata(
-        onProgress: @escaping @MainActor (Int, Int) -> Void = { _, _ in }
+        onProgress: @escaping @MainActor @Sendable (Int, Int) -> Void = { _, _ in }
     ) async -> (written: Int, failed: Int) {
         let allInfos = downloads.allInfoList
         // 1. 通过 gdata 补齐尚未缓存标签的非本地画廊（不消耗图片配额）
@@ -466,7 +454,7 @@ final class AppModel {
                     }
                 }
                 let done = idx + 1
-                await MainActor.run { onProgress(done, total) }
+                await onProgress(done, total)
             }
             return (written, failed)
         }.value

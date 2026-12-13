@@ -23,6 +23,16 @@ import EhCore
         #expect(Set(t.namespacedTags) == ["language:chinese", "female:big breasts", "misc:lolicon", "other:full color"])
     }
 
+    @Test func bulkLookupDoesNotDuplicateRowsAcrossBatches() throws {
+        let db = try makeDB()
+        let saved: [Int64] = [1, 900, 901, 2000]
+        for gid in saved {
+            try db.saveGalleryTags(GalleryTags(gid: gid, namespacedTags: ["language:chinese"]))
+        }
+        let rows = try db.galleryTags(gids: Array(1...2000) + saved)
+        #expect(rows.map(\.gid).sorted() == saved)
+    }
+
     @Test func saveKeepsCreateTime() throws {
         let db = try makeDB()
         try db.saveGalleryTags(GalleryTags(gid: 3, namespacedTags: ["language:chinese"]))

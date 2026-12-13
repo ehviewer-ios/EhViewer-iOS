@@ -18,6 +18,16 @@ final class FakeProvider: GalleryPageProvider, @unchecked Sendable {
     var keyMismatchOnce = false
     /// fetchPreviewPage 失败的剩余次数
     var previewFailures = 0
+    var missingTokens: Set<Int> = []
+    var viewerTokens: [Int: String] = [:]
+    private(set) var viewerCalls = 0
+
+    func fetchViewerTokens(gid: Int64, token: String) async throws -> [Int: String] {
+        lock.withLock {
+            viewerCalls += 1
+            return viewerTokens
+        }
+    }
     /// 图片页 HTML 请求依次抛出的错误（按页）
     var pageErrors: [Int: [Error]] = [:]
     /// showpage API 依次抛出的错误（按页）
@@ -64,7 +74,7 @@ final class FakeProvider: GalleryPageProvider, @unchecked Sendable {
         if fail { throw EhError.network("preview failed") }
         var set = PreviewSet(isLarge: true)
         let start = previewIndex * perPage
-        for i in start ..< min(start + perPage, pages) {
+        for i in start ..< min(start + perPage, pages) where !missingTokens.contains(i) {
             set.addLargeItem(position: i, imageUrl: "https://ehgt.org/t/\(i).jpg",
                              pageUrl: "https://e-hentai.org/s/\(Self.pToken(i))/\(gid)-\(i + 1)")
         }

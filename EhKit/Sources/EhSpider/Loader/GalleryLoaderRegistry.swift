@@ -65,9 +65,14 @@ public actor GalleryLoaderRegistry {
 
     /// 同 `obtain`，但在切换模式之前订阅事件
     public func obtainWithEvents(_ info: GalleryInfo, mode: LoaderMode) async -> (GalleryLoader, AsyncStream<LoaderEvent>) {
+        await obtainWithEvents(info, mode: mode, download: nil)
+    }
+
+    func obtainWithEvents(_ info: GalleryInfo, mode: LoaderMode,
+                          download: GalleryLoader.DownloadContext?) async -> (GalleryLoader, AsyncStream<LoaderEvent>) {
         let (loader, isNew) = obtainEntry(info, mode: mode)
         let stream = loader.events
-        await loader.retain(mode)
+        await loader.retain(mode, download: download)
         if isNew { await loader.start() }
         return (loader, stream)
     }

@@ -7,7 +7,7 @@ import EhSpider
 /// Nuke 数据加载器：所有缩略图/预览请求走 `EhHTTPClient`，从而支持域前置、自定义 hosts、Cookie 与 Referer。
 /// 对于已下载画廊的封面请求（携带 `thumbGalleryIDHeader` 或 `localThumbScheme`），
 /// 读写穿透画廊目录的 `.thumb`（对应 Android `ThumbDataContainer`），清缓存或离线时仍可展示。
-final class EhDataLoader: DataLoading, @unchecked Sendable {
+final class EhDataLoader: DataLoading {
     typealias ThumbResolver = @Sendable (Int64) -> URL?
 
     /// 内部请求头：标记该封面所属画廊 gid（仅本机读取，不会发往网络）
@@ -15,13 +15,12 @@ final class EhDataLoader: DataLoading, @unchecked Sendable {
     /// 无远端封面 URL 时（如离线恢复的画廊目录）直接按 gid 读取本地 `.thumb` 的合成 scheme
     static let localThumbScheme = "eh-local-thumb"
 
-    private let clientProvider: @Sendable () -> EhHTTPClient?
-    private let thumbResolverProvider: @Sendable () -> ThumbResolver?
+    private let client: EhHTTPClient
+    private let thumbResolver: ThumbResolver?
 
-    init(clientProvider: @escaping @Sendable () -> EhHTTPClient?,
-         thumbResolverProvider: @escaping @Sendable () -> ThumbResolver? = { nil }) {
-        self.clientProvider = clientProvider
-        self.thumbResolverProvider = thumbResolverProvider
+    init(client: EhHTTPClient, thumbResolver: ThumbResolver?) {
+        self.client = client
+        self.thumbResolver = thumbResolver
     }
 
     private final class TaskBox: Cancellable, @unchecked Sendable {
@@ -30,8 +29,8 @@ final class EhDataLoader: DataLoading, @unchecked Sendable {
     }
 
     func loadData(with request: URLRequest,
-                  didReceiveData: @escaping (Data, URLResponse) -> Void,
-                  completion: @escaping (Error?) -> Void) -> any Cancellable {
+                  didReceiveData: @escaping @Sendable (Data, URLResponse) -> Void,
+                  completion: @escaping @Sendable (Error?) -> Void) -> any Cancellable {
         let box = TaskBox()
         // 调试：启动参数 -EHDisableImages YES 时不加载任何图片（用于截图/自动化测试）
         if UserDefaults.standard.bool(forKey: "EHDisableImages") {
@@ -56,7 +55,7 @@ final class EhDataLoader: DataLoading, @unchecked Sendable {
         // 仅本地 .thumb（无远端 URL 的离线恢复画廊）
         if url.scheme == Self.localThumbScheme {
             guard let gid = url.host.flatMap(Int64.init),
-                  let resolver = thumbResolverProvider() else {
+                  let resolver = thumbResolver else {
                 completion(URLError(.fileDoesNotExist))
                 return box
             }
@@ -73,9 +72,8 @@ final class EhDataLoader: DataLoading, @unchecked Sendable {
             return box
         }
         let thumbGid = request.value(forHTTPHeaderField: Self.thumbGalleryIDHeader).flatMap(Int64.init)
-        let thumbResolver = thumbResolverProvider()
         let referer = request.value(forHTTPHeaderField: "Referer")
-        box.task = Task.detached(priority: .userInitiated) { [clientProvider] in
+        box.task = Task.detached(priority: .userInitiated) { [client, thumbResolver] in
             guard !Task.isCancelled else { return }
             let localThumbURL = thumbGid.flatMap { thumbResolver?($0) }
             // 优先命中画廊目录持久化的 .thumb（离线、清缓存或跨包迁移后均无需联网）
@@ -84,12 +82,8 @@ final class EhDataLoader: DataLoading, @unchecked Sendable {
                 completion(nil)
                 return
             }
-            guard let client = clientProvider() else {
-                completion(URLError(.notConnectedToInternet))
-                return
-            }
             do {
-                var req = client.makeRequest(url, referer: referer)
+                var req = client.makeImageRequest(url, referer: referer)
                 req.timeout = client.config.imageTimeout
                 req.followRedirects = true
                 let resp = try await client.execute(req, validate: false)
@@ -117,16 +111,8 @@ final class EhDataLoader: DataLoading, @unchecked Sendable {
 
 /// 全局图片管线
 enum AppImagePipeline {
-    nonisolated(unsafe) private static var client: EhHTTPClient?
-    nonisolated(unsafe) private static var downloadThumbResolver: EhDataLoader.ThumbResolver?
-
     static func configure(client: EhHTTPClient, downloadThumbResolver: EhDataLoader.ThumbResolver? = nil) {
-        Self.client = client
-        Self.downloadThumbResolver = downloadThumbResolver
-        let loader = EhDataLoader(
-            clientProvider: { AppImagePipeline.client },
-            thumbResolverProvider: { AppImagePipeline.downloadThumbResolver }
-        )
+        let loader = EhDataLoader(client: client, thumbResolver: downloadThumbResolver)
         var config = ImagePipeline.Configuration.withDataCache(name: "com.xjs.ehviewer.thumbs", sizeLimit: 300 * 1024 * 1024)
         config.dataLoader = loader
         config.isProgressiveDecodingEnabled = false
@@ -164,7 +150,7 @@ extension ImageRequest {
     /// 带 Referer 的图片请求；传入 `galleryID` 时允许对已下载画廊读写目录内 `.thumb`
     static func eh(_ urlString: String?, referer: String? = nil, galleryID: Int64? = nil,
                    processors: [any ImageProcessing] = []) -> ImageRequest? {
-        if let s = urlString, !s.isEmpty, let url = URL(string: s) {
+        if let s = urlString, !s.isEmpty, s != DownloadManager.localThumb, let url = URL(string: s) {
             var r = URLRequest(url: url)
             if let referer { r.setValue(referer, forHTTPHeaderField: "Referer") }
             if let galleryID, galleryID > 0, !url.isFileURL {

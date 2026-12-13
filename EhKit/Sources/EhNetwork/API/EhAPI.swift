@@ -435,11 +435,29 @@ public final class EhAPI: Sendable {
         return try await perform(req) { _, body in ArchiveParser.parse(body) }
     }
 
+    /// 同一张归档页同时含有直接下载与 H@H 表单。一次请求解析两组，避免重复拉取。
+    public func archiveOptions(url: String, gid: Int64, token: String) async throws -> (ArchiverData, ArchiveParser.Result) {
+        let site = environment.site
+        let req = try request(url, referer: EhURL.galleryDetail(site, gid: gid, token: token))
+        return try await perform(req) { response, body in
+            // 用最终页面地址补全相对路径，只向当前站点提交归档请求。
+            func action(_ value: String?) -> String? {
+                guard let value, !value.isEmpty,
+                      let url = URL(string: value, relativeTo: response.url)?.absoluteURL,
+                      url.scheme?.lowercased() == "https", url.host?.lowercased() == site.domain,
+                      url.user == nil, url.password == nil, url.port == nil || url.port == 443 else { return nil }
+                return url.absoluteString
+            }
+            var archiver = ArchiveParser.parseArchiver(body, site: site)
+            archiver.originalUrl = action(archiver.originalUrl)
+            archiver.resampleUrl = action(archiver.resampleUrl)
+            return (archiver, ArchiveParser.parse(body))
+        }
+    }
+
     /// 归档下载对话框（原图 / 重采样的花费与表单地址）。对应 `getArchiver`
     public func getArchiver(url: String, gid: Int64, token: String) async throws -> ArchiverData {
-        let env = environment
-        let req = try request(url, referer: EhURL.galleryDetail(env.site, gid: gid, token: token))
-        return try await perform(req) { _, body in ArchiveParser.parseArchiver(body, site: env.site) }
+        try await archiveOptions(url: url, gid: gid, token: token).0
     }
 
     /// 发送到 H@H 客户端下载。没有 H@H 客户端时抛 `EhError.noHAtH`。对应 `downloadArchive`

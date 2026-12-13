@@ -3,7 +3,7 @@ import ImageIO
 import UniformTypeIdentifiers
 
 /// 解码后的页图片
-final class ReaderDecodedImage {
+final class ReaderDecodedImage: Sendable {
     /// 降采样后的位图（静态图或动图第一帧）
     let image: UIImage
     /// 原图像素尺寸（已应用 EXIF 方向）
@@ -24,7 +24,7 @@ final class ReaderDecodedImage {
 /// 阅读器图片解码器：ImageIO 降采样，后台队列解码，带内存缓存。
 /// 对应 Android glgallery 中 `ImageWrapper` / `GalleryProvider` 的解码部分（Android 用 Image 原生解码 + 纹理分块）。
 @MainActor
-final class ReaderImageDecoder {
+final class ReaderImageDecoder: NSObject {
     /// 解码尺寸策略
     enum Policy: Hashable {
         /// 翻页模式：长边不超过 maxDimension 像素
@@ -71,22 +71,18 @@ final class ReaderImageDecoder {
         return q
     }()
     private var prefetchOps: [String: Operation] = [:]
-    private var memoryObserver: NSObjectProtocol?
 
-    init() {
+    override init() {
+        super.init()
         cache.storage.totalCostLimit = 160 * 1024 * 1024
         cache.storage.countLimit = 12
-        memoryObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.purge() }
-        }
+        NotificationCenter.default.addObserver(self, selector: #selector(memoryWarning(_:)),
+                                               name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
     }
 
-    deinit {
-        queue.cancelAllOperations()
-        if let memoryObserver { NotificationCenter.default.removeObserver(memoryObserver) }
-    }
+    @objc private func memoryWarning(_ notification: Notification) { purge() }
+
+    deinit { queue.cancelAllOperations() }
 
     /// 清空缓存（屏幕上的 cell 自己持有图片，不受影响）
     func purge() {
@@ -120,7 +116,7 @@ final class ReaderImageDecoder {
     /// 后台解码。返回的 Operation 可取消；被取消时不写入缓存也不回调
     @discardableResult
     func decode(_ url: URL, policy: Policy, priority: Operation.QueuePriority = .normal,
-                completion: @escaping @MainActor (ReaderDecodedImage?) -> Void) -> Operation {
+                completion: @escaping @MainActor @Sendable (ReaderDecodedImage?) -> Void) -> Operation {
         let key = Self.key(url, policy)
         let path = url.path
         let cache = self.cache
@@ -150,13 +146,10 @@ final class ReaderImageDecoder {
     func prefetch(_ url: URL, policy: Policy) {
         let key = Self.key(url, policy)
         guard cache.get(key) == nil, prefetchOps[key] == nil else { return }
-        var token: Operation?
-        let op = decode(url, policy: policy, priority: .low) { [weak self] _ in
-            guard let self, let token, self.prefetchOps[key] === token else { return }
-            self.prefetchOps.removeValue(forKey: key)
+        // decode 在主线程回调前再次检查取消，避免用闭包捕获并持有操作本身。
+        prefetchOps[key] = decode(url, policy: policy, priority: .low) { [weak self] _ in
+            self?.prefetchOps.removeValue(forKey: key)
         }
-        token = op
-        prefetchOps[key] = op
     }
 
     /// 取消对应条目的预解码
@@ -296,8 +289,8 @@ final class ReaderImageSlot {
 
     /// 加载图片。同一 URL 已加载 / 加载中时不重复请求
     func load(_ url: URL, policy: ReaderImageDecoder.Policy, decoder: ReaderImageDecoder,
-              onImage: @escaping @MainActor (ReaderDecodedImage) -> Void,
-              onFailure: @escaping @MainActor () -> Void) {
+              onImage: @escaping @MainActor @Sendable (ReaderDecodedImage) -> Void,
+              onFailure: @escaping @MainActor @Sendable () -> Void) {
         if self.url == url, decoded != nil || operation != nil { return }
         cancel()
         self.url = url
