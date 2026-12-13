@@ -33,7 +33,7 @@ struct GalleryGridCell<Accessory: View>: View {
         VStack(alignment: .leading, spacing: 4) {
             Color.clear
                 .aspectRatio(GalleryCellStyle.coverAspect, contentMode: .fit)
-                .overlay { ThumbnailImage(url: resolved.thumb, referer: model.site.referer) }
+                .overlay { ThumbnailImage(url: resolved.thumb, referer: model.site.referer, galleryID: resolved.gid) }
                 .overlay(alignment: .top) {
                     HStack(alignment: .top, spacing: 4) {
                         CategoryBadge(category: resolved.category, compact: true)

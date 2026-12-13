@@ -41,6 +41,8 @@ final class AppModel {
     /// 数据库或设置启动失败时的致命错误
     private(set) var startupError: String?
     private(set) var isMigratingDownloads = false
+    /// 供后台封面读写穿透读取的线程安全迁移标记（迁移期间暂停解析本地 `.thumb`）
+    @ObservationIgnored private let migratingDownloadsFlag = LockedBool()
     /// 当前要展示的阅读器
     var readerRequest: ReaderRequest?
     /// 锁屏状态下收到的外部链接，解锁后处理
@@ -98,7 +100,6 @@ final class AppModel {
         cookieStore = EhCookieStore(persistence: JSONFileCookiePersistence(fileURL: cookieFile))
 
         http = EhHTTPClient(config: Self.networkConfig(from: settings), cookieStore: cookieStore)
-        AppImagePipeline.configure(client: http)
 
         let settingsRef = settings
         let cookieRef = cookieStore
@@ -106,6 +107,13 @@ final class AppModel {
         let dbRef = db
         let dirsRef = dirs
         let toastRef = toast
+        let migratingRef = migratingDownloadsFlag
+        AppImagePipeline.configure(client: http) { gid in
+            guard !migratingRef.value else { return nil }
+            let root = settingsRef.hideDownloadFiles ? dirsRef.privateDownloadDirURL : dirsRef.publicDownloadDirURL
+            let location = DownloadLocation(root: root, database: dbRef, preferJapaneseTitle: settingsRef.showJpnTitle)
+            return DownloadThumbStore.resolveThumbURL(gid: gid, location: location, database: dbRef)
+        }
         let hooks = EhAPIHooks(
             galleryFilter: filterRef,
             isLocalFavorite: { gid in (try? dbRef.containLocalFavorites(gid: gid)) ?? false },
@@ -166,6 +174,7 @@ final class AppModel {
         }
 
         Task {
+            self.syncMissingDownloadThumbnailsFromCacheInBackground()
             _ = await self.loadTagTranslation()
             self.syncMissingSidecarMetadataInBackground()
         }
@@ -227,7 +236,11 @@ final class AppModel {
         guard startupError == nil else { throw DownloadStorageMigrator.MigrationError.unavailable }
         guard !isMigratingDownloads else { throw DownloadStorageMigrator.MigrationError.busy }
         isMigratingDownloads = true
-        defer { isMigratingDownloads = false }
+        migratingDownloadsFlag.value = true
+        defer {
+            isMigratingDownloads = false
+            migratingDownloadsFlag.value = false
+        }
         let archiveBusy = await archiver.hasRunningTasks
         guard !archiveBusy, !downloads.hasActiveDownloads, !downloads.isImporting else {
             throw DownloadStorageMigrator.MigrationError.busy
@@ -275,6 +288,64 @@ final class AppModel {
                     preferJapanese: preferJpn,
                     translation: translation
                 )
+            }
+        }
+    }
+
+    /// 启动后静默把已在 Nuke 磁盘缓存中的已下载画廊封面落盘为目录 `.thumb`（纯本地，不发起网络请求）
+    func syncMissingDownloadThumbnailsFromCacheInBackground() {
+        guard !isMigratingDownloads else { return }
+        let items: [(String, URL)] = downloads.allInfoList.compactMap { info in
+            guard !DownloadManager.isLocalArchive(info),
+                  info.thumb != DownloadManager.localThumb,
+                  let thumb = info.thumb, !thumb.isEmpty,
+                  let url = URL(string: thumb), !url.isFileURL,
+                  let dir = downloads.downloadDirectory(for: info.gid) else { return nil }
+            return (thumb, dir)
+        }
+        guard !items.isEmpty else { return }
+        let migratingRef = migratingDownloadsFlag
+        Task.detached(priority: .background) {
+            for (thumb, dir) in items {
+                guard !migratingRef.value else { return }
+                guard !DownloadThumbStore.hasValidThumb(in: dir) else { continue }
+                if let cached = AppImagePipeline.cachedImageData(for: thumb) {
+                    DownloadThumbStore.writeIfValid(cached, to: DownloadThumbStore.thumbURL(in: dir))
+                }
+            }
+        }
+    }
+
+    /// 在后台为指定已下载画廊落盘封面 `.thumb`（优先取 Nuke 磁盘缓存，缺失时按需拉取远端封面 URL，绝不用正文首图兜底）
+    func syncDownloadThumbnails(for gids: [Int64], fetchIfUncached: Bool = true) {
+        guard !gids.isEmpty, !isMigratingDownloads else { return }
+        let items: [(String, URL)] = gids.compactMap { gid in
+            guard let info = downloads.downloadInfo(gid),
+                  !DownloadManager.isLocalArchive(info),
+                  info.thumb != DownloadManager.localThumb,
+                  let thumb = info.thumb, !thumb.isEmpty,
+                  let url = URL(string: thumb), !url.isFileURL,
+                  let dir = downloads.downloadDirectory(for: gid) else { return nil }
+            return (thumb, dir)
+        }
+        guard !items.isEmpty else { return }
+        let http = http
+        let referer = settings.gallerySite.referer
+        let migratingRef = migratingDownloadsFlag
+        Task.detached(priority: .utility) {
+            for (thumb, dir) in items {
+                guard !migratingRef.value else { return }
+                guard !DownloadThumbStore.hasValidThumb(in: dir) else { continue }
+                let target = DownloadThumbStore.thumbURL(in: dir)
+                if let cached = AppImagePipeline.cachedImageData(for: thumb),
+                   DownloadThumbStore.writeIfValid(cached, to: target) {
+                    continue
+                }
+                guard fetchIfUncached, !UserDefaults.standard.bool(forKey: "EHDisableImages") else { continue }
+                if let data = try? await http.fetchData(thumb, referer: referer) {
+                    guard !migratingRef.value else { return }
+                    DownloadThumbStore.writeIfValid(data, to: target)
+                }
             }
         }
     }
@@ -353,9 +424,11 @@ final class AppModel {
         onProgress(0, total)
 
         let db = database
+        let http = http
         let currentSite = settings.gallerySite
         let preferJpn = settings.showJpnTitle
         let translation = tagTranslation
+        let migratingRef = migratingDownloadsFlag
 
         return await Task.detached(priority: .userInitiated) {
             let tagRows = (try? db.galleryTags(gids: targets.map(\.0.gid))) ?? []
@@ -376,6 +449,21 @@ final class AppModel {
                     written += 1
                 } catch {
                     failed += 1
+                }
+                // 顺手补齐缺失的封面 .thumb（优先取缓存，其次联网拉取远端封面 URL，不消耗图片配额）
+                if !migratingRef.value,
+                   info.thumb != DownloadManager.localThumb,
+                   let thumb = info.thumb, !thumb.isEmpty,
+                   let thumbRemote = URL(string: thumb), !thumbRemote.isFileURL,
+                   !DownloadThumbStore.hasValidThumb(in: dir) {
+                    let target = DownloadThumbStore.thumbURL(in: dir)
+                    if let cached = AppImagePipeline.cachedImageData(for: thumb) {
+                        DownloadThumbStore.writeIfValid(cached, to: target)
+                    } else if !UserDefaults.standard.bool(forKey: "EHDisableImages"),
+                              let data = try? await http.fetchData(thumb, referer: currentSite.referer),
+                              !migratingRef.value {
+                        DownloadThumbStore.writeIfValid(data, to: target)
+                    }
                 }
                 let done = idx + 1
                 await MainActor.run { onProgress(done, total) }
@@ -594,5 +682,16 @@ extension AppModel {
     func showDownloads() {
         readerRequest = nil
         router.requestedTab = .downloads
+    }
+}
+
+/// 线程安全布尔标记（供后台图片加载器查询下载目录是否正在迁移）
+private final class LockedBool: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value = false
+
+    var value: Bool {
+        get { lock.withLock { _value } }
+        set { lock.withLock { _value = newValue } }
     }
 }

@@ -6,8 +6,8 @@ options:
   createIntermediateGroups: true
   xcodeVersion: "26.0"
 
-# Team ID 与 Bundle ID 在 xcconfig 中设置（Config/Project.xcconfig，本机值见 Config/Signing.xcconfig），
-# 这里不要再写 DEVELOPMENT_TEAM / PRODUCT_BUNDLE_IDENTIFIER：工程中的设置优先于 xcconfig
+# Team ID、Bundle ID 与签名方式在 xcconfig 中设置（Config/Project.xcconfig，本机值见 Config/Signing.xcconfig），
+# 这里不要再写 DEVELOPMENT_TEAM / PRODUCT_BUNDLE_IDENTIFIER / CODE_SIGN_STYLE：工程中的设置优先于 xcconfig
 configFiles:
   Debug: Config/Project.xcconfig
   Release: Config/Project.xcconfig
@@ -15,9 +15,8 @@ configFiles:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.2.3"
-    CURRENT_PROJECT_VERSION: "5"
-    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "0.2.4"
+    CURRENT_PROJECT_VERSION: "6"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS: YES
 
@@ -87,3 +86,4 @@ targets:
         ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: YES
         INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
         GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_IDENTITY: $(EH_CODE_SIGN_IDENTITY)

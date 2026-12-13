@@ -90,6 +90,7 @@ enum DetailLinkRouter {
 struct DetailCoverViewer: View {
     let url: String?
     let referer: String
+    var galleryID: Int64? = nil
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var image: UIImage?
@@ -197,7 +198,7 @@ struct DetailCoverViewer: View {
             Text("没有相册写入权限。请在“设置”中允许 EhViewer 添加照片。")
         }
         .task(id: loadAttempt) {
-            guard let request = ImageRequest.eh(url, referer: referer) else {
+            guard let request = ImageRequest.eh(url, referer: referer, galleryID: galleryID) else {
                 failed = true
                 return
             }

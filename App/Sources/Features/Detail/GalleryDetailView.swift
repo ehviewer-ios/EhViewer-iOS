@@ -78,7 +78,7 @@ struct GalleryDetailView: View {
             Text(signInPrompt ?? "")
         }
         .fullScreenCover(isPresented: $showCover) {
-            DetailCoverViewer(url: vm.info?.thumb, referer: model.site.referer)
+            DetailCoverViewer(url: vm.info?.thumb, referer: model.site.referer, galleryID: vm.info?.gid)
                 .presentationBackground(.clear)
         }
         .alert(

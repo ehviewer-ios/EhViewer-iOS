@@ -262,6 +262,8 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
                 batchSucceededGalleryGids.remove(info.gid)
                 batchFailedGalleryGids.insert(info.gid)
             }
+            // 下载完成或部分完成后即持久化画廊封面 .thumb（优先命中本地缓存，不额外耗流）
+            model.syncDownloadThumbnails(for: [info.gid])
 
             if isActive {
                 // 前台已有 Toast 与列表反馈：移除可能残留的旧后台失败/完成通知
@@ -341,6 +343,7 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
             removeNotifications(ids: [galleryNotifID])
             guard let model else { return }
             model.syncSidecarMetadata(for: [gid])
+            model.syncDownloadThumbnails(for: [gid])
             model.downloadTags.refresh(model)
             let name = BackgroundDownloads.archiveTitle(for: gid, model: model)
             if isActive {

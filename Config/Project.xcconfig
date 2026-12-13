@@ -3,8 +3,10 @@
 // 签名安装用的 Team ID 与 Bundle ID 写在 Config/Signing.xcconfig 中：该文件不纳入版本控制，
 // 用 scripts/setup-signing.sh 生成，或复制 Signing.example.xcconfig 后修改（见 README）。
 
-// 默认值：模拟器与未签名构建用
+// 默认值：模拟器与未签名构建用（真机默认自动签名；手动签名可在 Signing.xcconfig 中覆盖）
 PRODUCT_BUNDLE_IDENTIFIER = com.example.ehviewer
 DEVELOPMENT_TEAM =
+CODE_SIGN_STYLE = Automatic
+EH_CODE_SIGN_IDENTITY = Apple Development
 
 #include? "Signing.xcconfig"

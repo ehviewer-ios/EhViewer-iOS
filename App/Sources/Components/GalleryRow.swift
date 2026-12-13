@@ -113,7 +113,7 @@ struct GalleryRow<Accessory: View>: View {
     var body: some View {
         let resolved = model.resolved(info)
         HStack(alignment: .top, spacing: 12) {
-            ThumbnailImage(url: resolved.thumb, referer: model.site.referer)
+            ThumbnailImage(url: resolved.thumb, referer: model.site.referer, galleryID: resolved.gid)
                 .frame(width: thumbWidth, height: thumbWidth / GalleryCellStyle.coverAspect)
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
 

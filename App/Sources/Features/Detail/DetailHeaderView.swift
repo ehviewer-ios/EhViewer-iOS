@@ -21,7 +21,7 @@ struct DetailHeaderView: View {
     var body: some View {
         HStack(alignment: .top, spacing: 14) {
             Button(action: onCoverTap) {
-                ThumbnailImage(url: info.thumb, referer: model.site.referer)
+                ThumbnailImage(url: info.thumb, referer: model.site.referer, galleryID: info.gid)
                     .aspectRatio(coverAspect, contentMode: .fit)
                     .frame(width: 124)
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))

@@ -7,10 +7,12 @@ import EhCore
 struct ThumbnailImage: View {
     let url: String?
     var referer: String?
+    /// 所属画廊 gid；传入时对已下载画廊读写目录内 `.thumb`
+    var galleryID: Int64? = nil
     var contentMode: ContentMode = .fill
 
     var body: some View {
-        LazyImage(request: ImageRequest.eh(url, referer: referer)) { state in
+        LazyImage(request: ImageRequest.eh(url, referer: referer, galleryID: galleryID)) { state in
             if let image = state.image {
                 image.resizable().aspectRatio(contentMode: contentMode)
             } else if state.error != nil {

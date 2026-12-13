@@ -25,7 +25,7 @@ xcodebuild -project EhViewer.xcodeproj -scheme EhViewer -configuration "$CONFIG"
   -destination "id=$UDID" -derivedDataPath build/DeviceData \
   ${XCODEBUILD_JOBS:+-jobs "$XCODEBUILD_JOBS"} \
   ${PROVISION_UPDATES:+-allowProvisioningUpdates -allowProvisioningDeviceRegistration} \
-  ${TEAM:+DEVELOPMENT_TEAM=$TEAM} CODE_SIGN_STYLE=Automatic \
+  ${TEAM:+DEVELOPMENT_TEAM=$TEAM} \
   -skipPackagePluginValidation build -quiet 2>&1 | awk 'NF' | tail -25
 APP="build/DeviceData/Build/Products/${CONFIG}-iphoneos/EhViewer.app"
 xcrun devicectl device install app --device "$UDID" "$APP" 2>&1 | tail -5

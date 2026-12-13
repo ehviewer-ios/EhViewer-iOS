@@ -180,7 +180,7 @@ struct GalleryContextPreview: View {
     var body: some View {
         let resolved = model.resolved(info)
         VStack(alignment: .leading, spacing: 8) {
-            ThumbnailImage(url: resolved.thumb, referer: model.site.referer, contentMode: .fit)
+            ThumbnailImage(url: resolved.thumb, referer: model.site.referer, galleryID: resolved.gid, contentMode: .fit)
                 .frame(width: 280, height: 280 / GalleryCellStyle.coverAspect)
             VStack(alignment: .leading, spacing: 4) {
                 Text(model.title(of: resolved)).font(.headline).lineLimit(3)

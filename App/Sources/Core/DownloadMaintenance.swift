@@ -73,6 +73,7 @@ extension AppModel {
         let filled = placeholders.isEmpty ? [] : await api.fillGalleryListByApiBestEffort(placeholders, referer: site.referer)
         let byGid = Dictionary(filled.map { ($0.gid, $0) }, uniquingKeysWith: { a, _ in a })
         var count = repaired
+        var restoredGids: [Int64] = []
         for c in candidates {
             var info: GalleryInfo
             if let sidecar = c.sidecar, sidecar.gid == c.gid, sidecar.token == c.token {
@@ -112,9 +113,13 @@ extension AppModel {
             if !localTags.isEmpty {
                 try? database.saveGalleryTags(GalleryTags(gid: c.gid, namespacedTags: localTags))
             }
+            restoredGids.append(c.gid)
             count += 1
         }
         downloadTags.refresh(self)
+        if !restoredGids.isEmpty {
+            syncDownloadThumbnails(for: restoredGids)
+        }
         return count
     }
 

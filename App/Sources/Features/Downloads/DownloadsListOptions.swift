@@ -155,7 +155,8 @@ enum DownloadDisplay {
     /// 是否是本地导入（压缩包 / 相册）
     static func isLocal(_ info: DownloadInfo) -> Bool { info.archiveUri != nil }
 
-    /// 用于 GalleryRow / GalleryGridCell 显示的 GalleryInfo：本地相册封面改为下载目录中的 `.thumb`，页数用总页数
+    /// 用于 GalleryRow / GalleryGridCell 显示的 GalleryInfo：本地相册封面直接指向下载目录中的 `.thumb`；
+    /// 普通下载由 `EhDataLoader` 按 `galleryID` 读写穿透目录 `.thumb`，页数取总页数
     static func galleryInfo(for info: DownloadInfo, model: AppModel) -> GalleryInfo {
         var gi = info.galleryInfo
         if info.thumb == DownloadManager.localThumb {
