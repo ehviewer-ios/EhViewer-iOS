@@ -602,15 +602,20 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
         completionHandler(isSilentUpdate ? [.list] : [])
     }
 
-    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
-        let request = response.notification.request
-        guard let model, Self.opensDownloads(request, action: response.actionIdentifier) else { return }
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        // 在回调中读取通知，避免把非 Sendable 的系统对象传给主线程。
+        guard Self.opensDownloads(response.notification.request, action: response.actionIdentifier) else { return }
+        await handleDownloadNotificationTap()
+    }
+
+    private func handleDownloadNotificationTap() {
+        guard let model else { return }
         DownloadLog.write("点开下载通知")
         model.router.pendingDownloadNotification = true
         scheduleReconcile(force: true)
     }
 
-    static func opensDownloads(_ request: UNNotificationRequest, action: String) -> Bool {
+    nonisolated static func opensDownloads(_ request: UNNotificationRequest, action: String) -> Bool {
         guard action == UNNotificationDefaultActionIdentifier else { return false }
         let content = request.content
         if let route = content.userInfo[routeKey] as? String { return route == downloadsRoute }
