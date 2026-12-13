@@ -24,6 +24,8 @@ final class FakeProvider: GalleryPageProvider, @unchecked Sendable {
     var apiErrors: [Int: [Error]] = [:]
     /// 下载前等待的闸门（用于取消测试）
     var gate: AsyncGate?
+    /// 可注入分段接收、无数据等待与取消，所有请求都保留在本地。
+    var imageHook: (@Sendable (Int, URL, EhDownloadProgress?) async throws -> Void)?
 
     // 统计
     private(set) var previewCalls: [Int] = []
@@ -128,6 +130,7 @@ final class FakeProvider: GalleryPageProvider, @unchecked Sendable {
         }
         defer { lock.withLock { concurrent -= 1 } }
         if let gate { await gate.wait() }
+        try await imageHook?(index, fileURL, progress)
         if delay > .zero { try await Task.sleep(for: delay) }
         try Task.checkCancellation()
         if shouldFail { throw EhError.network("socket") }

@@ -63,6 +63,12 @@ public final class DownloadManager {
     @ObservationIgnored private var registryChain: Task<Void, Never>?
     @ObservationIgnored private var speedTask: Task<Void, Never>?
     @ObservationIgnored private let speed = SpeedReminder()
+    /// 同一轮排队中，单个画廊至多因最后一页无数据而让位一次。
+    @ObservationIgnored private var yieldedGids = Set<Int64>()
+
+    /// 已接收但尚未校验入库的图片按各自的字节比例折算成页数。
+    public var partialPageProgress: Double { speed.partialPageProgress }
+    public var receivedBytes: Int64 { speed.receivedBytes }
     @ObservationIgnored private let broadcaster = EventBroadcaster<DownloadEvent>()
 
     /// - Parameters:
@@ -247,8 +253,17 @@ public final class DownloadManager {
         registryChain = Task { _ = await obtainTask.value }
         currentObtain = obtainTask
         eventTask = Task { [weak self] in
-            let (_, events) = await obtainTask.value
+            let (loader, events) = await obtainTask.value
             guard let self, self.currentGeneration == generation, !Task.isCancelled else { return }
+            await loader.onLastPageStalled { [weak self] in
+                guard let self, self.currentGeneration == generation, !self.waitList.isEmpty,
+                      !self.isSuspended, self.yieldedGids.insert(gid).inserted else { return false }
+                self.stopCurrentDownloadInternal(newState: DownloadInfo.stateWait)
+                self.waitList.append(gid)
+                if self.isInBackground { self.saveBackgroundQueue() }
+                self.ensureDownload()
+                return true
+            }
             for await event in events {
                 guard self.currentGeneration == generation else { break }
                 self.handle(event, gid: gid)
@@ -320,6 +335,7 @@ public final class DownloadManager {
     /// 对应 NotifyTask TYPE_ON_FINISH
     private func finishCurrent(_ gid: Int64, progress: LoaderProgress) {
         guard currentGid == gid else { return }
+        yieldedGids.remove(gid)
         speed.onFinish()
         releaseCurrentLoader()
         currentGid = nil
@@ -333,6 +349,7 @@ public final class DownloadManager {
         }
         if let info = infos[gid] { broadcaster.yield(.finished(info)) }
         ensureDownload()
+        if isInBackground && isIdle { clearBackgroundQueue() }
     }
 
     // MARK: - 开始
@@ -485,6 +502,7 @@ public final class DownloadManager {
         if currentGid == gid { return stopCurrentDownloadInternal() }
         if let i = waitList.firstIndex(of: gid) {
             waitList.remove(at: i)
+            yieldedGids.remove(gid)
             update(gid, persist: true) { $0.state = DownloadInfo.stateNone }
             return infos[gid]
         }
@@ -499,6 +517,7 @@ public final class DownloadManager {
         currentGid = nil
         stopSpeedReminder()
         guard let gid else { return nil }
+        if newState != DownloadInfo.stateWait { yieldedGids.remove(gid) }
         update(gid, persist: true) { $0.state = newState }
         if let info = infos[gid] { broadcaster.yield(.cancelled(info)) }
         return infos[gid]
@@ -517,6 +536,7 @@ public final class DownloadManager {
         if let c = currentGid, set.contains(c) { stopCurrentDownloadInternal() }
         let stopped = waitList.filter { set.contains($0) }
         waitList.removeAll { set.contains($0) }
+        yieldedGids.subtract(stopped)
         for gid in stopped { update(gid, persist: true) { $0.state = DownloadInfo.stateNone } }
         ensureDownload()
     }
@@ -525,7 +545,9 @@ public final class DownloadManager {
     public func stopAllDownload() {
         for gid in waitList { update(gid, persist: true) { $0.state = DownloadInfo.stateNone } }
         waitList.removeAll()
+        yieldedGids.removeAll()
         stopCurrentDownloadInternal()
+        clearBackgroundQueue()
         isSuspended = false
     }
 
@@ -551,6 +573,7 @@ public final class DownloadManager {
     }
 
     private func removeEntry(_ info: DownloadInfo, deleteFiles: Bool) {
+        yieldedGids.remove(info.gid)
         try? database.removeDownloadInfo(gid: info.gid)
         infos.removeValue(forKey: info.gid)
         order.removeAll { $0 == info.gid }
@@ -695,6 +718,7 @@ public final class DownloadManager {
     public func enterBackground() -> Bool {
         isInBackground = true
         if let gid = currentGid { persist(gid) }
+        saveBackgroundQueue()
         return hasActiveDownloads
     }
 
@@ -704,24 +728,40 @@ public final class DownloadManager {
 
     /// 后台时间即将耗尽时调用：暂停当前下载并放回队首（状态保持 WAIT），回到前台后自动继续
     public func backgroundTimeWillExpire() {
-        guard let gid = currentGid else {
-            if !waitList.isEmpty { isSuspended = true }
-            return
-        }
+        guard hasActiveDownloads else { return }
         isSuspended = true
-        stopCurrentDownloadInternal(newState: DownloadInfo.stateWait)
-        waitList.insert(gid, at: 0)
-        if let url = suspendedQueueURL, let data = try? JSONEncoder().encode(waitList) {
+        if let gid = currentGid {
+            stopCurrentDownloadInternal(newState: DownloadInfo.stateWait)
+            waitList.insert(gid, at: 0)
+        }
+        saveBackgroundQueue()
+    }
+
+    /// 提前保存队首与顺序，即使系统没有给到期回调，重启也能按原顺序补下。
+    private func saveBackgroundQueue() {
+        let queue = [currentGid].compactMap { $0 } + waitList
+        if queue.isEmpty {
+            clearBackgroundQueue()
+        } else if let url = suspendedQueueURL, let data = try? JSONEncoder().encode(queue) {
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? data.write(to: url, options: .atomic)
         }
     }
 
+    private func clearBackgroundQueue() {
+        if let url = suspendedQueueURL { try? FileManager.default.removeItem(at: url) }
+    }
+
     /// 回到前台时调用：恢复因后台暂停的下载
     public func enterForeground() {
         isInBackground = false
+        clearBackgroundQueue()
+        resumeSuspendedQueue()
+    }
+
+    /// 系统批准后台续跑时仅恢复已暂停的队列，保持后台标记，并保留上次保存的顺序。
+    public func resumeSuspendedQueue() {
         if isSuspended {
-            if let url = suspendedQueueURL { try? FileManager.default.removeItem(at: url) }
             isSuspended = false
             ensureDownload()
         }
@@ -731,11 +771,21 @@ public final class DownloadManager {
 /// 速度与剩余时间估算。对应 `DownloadManager.SpeedReminder`
 final class SpeedReminder {
     private var bytesRead: Int64 = 0
+    private(set) var receivedBytes: Int64 = 0
+
+    /// 各个并发页分别计算，不把未知大小、重传字节或计时器滴答算成新的完成页。
+    var partialPageProgress: Double {
+        receivedSize.reduce(0) { sum, entry in
+            guard let length = contentLength[entry.key], length > 0 else { return sum }
+            return sum + min(Double(entry.value) / Double(length), 0.9999)
+        }
+    }
     private var oldSpeed: Int64 = -1
     private var contentLength: [Int: Int64] = [:]
     private var receivedSize: [Int: Int64] = [:]
 
     func reset() {
+        receivedBytes = 0
         bytesRead = 0
         oldSpeed = -1
         contentLength.removeAll()
@@ -743,8 +793,11 @@ final class SpeedReminder {
     }
 
     func onDownload(index: Int, contentLength length: Int64, receivedSize received: Int64) {
+        guard received > 0 else { onDone(index: index); return }
         let last = receivedSize[index] ?? 0
-        bytesRead += received >= last ? received - last : received
+        let delta = received >= last ? received - last : received
+        bytesRead += delta
+        receivedBytes += delta
         contentLength[index] = length
         receivedSize[index] = received
     }

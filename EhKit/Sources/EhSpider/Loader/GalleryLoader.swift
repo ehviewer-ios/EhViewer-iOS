@@ -12,6 +12,9 @@ public struct LoaderSettings: Sendable, Hashable {
     public var downloadDelay: Int
     /// 图片下载超时（秒，`getDownloadTimeout`；0 表示使用默认图片超时）
     public var downloadTimeout: Int
+    /// 默认无数据超时仅用于下载模式。手动指定超时时沿用该值。
+    var idleTimeout: Duration = .seconds(12)
+    var downloadIdleLimit: Duration { downloadTimeout > 0 ? .seconds(downloadTimeout) : idleTimeout }
     /// 下载原图（`getDownloadOriginImage`）
     public var downloadOriginImage: Bool
     /// 阅读时同步写入下载目录（`getSyncDownloadWhileReading`）
@@ -165,6 +168,23 @@ public actor GalleryLoader: ReaderPageSource {
     private var consecutiveThrottles = 0
     /// 失败但可以在补下轮次中重试的页
     private var retryablePages: Set<Int> = []
+    /// 暂时让出 worker 时保留换节点参数和剩余尝试次数，不能把重排当成一次新下载。
+    private struct DeferredPage {
+        let attempt: Int
+        let skipKey: String?
+        let usedKeys: [String]
+        let pageURL: String?
+        let forceHTML: Bool
+        let exhausted: Bool
+    }
+    private var deferredPages: [Int: DeferredPage] = [:]
+    private var deferredOrder: [Int] = []
+    private var yieldToNextGallery: (@MainActor @Sendable () -> Bool)?
+
+    func onLastPageStalled(_ action: @escaping @MainActor @Sendable () -> Bool) {
+        yieldToNextGallery = action
+    }
+
     private var retryRound = 0
     private var downloadEpoch: UInt64 = 0
     private var retrySleepTask: Task<Void, Never>?
@@ -327,6 +347,9 @@ public actor GalleryLoader: ReaderPageSource {
             }
         } else {
             downloadPage = -1
+            deferredPages.removeAll()
+            deferredOrder.removeAll()
+            yieldToNextGallery = nil
             downloadEpoch &+= 1
             retrySleepTask?.cancel()
             retrySleepTask = nil
@@ -490,7 +513,7 @@ public actor GalleryLoader: ReaderPageSource {
         }
         if mode == .download, let states = pageStates, finishedPages < states.count {
             let failed = states.indices.filter { states[$0] == .failed }
-            let detail = failed.prefix(20).map { "\($0 + 1)（\(pageErrors[$0] ?? SpiderMessages.unknown)）" }
+            let detail = failed.prefix(20).map { String($0 + 1) }
             log("下载结束：\(finishedPages)/\(states.count)，失败 \(failed.count) 页：\(detail.joined(separator: "，"))")
         }
         broadcaster.yield(.finished(progress: progress, downloadMode: mode == .download))
@@ -623,7 +646,7 @@ public actor GalleryLoader: ReaderPageSource {
             return current.pTokenMap[index]
         } catch {
             if Self.classify(error) == .throttled { noteThrottled("预览页", error) }
-            log("获取第 \(index + 1) 页的 pToken 失败：\(SpiderMessages.readable(error))")
+            log("获取第 \(index + 1) 页的 pToken 失败：\(PageTransfer.reason(error))")
             return nil
         }
     }
@@ -657,16 +680,22 @@ public actor GalleryLoader: ReaderPageSource {
         } else if downloadPage >= 0, downloadPage < size {
             index = downloadPage
             downloadPage += 1
+        } else if !deferredPages.isEmpty {
+            // 正常页全部分配后再处理慢页，重试仍占用原有的并发名额。
+            if deferredOrder.isEmpty { deferredOrder = deferredPages.keys.sorted(by: >) }
+            index = deferredOrder.removeLast()
+            if deferredPages[index] == nil { return true }
         } else {
             return await scheduleRetryRound()
         }
         guard index >= 0, index < size else { return true }
 
+        let retry = deferredPages.removeValue(forKey: index)
         let state = states[index]
         if state == .downloading || (!force && state.isDone) { return true }
         updatePageState(index, .downloading)
 
-        if !force, den.contains(index) {
+        if !force, retry == nil, den.contains(index) {
             updatePageState(index, .finished)
             return true
         }
@@ -691,7 +720,7 @@ public actor GalleryLoader: ReaderPageSource {
             retryablePages.insert(index)
             return true
         }
-        return await downloadImage(index: index, pToken: pToken, previousPToken: previousPToken)
+        return await downloadImage(index: index, pToken: pToken, previousPToken: previousPToken, retry: retry, force: force)
     }
 
     private nonisolated func pageURL(index: Int, pToken: String, oldPageURL: String?, skipHathKey: String?) -> String {
@@ -787,7 +816,7 @@ public actor GalleryLoader: ReaderPageSource {
         consecutiveThrottles += 1
         let delay = env.settings.throttleDelay * (1 << min(consecutiveThrottles - 1, 2))
         cooldownUntil = now + delay
-        log("\(what)被限流（\(SpiderMessages.readable(error))），暂停 \(Self.seconds(delay)) 秒")
+        log("\(what)被限流（\(PageTransfer.reason(error))），暂停 \(Self.seconds(delay)) 秒")
     }
 
     /// 下载模式下所有页都处理过后，可重试的失败页等待一会儿再补下（`retryRoundDelays`，默认两轮）。
@@ -822,26 +851,54 @@ public actor GalleryLoader: ReaderPageSource {
     }
 
     private nonisolated func log(_ message: String) {
-        env.diagnostics?("[\(galleryInfo.gid)] \(message)")
+        env.diagnostics?(message)
+    }
+
+    /// 下载时每个请求单独计时，避免一个连接在内部重试多个地址时长期占住 worker。
+    private func pageRequest<T: Sendable>(_ stage: String, page: Int, attempt: Int,
+                                          _ operation: @escaping @Sendable (PageTransfer) async throws -> T) async throws -> T {
+        let downloading = mode == .download
+        let transfer = PageTransfer(timeout: downloading ? env.settings.downloadIdleLimit : nil)
+        let label = "第 \(page + 1) 页 \(stage) \(attempt + 1)/\(Self.maxAttempts)"
+        do {
+            let value = try await transfer.run { try await operation(transfer) }
+            if downloading && (stage == "图片" || attempt > 0) {
+                log("\(label) 收到响应，\(transfer.summary)")
+            }
+            return value
+        } catch {
+            if downloading {
+                let reason = Task.isCancelled ? "任务取消" : (error is Image509 ? "509" : PageTransfer.reason(error))
+                log("\(label) \(reason)，\(transfer.summary)")
+            }
+            throw error
+        }
     }
 
     /// 对应 `SpiderWorker.downloadImage`。返回 false 表示被中断（worker 退出）。
     ///
     /// 与 Android 不同：图片页 / API 请求遇到临时错误时不立即放弃，等待后重试（共 `maxAttempts` 次）；
     /// 被限流时所有 worker 一起暂停（`throttleDelay`）；传输层的取消（loader 未被停止）按临时错误处理。
-    private func downloadImage(index: Int, pToken: String, previousPToken: String?) async -> Bool {
-        var skipHathKey: String?
-        var skipHathKeys: [String] = []
+    private func downloadImage(index: Int, pToken: String, previousPToken: String?,
+                               retry: DeferredPage?, force: Bool) async -> Bool {
+        var skipHathKey = retry?.skipKey
+        var skipHathKeys = retry?.usedKeys ?? []
         var originImageUrl: String?
-        var pageURLString: String?
+        var pageURLString = retry?.pageURL
         var error: String?
         /// 失败后能否在补下轮次中重试（509、GP 不足、封禁等不能）
         var retryable = true
-        var forceHtml = false
+        var forceHtml = retry?.forceHTML ?? false
         var interrupt = false
-        var leakSkipHathKey = false
+        var leakSkipHathKey = retry?.exhausted ?? false
         let fm = FileManager.default
         let what = "第 \(index + 1) 页"
+
+        let epoch = downloadEpoch
+        var stalled = false
+        var canDefer: Bool {
+            mode == .download && epoch == downloadEpoch && !force && downloadPage >= 0 && downloadPage < (pageStates?.count ?? 0)
+        }
 
         /// 请求出错：被停止时中断；否则按类型决定重试或放弃。返回 true 表示进行下一次尝试
         func shouldRetry(_ e: Error, attempt: Int) async -> Bool {
@@ -850,7 +907,8 @@ public actor GalleryLoader: ReaderPageSource {
                 interrupt = true
                 return false
             }
-            error = SpiderMessages.readable(e)
+            stalled = PageTransfer.isTimeout(e)
+            error = stalled ? "无数据超时" : SpiderMessages.readable(e)
             switch Self.classify(e) {
             case .fatal:
                 retryable = false
@@ -859,12 +917,32 @@ public actor GalleryLoader: ReaderPageSource {
                 noteThrottled(what, e)
                 return true
             case .transient:
-                try? await Task.sleep(for: env.settings.transientRetryDelay * (attempt + 1))
+                if !canDefer && !stalled {
+                    try? await Task.sleep(for: env.settings.transientRetryDelay * (attempt + 1))
+                }
                 return true
             }
         }
 
-        attempts: for attempt in 0 ..< Self.maxAttempts {
+        let firstAttempt = retry?.attempt ?? 0
+        attempts: for attempt in firstAttempt ..< Self.maxAttempts {
+            if attempt > firstAttempt, mode == .download, !Task.isCancelled, !isStopped {
+                _ = pagePercents.withLock { $0.removeValue(forKey: index) }
+                broadcaster.yield(.pageProgress(index: index, received: 0, total: nil))
+                if canDefer {
+                    deferredPages[index] = DeferredPage(attempt: attempt, skipKey: skipHathKey, usedKeys: skipHathKeys,
+                                                        pageURL: pageURLString, forceHTML: forceHtml, exhausted: leakSkipHathKey)
+                    updatePageState(index, .none)
+                    log("\(what)延后重试，先下载其余页")
+                    return true
+                }
+                if stalled, mode == .download, epoch == downloadEpoch, !force, readReference == 0,
+                   finishedPages + 1 == pageStates?.count, let yieldToNextGallery, await yieldToNextGallery() {
+                    log("\(what)等待超时，画廊移至队尾")
+                    return false
+                }
+            }
+            stalled = false
             await waitForCooldown()
             if Task.isCancelled || isStopped {
                 error = SpiderMessages.interrupted
@@ -876,6 +954,10 @@ public actor GalleryLoader: ReaderPageSource {
 
             // showKey：没有或需要强制走 HTML 时，串行获取图片页
             await showKeyMutex.acquire()
+            if Task.isCancelled || isStopped {
+                showKeyMutex.release()
+                return false
+            }
             localShowKey = showKey
             if localShowKey == nil || forceHtml {
                 if leakSkipHathKey {
@@ -885,7 +967,9 @@ public actor GalleryLoader: ReaderPageSource {
                 // 请求失败时不记下这个地址，重试时用同一个（不重复追加 nl）
                 let url = pageURL(index: index, pToken: pToken, oldPageURL: pageURLString, skipHathKey: skipHathKey)
                 do {
-                    let result = try await fetchPageFromHtml(index: index, pageURL: url)
+                    let result = try await pageRequest("图片页", page: index, attempt: attempt) { _ in
+                        try await self.fetchPageFromHtml(index: index, pageURL: url)
+                    }
                     pageURLString = url
                     imageUrl = result.imageUrl
                     skipHathKey = result.skipHathKey
@@ -927,8 +1011,9 @@ public actor GalleryLoader: ReaderPageSource {
                     break attempts
                 }
                 do {
-                    let result = try await fetchPageFromApi(index: index, pToken: pToken, showKey: key,
-                                                            previousPToken: previousPToken)
+                    let result = try await pageRequest("接口", page: index, attempt: attempt) { _ in
+                        try await self.fetchPageFromApi(index: index, pToken: pToken, showKey: key, previousPToken: previousPToken)
+                    }
                     imageUrl = result.imageUrl ?? result.otherImageUrl
                     skipHathKey = result.skipHathKey
                     originImageUrl = result.originImageUrl
@@ -961,7 +1046,9 @@ public actor GalleryLoader: ReaderPageSource {
             if env.settings.downloadOriginImage, let origin = originImageUrl, !origin.isEmpty {
                 let url = origin + (origin.contains("?") ? "&nl=" : "?nl=") + (skipHathKey ?? "null")
                 do {
-                    targetImageUrl = try await env.provider.resolveOriginImageURL(url, referer: referer)
+                    targetImageUrl = try await pageRequest("原图地址", page: index, attempt: attempt) { [provider = env.provider] _ in
+                        try await provider.resolveOriginImageURL(url, referer: referer)
+                    }
                 } catch let e {
                     if await shouldRetry(e, attempt: attempt) { continue attempts }
                     if !interrupt { error = SpiderMessages.insufficientGP }
@@ -982,32 +1069,46 @@ public actor GalleryLoader: ReaderPageSource {
             let broadcaster = self.broadcaster
             let timeout: TimeInterval? = env.settings.downloadTimeout > 0 ? TimeInterval(env.settings.downloadTimeout) : nil
             do {
-                let result = try await env.provider.downloadImage(target, referer: referer, to: temp, timeout: timeout) {
-                    received, total in
-                    if let total, total > 0 {
-                        percents.withLock { $0[index] = Float(Double(received) / Double(total)) }
+                let result = try await pageRequest("图片", page: index, attempt: attempt) { [provider = env.provider] transfer in
+                    try await provider.downloadImage(target, referer: referer, to: temp, timeout: timeout) { received, total in
+                        transfer.received(received)
+                        if let total, total > 0 {
+                            percents.withLock { $0[index] = Float(Double(received) / Double(total)) }
+                        }
+                        broadcaster.yield(.pageProgress(index: index, received: received, total: total))
                     }
-                    broadcaster.yield(.pageProgress(index: index, received: received, total: total))
                 }
                 if !Self.sameURL(target, result.finalURL) {
+                    if mode == .download { log("\(what)图片地址与请求不符") }
                     error = SpiderMessages.hijacked
                     forceHtml = true
                     try? fm.removeItem(at: temp)
                     continue attempts
                 }
                 if result.statusCode >= 400 {
+                    if mode == .download { log("\(what)图片响应 HTTP \(result.statusCode)") }
+                    if result.statusCode == 509 {
+                        broadcaster.yield(.got509(index: index))
+                        try? fm.removeItem(at: temp)
+                        retryable = false
+                        error = SpiderMessages.error509
+                        break attempts
+                    }
+                    if [429, 503].contains(result.statusCode) { noteThrottled(what, EhError.http(status: result.statusCode)) }
                     error = "Bad code: \(result.statusCode)"
                     forceHtml = true
                     try? fm.removeItem(at: temp)
                     continue attempts
                 }
                 if let length = result.contentLength, length >= 0, result.receivedBytes < length {
+                    if mode == .download { log("\(what)接收不完整，\(result.receivedBytes)/\(length) B") }
                     error = SpiderMessages.incomplete
                     forceHtml = true
                     try? fm.removeItem(at: temp)
                     continue attempts
                 }
                 if ImageFiles.isPlainText(fileAt: temp) {
+                    if mode == .download { log("\(what)图片响应为文本") }
                     error = SpiderMessages.readingFailed
                     forceHtml = true
                     try? fm.removeItem(at: temp)
@@ -1026,6 +1127,7 @@ public actor GalleryLoader: ReaderPageSource {
                     finalURL = try den.commit(index, tempFile: temp, extension: ext)
                 } catch _ {
                     try? fm.removeItem(at: temp)
+                    if mode == .download { log("\(what)写入失败") }
                     error = SpiderMessages.writeFailed
                     break attempts
                 }
@@ -1034,7 +1136,7 @@ public actor GalleryLoader: ReaderPageSource {
                     try? await Task.sleep(nanoseconds: UInt64(env.settings.downloadDelay) * 1_000_000)
                 }
                 return true
-            } catch _ {
+            } catch let reason {
                 try? fm.removeItem(at: temp)
                 // 只有 loader 被停止才算中断；传输层的取消（连接被系统取消等）按网络错误重试
                 if Task.isCancelled || isStopped {
@@ -1042,7 +1144,8 @@ public actor GalleryLoader: ReaderPageSource {
                     error = SpiderMessages.interrupted
                     break attempts
                 }
-                error = SpiderMessages.socket
+                stalled = PageTransfer.isTimeout(reason)
+                error = stalled ? "无数据超时" : SpiderMessages.socket
                 forceHtml = true
             }
         }
@@ -1051,7 +1154,7 @@ public actor GalleryLoader: ReaderPageSource {
         updatePageState(index, .failed, error: error)
         if !interrupt {
             if retryable { retryablePages.insert(index) }
-            log("\(what)失败：\(error ?? SpiderMessages.unknown)\(retryable ? "" : "（不再重试）")")
+            log("\(what)失败\(retryable ? "" : "（不再重试）")")
         }
         return !interrupt
     }

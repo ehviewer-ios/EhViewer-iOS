@@ -3,19 +3,28 @@ import Network
 import EhCore
 import EhSpider
 
-/// 轻量网络状态监测（仅用于「移动网络流量提醒」）
+/// 共享「移动网络流量提醒」与下载诊断的网络状态，不记录网络名称或地址。
 final class CellularPathObserver: @unchecked Sendable {
     static let shared = CellularPathObserver()
     private let monitor = NWPathMonitor()
     private let lock = NSLock()
     private var _isCellular = false
+    private var connection = "检测中"
+    var downloadConnection: String { lock.withLock { connection } }
     private var _warnedThisSession = false
 
     private init() {
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
             let cellular = path.status == .satisfied && path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi)
+            let status: String
+            if path.status == .requiresConnection { status = "等待连接" }
+            else if path.status != .satisfied { status = "离线" }
+            else if cellular { status = "蜂窝" }
+            else if path.usesInterfaceType(.wifi) { status = "Wi-Fi" }
+            else { status = "已连接" }
             self.lock.withLock {
+                self.connection = status + (path.isConstrained ? "（低数据）" : "")
                 if !cellular { self._warnedThisSession = false }
                 self._isCellular = cellular
             }
