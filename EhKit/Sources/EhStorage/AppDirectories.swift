@@ -110,7 +110,7 @@ public struct AppDirectories: Sendable {
     public var externalArchiverDir: URL? { Self.ensure(documents.appendingPathComponent(Self.archiver, isDirectory: true)) }
     /// 保存的图片。对应 `getExternalImageDir`
     public var externalImageDir: URL? { Self.ensure(documents.appendingPathComponent(Self.image, isDirectory: true)) }
-    public var externalParseErrorDir: URL? { Self.ensure(documents.appendingPathComponent(Self.parseError, isDirectory: true)) }
+    public var externalParseErrorDir: URL? { parseErrorDirectory(create: true) }
     public var externalLogcatDir: URL? { Self.ensure(documents.appendingPathComponent(Self.logcat, isDirectory: true)) }
     /// 数据导出目录。对应 `getExternalDataDir`
     public var externalDataDir: URL? { Self.ensure(documents.appendingPathComponent(Self.data, isDirectory: true)) }
@@ -151,36 +151,66 @@ public struct AppDirectories: Sendable {
         return dir.appendingPathComponent(name)
     }
 
+    // MARK: - 解析错误页面
+
+    // 避免启动清理在创建目录和写入文件之间删除空目录。
+    private static let parseErrorLock = NSLock()
+    private static let parseErrorFilename: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd-HH-mm-ss-SSS'.txt'"
+        return f
+    }()
+
+    /// 清理时不能创建公开目录，也不能跟随用户放入的符号链接。
+    private func parseErrorDirectory(create: Bool, fileManager: FileManager = .default) -> URL? {
+        let dir = documents.appendingPathComponent(Self.parseError, isDirectory: true)
+        if let attributes = try? fileManager.attributesOfItem(atPath: dir.path) {
+            return attributes[.type] as? FileAttributeType == .typeDirectory ? dir : nil
+        }
+        return create ? Self.ensure(dir, fileManager: fileManager) : nil
+    }
+
     /// 解析错误时保存页面正文。对应 `saveParseErrorBody`（文件名为可读时间）
     @discardableResult
     public func saveParseErrorBody(_ body: String, now: Date = Date()) -> URL? {
+        guard !body.isEmpty else { return nil }
+        Self.parseErrorLock.lock()
+        defer { Self.parseErrorLock.unlock() }
         guard let dir = externalParseErrorDir else { return nil }
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyy-MM-dd-HH-mm-ss-SSS"
-        let url = dir.appendingPathComponent(f.string(from: now) + ".txt")
+        let url = dir.appendingPathComponent(Self.parseErrorFilename.string(from: now))
         do {
-            try Data(body.utf8).write(to: url)
+            try Data(body.utf8).write(to: url, options: .withoutOverwriting)
             return url
         } catch {
+            _ = rmdir(dir.path)
             return nil
         }
     }
 
-    /// 对应 `deleteOldParseErrorFiles`：删除 3 天前的解析错误文件
+    /// 对应 `deleteOldParseErrorFiles`：只清理超过 3 天的解析错误文件和遗留空目录。
     public func deleteOldParseErrorFiles(now: Date = Date(), fileManager: FileManager = .default) {
-        guard let dir = externalParseErrorDir,
+        Self.parseErrorLock.lock()
+        defer { Self.parseErrorLock.unlock() }
+        guard let dir = parseErrorDirectory(create: false, fileManager: fileManager),
               let names = try? fileManager.contentsOfDirectory(atPath: dir.path) else { return }
         let threshold = now.addingTimeInterval(-3 * 24 * 60 * 60)
         for name in names {
+            // 文件名必须能按写入格式原样还原。保留用户放入的其他文件。
+            guard let date = Self.parseErrorFilename.date(from: name),
+                  Self.parseErrorFilename.string(from: date) == name else { continue }
             let url = dir.appendingPathComponent(name)
-            var isDir: ObjCBool = false
-            guard fileManager.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue,
-                  let modified = (try? fileManager.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date,
+            guard let attributes = try? fileManager.attributesOfItem(atPath: url.path),
+                  attributes[.type] as? FileAttributeType == .typeRegular,
+                  let modified = attributes[.modificationDate] as? Date,
                   modified < threshold else { continue }
-            try? fileManager.removeItem(at: url)
+            _ = unlink(url.path)
         }
+        // rmdir 只删除空目录，即使清理期间有新文件写入也不会递归删除。
+        _ = rmdir(dir.path)
     }
+
+    // MARK: - 目录创建
 
     /// 对应 `FileUtils.ensureDirectory`：目录存在或创建成功返回 url；同名文件存在返回 nil
     static func ensure(_ url: URL, fileManager: FileManager = .default) -> URL? {

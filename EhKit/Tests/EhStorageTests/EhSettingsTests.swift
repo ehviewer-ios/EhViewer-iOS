@@ -222,13 +222,6 @@ private func withSettings(_ body: (EhSettings, UserDefaults) throws -> Void) ret
         #expect(dirs.databaseURL.lastPathComponent == "eh.db")
         #expect(dirs.createTempFile(extension: "zip")?.pathExtension == "zip")
 
-        let old = try #require(dirs.saveParseErrorBody("<html/>", now: Date(timeIntervalSince1970: 0)))
-        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 0)], ofItemAtPath: old.path)
-        let fresh = try #require(dirs.saveParseErrorBody("<html/>"))
-        dirs.deleteOldParseErrorFiles()
-        #expect(!FileManager.default.fileExists(atPath: old.path))
-        #expect(FileManager.default.fileExists(atPath: fresh.path))
-
         // 同名文件占位时返回 nil
         try Data().write(to: dirs.caches.appendingPathComponent("thumb"))
         #expect(dirs.thumbCacheDir == nil)
@@ -237,5 +230,77 @@ private func withSettings(_ body: (EhSettings, UserDefaults) throws -> Void) ret
         try db.putLocalFavorite(sampleInfo(1))
         try db.close()
         #expect(try EhDatabase(url: dirs.databaseURL).containLocalFavorites(gid: 1))
+    }
+
+    @Test func parseErrorCleanupDoesNotExposeHiddenDownloads() throws {
+        let fm = FileManager.default
+        let root = try tempDir()
+        defer { try? fm.removeItem(at: root) }
+        let dirs = AppDirectories(root: root)
+        _ = try #require(dirs.downloadDir(hidden: true))
+        dirs.deleteOldParseErrorFiles()
+        #expect(!fm.fileExists(atPath: dirs.documents.path))
+
+        // 旧版遗留的空目录应在下次启动时消失，后续启动也不应重建。
+        let dir = dirs.documents.appendingPathComponent("parse_error", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        dirs.deleteOldParseErrorFiles()
+        dirs.deleteOldParseErrorFiles()
+        #expect(try fm.contentsOfDirectory(atPath: dirs.documents.path).isEmpty)
+        #expect(fm.fileExists(atPath: dirs.privateDownloadDirURL.path))
+    }
+
+    @Test func parseErrorCleanupRemovesDirectoryAfterLastFileExpires() throws {
+        let fm = FileManager.default
+        let root = try tempDir()
+        defer { try? fm.removeItem(at: root) }
+        let dirs = AppDirectories(root: root)
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let old = try #require(dirs.saveParseErrorBody("old", now: start))
+        let fresh = try #require(dirs.saveParseErrorBody("fresh", now: start.addingTimeInterval(1)))
+        try fm.setAttributes([.modificationDate: start], ofItemAtPath: old.path)
+        try fm.setAttributes([.modificationDate: start.addingTimeInterval(1)], ofItemAtPath: fresh.path)
+        let dir = dirs.documents.appendingPathComponent("parse_error", isDirectory: true)
+        #expect(fresh.deletingLastPathComponent() == dir)
+
+        let cutoff = start.addingTimeInterval(3 * 24 * 60 * 60 + 1)
+        dirs.deleteOldParseErrorFiles(now: cutoff)
+        #expect(!fm.fileExists(atPath: old.path))
+        #expect(try String(contentsOf: fresh, encoding: .utf8) == "fresh")
+        dirs.deleteOldParseErrorFiles(now: cutoff.addingTimeInterval(1))
+        #expect(!fm.fileExists(atPath: dir.path))
+    }
+
+    @Test func parseErrorCleanupKeepsUnrelatedFilesAndDirectories() throws {
+        let fm = FileManager.default
+        let root = try tempDir()
+        defer { try? fm.removeItem(at: root) }
+        let dirs = AppDirectories(root: root)
+        let log = try #require(dirs.saveParseErrorBody("old"))
+        let dir = log.deletingLastPathComponent()
+        let other = dir.appendingPathComponent("notes.txt")
+        let subdir = dir.appendingPathComponent("2025-01-02-03-04-05-006.txt", isDirectory: true)
+        try Data("keep".utf8).write(to: other)
+        try fm.createDirectory(at: subdir, withIntermediateDirectories: false)
+
+        dirs.deleteOldParseErrorFiles(now: Date().addingTimeInterval(4 * 24 * 60 * 60))
+        #expect(!fm.fileExists(atPath: log.path))
+        #expect(try String(contentsOf: other, encoding: .utf8) == "keep")
+        #expect(fm.fileExists(atPath: subdir.path))
+    }
+
+    @Test func parseErrorCleanupSkipsLinkedDirectory() throws {
+        let fm = FileManager.default
+        let root = try tempDir()
+        defer { try? fm.removeItem(at: root) }
+        let dirs = AppDirectories(root: root)
+        let log = try #require(dirs.saveParseErrorBody("keep"))
+        let dir = log.deletingLastPathComponent()
+        let target = root.appendingPathComponent("other", isDirectory: true)
+        try fm.moveItem(at: dir, to: target)
+        try fm.createSymbolicLink(at: dir, withDestinationURL: target)
+
+        dirs.deleteOldParseErrorFiles(now: Date().addingTimeInterval(4 * 24 * 60 * 60))
+        #expect(fm.fileExists(atPath: target.appendingPathComponent(log.lastPathComponent).path))
     }
 }
