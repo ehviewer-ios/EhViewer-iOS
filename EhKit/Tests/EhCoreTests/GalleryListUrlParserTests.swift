@@ -31,6 +31,27 @@ import Testing
         #expect(GalleryListUrlParser.parse("https://e-hentai.org/uploader/") == nil)
     }
 
+    @Test func legacyPageRoundTrip() throws {
+        for site: EhSite in [.e, .ex] {
+            for mode: ListUrlBuilder.Mode in [.normal, .tag, .uploader] {
+                let original = ListUrlBuilder(mode: mode, keyword: "mountain / sky", pageIndex: 3)
+                let parsed = try #require(GalleryListUrlParser.parse(original.build(site: site)))
+                #expect(parsed == original)
+            }
+        }
+        let category = try #require(GalleryListUrlParser.parse("https://e-hentai.org/2?f_search=abc&page=4"))
+        #expect(category.category == 2 && category.pageIndex == 4)
+        #expect(GalleryListUrlParser.parse("https://exhentai.org/tag/forest/7/")?.pageIndex == 7)
+    }
+
+    @Test func invalidPageAndCursorLinks() {
+        for page in ["", "0", "-1", "+4", "3.5", "xyz", "99999999999999999999999"] {
+            #expect(GalleryListUrlParser.parse("https://e-hentai.org/?page=\(page)")?.pageIndex == 0)
+            #expect(GalleryListUrlParser.parse("https://exhentai.org/uploader/forest/\(page)")?.pageIndex == 0)
+        }
+        #expect(GalleryListUrlParser.parse("https://e-hentai.org/?f_search=sky&next=123")?.pageIndex == 0)
+    }
+
     @Test func categoryPath() throws {
         let b = try #require(GalleryListUrlParser.parse("https://e-hentai.org/2?f_search=abc"))
         #expect(b.category == 2)

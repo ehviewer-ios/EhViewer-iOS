@@ -380,6 +380,10 @@ struct TransferView: View {
             ))
             .disabled(transfer.isSending)
         }
+        if !transfer.selectedKinds.isDisjoint(with: [.download, .downloadDir]) {
+            Text("普通 ZIP 和 CBZ 不随下载列表或下载文件传输。请单独分享原文件，在接收设备上导入。")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
         if transfer.isSending {
             Button("停止发送", role: .destructive) { Task { await transfer.cancelSending() } }
         } else {
@@ -476,6 +480,7 @@ final class TransferViewModel {
     private(set) var isBusy = false
     private(set) var isSending = false
     private(set) var progress: TransferProgress?
+    private var receivedArchiveSkips = 0
     var log: [LogEntry] = []
     var selectedKinds: Set<TransferDataKind> = [.quickSearch, .favorite, .download]
 
@@ -582,19 +587,22 @@ final class TransferViewModel {
         guard !kinds.isEmpty, !isSending else { return }
         isSending = true
         var sentAll = true
+        var skippedArchives = 0
         defer {
             isSending = false
             progress = nil
         }
         for kind in kinds {
             do {
+                let summary: TransferSendSummary
                 if let server {
-                    try await server.send(kind)
+                    summary = try await server.send(kind)
                 } else if let client {
-                    try await client.send(kind)
+                    summary = try await client.send(kind)
                 } else {
                     return
                 }
+                skippedArchives += summary.skippedArchives
             } catch {
                 sentAll = false
                 let te = error as? TransferError
@@ -609,8 +617,12 @@ final class TransferViewModel {
             }
         }
         if sentAll {
-            Haptics.success()
-            app?.toast.show("已发送所选数据", systemImage: "checkmark.circle")
+            if skippedArchives > 0 {
+                app?.toast.show("已跳过 \(skippedArchives) 个本地压缩包，请单独分享原文件", systemImage: "archivebox")
+            } else {
+                Haptics.success()
+                app?.toast.show("已发送所选数据", systemImage: "checkmark.circle")
+            }
         }
     }
 
@@ -665,18 +677,37 @@ final class TransferViewModel {
                 client = nil
             }
         case let .progress(p):
+            if p.direction == .receiving, p.kind == .download {
+                if p.current == 1 { receivedArchiveSkips = 0 }
+                if p.isDownloadLabelPage {
+                    append("已接收下载标签 \(p.itemCount) 个")
+                    return
+                }
+                receivedArchiveSkips += p.skippedArchives
+            }
             if p.direction == .receiving, p.total > 0, p.current >= p.total, p.kind != .downloadDir {
                 progress = nil
+                if p.kind == .download {
+                    app?.downloads.reloadFromDatabase()
+                    if receivedArchiveSkips > 0 {
+                        let message = "已跳过 \(receivedArchiveSkips) 个本地压缩包，请从发送设备单独分享原文件"
+                        append(message)
+                        app?.toast.show(message, systemImage: "archivebox")
+                        return
+                    }
+                }
                 append("已接收\(p.kind.title)")
                 Haptics.success()
                 app?.toast.show("已接收\(p.kind.title)", systemImage: "checkmark.circle")
-                if p.kind == .download { app?.downloads.reloadFromDatabase() }
             } else {
                 progress = p
             }
         case let .sendFinished(kind, s):
             var text = "已发送\(kind.title)：\(s.items) 条"
-            if kind == .downloadDir {
+            if kind == .download {
+                text = "已发送下载列表：\(s.downloadCount) 条，下载标签 \(s.items - s.downloadCount) 个"
+                if s.skippedArchives > 0 { text += "，跳过 \(s.skippedArchives) 个本地压缩包" }
+            } else if kind == .downloadDir {
                 text = "已发送下载文件：\(s.pages) 个目录，\(s.files) 个文件（\(SettingsFormat.bytes(s.bytes))），跳过 \(s.skippedFiles)"
             }
             append(text)

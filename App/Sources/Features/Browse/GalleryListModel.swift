@@ -104,9 +104,9 @@ final class GalleryListModel {
         Task { await refresh() }
     }
 
-    /// 从头加载（下拉刷新 / 条件改变）
+    /// 首次加载和刷新采用链接指定的起始页。新搜索和修改条件时由构造器重置页码。
     func refresh() async {
-        await runDetached { await self.loadFirst(url: nil, page: 0) }
+        await runDetached { await self.loadFirst(url: nil, page: self.builder.pageIndex) }
     }
 
     /// 应用新的列表条件并重新加载

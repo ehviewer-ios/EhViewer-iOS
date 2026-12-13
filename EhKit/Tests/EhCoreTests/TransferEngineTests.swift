@@ -186,9 +186,61 @@ struct Loopback {
         #expect(s.pages == 1 + 2)
         #expect(s.items == 2 + 4)
         #expect(b.labels == ["L2", "L1"])
+        let received = lb.receiverEvents.events.compactMap { event -> TransferProgress? in
+            if case let .progress(p) = event { return p }
+            return nil
+        }
+        #expect(received.map(\.isDownloadLabelPage) == [true, false, false])
         #expect(b.downloads.map(\.info.gid) == [1, 2, 3, 4])
         #expect(b.downloads[0].label == "L1")
         #expect(b.downloads.allSatisfy { $0.archiveUri == nil })
+    }
+
+    @Test func downloadSkipsLocalArchivesBeforePaging() async throws {
+        let sender = MemoryTransferStore(root: nil)
+        let receiver = MemoryTransferStore(root: nil)
+        sender.downloads = [
+            TransferDownloadItem(info: GalleryInfo(gid: 1, token: ""), archiveUri: "file:///books/one.cbz"),
+            TransferDownloadItem(info: GalleryInfo(gid: 2, token: "abc")),
+            TransferDownloadItem(info: GalleryInfo(gid: 3, token: "local"), archiveUri: "local-album:private"),
+            TransferDownloadItem(info: GalleryInfo(gid: 4, token: ""))
+        ]
+        let link = await Loopback(senderStore: sender, receiverStore: receiver)
+        defer { link.close() }
+        let summary = try await link.sender.send(.download)
+        #expect(summary.skippedArchives == 2 && summary.downloadCount == 2)
+        #expect(summary.pages == 2 && summary.items == 2)
+        #expect(receiver.downloads.map(\.info.gid) == [2, 3])
+        #expect(receiver.downloads.allSatisfy { $0.archiveUri == nil })
+
+        sender.downloads = [TransferDownloadItem(info: GalleryInfo(gid: 5, token: ""))]
+        let onlyLocal = try await link.sender.send(.download)
+        #expect(onlyLocal.skippedArchives == 1 && onlyLocal.downloadCount == 0)
+        #expect(onlyLocal.pages == 1 && onlyLocal.items == 0)
+        #expect(receiver.downloads.count == 2)
+    }
+
+    @Test func oldClientArchiveRowsAreSkippedAndAcknowledged() async throws {
+        let store = MemoryTransferStore(root: nil)
+        let receiver = TransferEngine(store: store)
+        let box = FrameBox()
+        let log = EventLog()
+        await receiver.attach(sender: { box.set($0) })
+        await receiver.setEventHandler { log.append($0) }
+        var hand = WiFiDataHand(messageType: WiFiDataHand.send, dataType: TransferDataType.downloadInfo)
+        let items = [
+            TransferDownloadItem(info: GalleryInfo(gid: 1, token: "")),
+            TransferDownloadItem(info: GalleryInfo(gid: 2, token: ""), archiveUri: "content://archive"),
+            TransferDownloadItem(info: GalleryInfo(gid: 3, token: "abc"))
+        ]
+        hand.addData(TransferDataType.downloadInfoKey, .array(items.map { .object($0.transferJSON) }))
+        await receiver.handle(WiFiFrameCodec.encode(hand))
+        #expect(box.value?.messageType == WiFiDataHand.received)
+        #expect(store.downloads.map(\.info.gid) == [3])
+        #expect(log.events.contains { event in
+            guard case let .progress(p) = event else { return false }
+            return p.itemCount == 1 && p.skippedArchives == 2
+        })
     }
 
     @Test func downloadDirMigration() async throws {

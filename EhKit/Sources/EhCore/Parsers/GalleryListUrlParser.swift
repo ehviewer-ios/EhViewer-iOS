@@ -36,14 +36,12 @@ public enum GalleryListUrlParser {
         return nil
     }
 
-    // TODO 与 Java 一致：未解析页码
+    // 兼容 ListUrlBuilder 生成的 /tag/关键词/页码 与 /uploader/用户名/页码。
     private static func parseSegment(_ path: String, prefix: String, mode: ListUrlBuilder.Mode) -> ListUrlBuilder? {
         let rest = path.dropFirst(prefix.count)
-        let raw = rest.firstIndex(of: "/").map { String(rest[..<$0]) } ?? String(rest)
-        guard let keyword = EhUtils.urlDecode(raw), !keyword.isEmpty else { return nil }
-        var builder = ListUrlBuilder()
-        builder.mode = mode
-        builder.keyword = keyword
-        return builder
+        let parts = rest.split(separator: "/", omittingEmptySubsequences: false)
+        guard let raw = parts.first, let keyword = EhUtils.urlDecode(String(raw)), !keyword.isEmpty else { return nil }
+        let page = parts.count > 1 ? ListUrlBuilder.legacyPageIndex(String(parts[1])) : 0
+        return ListUrlBuilder(mode: mode, keyword: keyword, pageIndex: page)
     }
 }

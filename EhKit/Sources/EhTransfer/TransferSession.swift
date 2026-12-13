@@ -42,11 +42,20 @@ public struct EhDatabaseTransferStore: TransferStore {
     }
 
     public func downloadItems() throws -> [TransferDownloadItem] {
-        try database.allDownloadInfo().map {
-            TransferDownloadItem(info: $0.galleryInfo, finished: $0.finished, legacy: $0.legacy, label: $0.label,
-                                 downloaded: $0.downloaded, remaining: $0.remaining, speed: $0.speed,
-                                 state: $0.state, time: $0.time, total: $0.total, archiveUri: nil)
+        try downloadBatch().items
+    }
+
+    public func downloadBatch() throws -> (items: [TransferDownloadItem], skippedArchives: Int) {
+        let rows = try database.allDownloadInfo()
+        let items = rows.compactMap { row -> TransferDownloadItem? in
+            // 普通 ZIP / CBZ 存放在独立的 archive 目录，现有协议只传输 download 中的画廊。
+            if let uri = row.archiveUri, !uri.hasPrefix("local-album:") { return nil }
+            let item = TransferDownloadItem(info: row.galleryInfo, finished: row.finished, legacy: row.legacy,
+                                            label: row.label, downloaded: row.downloaded, remaining: row.remaining,
+                                            speed: row.speed, state: row.state, time: row.time, total: row.total)
+            return item.canTransferAsGallery ? item : nil
         }
+        return (items, rows.count - items.count)
     }
 
     public func historyItems() throws -> [TransferHistoryItem] {
@@ -78,7 +87,7 @@ public struct EhDatabaseTransferStore: TransferStore {
 
     public func addDownloadItems(_ items: [TransferDownloadItem]) throws {
         var labels = Set(try database.allDownloadLabels().compactMap(\.label))
-        for item in items {
+        for item in items where item.canTransferAsGallery {
             if try database.containDownloadInfo(gid: item.info.gid) { continue }
             if let label = item.label, !labels.contains(label) {
                 try database.addDownloadLabel(label)

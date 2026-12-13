@@ -180,6 +180,13 @@ public struct ListUrlBuilder: Codable, Sendable, Hashable {
         return mine == keyword
     }
 
+    /// 旧版页码与 Android 的非负 int 对齐。忽略无效值，防止后续翻页时整数溢出。
+    static func legacyPageIndex(_ value: String) -> Int {
+        guard value.utf8.allSatisfy({ (48...57).contains($0) }),
+              let page = Int32(value) else { return 0 }
+        return Int(page)
+    }
+
     /// 从查询串（`xxx=yyy&mmm=nnn`，未解码）恢复搜索条件。对应 `setQuery`
     public mutating func setQuery(_ query: String?) {
         reset()
@@ -202,6 +209,8 @@ public struct ListUrlBuilder: Codable, Sendable, Hashable {
             let value = String(str[str.index(after: eq)...])
             let on = value == "on"
             switch key {
+            case "page":
+                pageIndex = Self.legacyPageIndex(value)
             case "f_cats":
                 hasCategory = true
                 let cats = GallerySoup.parseInt(value, EhUtils.ALL_CATEGORY)

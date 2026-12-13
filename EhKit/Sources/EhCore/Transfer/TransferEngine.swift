@@ -14,6 +14,8 @@ public protocol TransferStore: Sendable {
     func downloadLabels() throws -> [String]
     /// `EhDB.getAllDownloadInfo`（time 降序）
     func downloadItems() throws -> [TransferDownloadItem]
+    /// 在同一次读取中统计无法随画廊目录发送的普通压缩包。
+    func downloadBatch() throws -> (items: [TransferDownloadItem], skippedArchives: Int)
     /// iOS 扩展：浏览历史（time 降序）
     func historyItems() throws -> [TransferHistoryItem]
 
@@ -34,6 +36,14 @@ public protocol TransferStore: Sendable {
 
     /// 下载根目录；nil 表示未设置（对应 Android `getDownloadRoot() == null`）
     var downloadRoot: URL? { get }
+}
+
+public extension TransferStore {
+    func downloadBatch() throws -> (items: [TransferDownloadItem], skippedArchives: Int) {
+        let all = try downloadItems()
+        let items = all.filter(\.canTransferAsGallery)
+        return (items, all.count - items.count)
+    }
 }
 
 // MARK: - 事件
@@ -59,6 +69,10 @@ public struct TransferProgress: Sendable, Hashable {
     public var fileCount: Int = 0
     /// 当前目录中跳过（对端已有且 MD5 相同）的文件数
     public var skippedFiles: Int = 0
+    /// Android 将下载标签单独发一帧，收到标签时还没收到下载项。
+    public var isDownloadLabelPage = false
+    /// 接收旧版下载列表时，本批跳过的普通压缩包数。
+    public var skippedArchives = 0
     /// 本次累计传输的文件字节数
     public var bytes: Int64 = 0
 
@@ -100,6 +114,9 @@ public struct TransferSendSummary: Sendable, Hashable {
     public var pages = 0
     /// 发送的记录数（数据页中的条目）
     public var items = 0
+    /// 下载列表中的画廊记录数（不含下载标签）及跳过的普通压缩包数。
+    public var downloadCount = 0
+    public var skippedArchives = 0
     /// 下载目录迁移：发送的文件数与字节数
     public var files = 0
     public var bytes: Int64 = 0
@@ -305,7 +322,10 @@ public actor TransferEngine {
             try await sendHandAndWait(hand)
             summary.pages += 1
             summary.items += labels.count
-            let items = try load { try store.downloadItems() }.map { item -> TransferJSON in
+            let batch = try load { try store.downloadBatch() }
+            summary.downloadCount = batch.items.count
+            summary.skippedArchives = batch.skippedArchives
+            let items = batch.items.map { item -> TransferJSON in
                 var i = item
                 i.archiveUri = nil
                 return .object(i.transferJSON)
@@ -491,6 +511,7 @@ public actor TransferEngine {
             (data[key]?.arrayValue ?? []).compactMap(\.objectValue)
         }
         var count = 0
+        var skippedArchives = 0
         do {
             switch hand.dataType {
             case TransferDataType.quickSearch:
@@ -506,7 +527,9 @@ public actor TransferEngine {
                 count = labels.count
                 try store.addDownloadLabels(labels)
             case TransferDataType.downloadInfo:
-                let items = list(TransferDataType.downloadInfoKey).map(TransferDownloadItem.init(transferJSON:))
+                let all = list(TransferDataType.downloadInfoKey).map(TransferDownloadItem.init(transferJSON:))
+                let items = all.filter(\.canTransferAsGallery)
+                skippedArchives = all.count - items.count
                 count = items.count
                 try store.addDownloadItems(items)
             case TransferDataType.historyInfo:
@@ -524,6 +547,8 @@ public actor TransferEngine {
             var p = TransferProgress(direction: .receiving, kind: kind, current: Int(hand.pageIndex),
                                      total: Int(hand.pageSize))
             p.itemCount = count
+            p.isDownloadLabelPage = hand.dataType == TransferDataType.downloadLabel
+            p.skippedArchives = skippedArchives
             emit(.progress(p))
         }
         try? await reply(WiFiFrameCodec.encode(hand.processedReply()))

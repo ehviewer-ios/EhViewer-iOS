@@ -526,7 +526,15 @@ final class AppModel {
 
     // MARK: 账号
 
+    /// 登录、退出或重新登录时，使之前发出的资料请求失效。同一账号再次登录也属于新会话。
+    @ObservationIgnored private var profileSession = UUID()
+
     func refreshSignInState() {
+        profileSession = UUID()
+        displayName = nil
+        avatarURL = nil
+        settings.displayName = nil
+        settings.avatar = nil
         isSignedIn = cookieStore.hasSignedIn
         settings.isLogin = isSignedIn
         settingsDidChange()
@@ -535,14 +543,23 @@ final class AppModel {
     /// 登录后获取昵称与头像；成功更新时返回 true
     @discardableResult
     func fetchProfile() async -> Bool {
+        guard isSignedIn, cookieStore.hasSignedIn else { return false }
+        let session = profileSession
+        let memberID = cookieStore.identityCookies().memberId
+        func isCurrent() -> Bool {
+            !Task.isCancelled && session == profileSession && isSignedIn && cookieStore.hasSignedIn
+                && cookieStore.identityCookies().memberId == memberID
+        }
+
         var profile = try? await api.getProfile()
+        guard isCurrent() else { return false }
         if profile?.displayName?.isEmpty ?? true {
             // 论坛开启 Cloudflare 人机验证时普通请求会被拦截，改用 WebView 读取（对应 Android GetProfileScene）
             if let web = await WebProfileFetcher.fetch(cookies: cookieStore.exportHTTPCookies()) {
                 profile = web
             }
         }
-        guard let profile, let name = profile.displayName, !name.isEmpty else { return false }
+        guard isCurrent(), let profile, let name = profile.displayName, !name.isEmpty else { return false }
         displayName = name
         settings.displayName = name
         if let avatar = profile.avatar, !avatar.isEmpty {
@@ -555,14 +572,10 @@ final class AppModel {
     func signOut() {
         cookieStore.signOut()
         webSignOutTask = Task { await WebSiteData.clearEhCookies() }
-        settings.displayName = nil
-        settings.avatar = nil
         settings.needSignIn = true
         settings.favCat = (0..<10).map { "Favorites \($0)" }
         settings.favCount = Array(repeating: 0, count: 10)
         settings.favCloudCount = 0
-        displayName = nil
-        avatarURL = nil
         // 登出后清除云端收藏/评分状态补丁，仅保留本地收藏补丁
         for (gid, patch) in galleryPatches {
             if let slot = patch.favoriteSlot, slot >= 0 {

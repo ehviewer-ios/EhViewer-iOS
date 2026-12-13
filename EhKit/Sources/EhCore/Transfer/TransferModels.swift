@@ -181,6 +181,10 @@ public struct TransferDownloadItem: Sendable, Hashable {
     /// Android 为 SAF `content://` URI，跨设备无意义；iOS 发送时不写，接收时忽略
     public var archiveUri: String?
 
+    /// Android DownloadArchiveImporter 和 iOS 普通压缩包的 token 为空。
+    /// 老版本发送时已清掉 archiveUri，仍需识别这类记录。相册有独立目录，token 为 local。
+    public var canTransferAsGallery: Bool { !info.token.isEmpty }
+
     public init(info: GalleryInfo, finished: Int = 0, legacy: Int = 0, label: String? = nil, downloaded: Int = 0,
                 remaining: Int64 = 0, speed: Int64 = 0, state: Int = 0, time: Int64 = 0, total: Int = 0,
                 archiveUri: String? = nil) {
