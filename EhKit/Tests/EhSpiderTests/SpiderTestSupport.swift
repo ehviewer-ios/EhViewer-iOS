@@ -134,9 +134,9 @@ final class FakeProvider: GalleryPageProvider, @unchecked Sendable {
             downloads.append(index)
             if let n = downloadFailures[index], n > 0 {
                 downloadFailures[index] = n - 1
-                return (true, imageDelay, gate)
+                return (true, imageDelay, self.gate)
             }
-            return (false, imageDelay, gate)
+            return (false, imageDelay, self.gate)
         }
         defer { lock.withLock { concurrent -= 1 } }
         if let gate { await gate.wait() }
