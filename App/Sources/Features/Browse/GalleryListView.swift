@@ -54,6 +54,7 @@ struct GalleryListView: View {
             .navigationBarTitleDisplayMode(.inline)
             .submittedSearch(search, committed: { vm.searchBarText },
                              prompt: searchPrompt,
+                             resultText: resultText,
                              onSubmit: { performSearch($0) },
                              onClear: { vm.clearKeywordOnly() },
                              onEdit: { updateTagSuggestions($0) },
@@ -296,6 +297,10 @@ struct GalleryListView: View {
         hasNonTextConditions || vm.isModified || !(vm.resultCount ?? "").isEmpty
     }
 
+    private var resultText: String? {
+        ResultSummaryBar.onlineCount(vm.resultCount, loaded: vm.items.count)
+    }
+
     @ViewBuilder
     private var headerBar: some View {
         if showsHeader {
@@ -324,11 +329,10 @@ struct GalleryListView: View {
                         }
                     }
                 }
-                let countText = vm.resultCount.flatMap { $0.isEmpty ? nil : "约 \($0) 个结果" }
                 if vm.isModified {
-                    ResultSummaryBar(text: countText, resetTitle: "重置") { resetConditions() }
-                } else if let countText {
-                    ResultSummaryBar(text: countText)
+                    ResultSummaryBar(text: resultText, resetTitle: "重置") { resetConditions() }
+                } else if let resultText {
+                    ResultSummaryBar(text: resultText)
                 }
             }
         }

@@ -301,14 +301,52 @@ import Testing
         #expect(speed.receivedBytes == 0)
     }
 
-    @Test func systemProgressKeepsMovingWhenPageCountGrows() {
+    @Test func queueKeepsKnownPageCountsUntilLoaderCorrectsThem() async throws {
+        let dirs = TestDirs()
+        defer { dirs.cleanup() }
+        let dm = try manager([FakeProvider(gid: 1, pages: 2), FakeProvider(gid: 2, pages: 3)], dirs)
+        var first = galleryInfo(1)
+        first.pages = 20
+        var next = galleryInfo(2)
+        next.pages = 120
+        dm.startDownload(first, label: nil)
+        dm.startDownload(next, label: nil)
+        dm.reloadFromDatabase()
+        #expect(dm.downloadInfo(1)?.total == 20)
+        #expect(dm.downloadInfo(2)?.total == 120)
+        #expect(dm.waitList == [2])
+        try #require(await eventually { dm.isIdle })
+        #expect(dm.downloadInfo(1)?.total == 2)
+        #expect(dm.downloadInfo(2)?.total == 3)
+    }
+
+    @Test func liveProgressTracksCurrentQueueWhenAddingGalleries() {
+        var progress = DownloadTaskProgress()
+        let system = Progress(totalUnitCount: DownloadTaskProgress.totalUnits)
+        // 第一批接近完成时连续追加画廊，系统进度应跟随队列从 93% 回到 33%、31%。
+        let samples: [(Int64, Int64, Double)] = [
+            (93, 100, 0.93), (99, 300, 0.33), (124, 400, 0.31),
+            (185, 500, 0.37), (240, 500, 0.48)
+        ]
+        for (processed, total, expected) in samples {
+            progress.update(processed: processed, total: total)
+            system.completedUnitCount = progress.completedUnits
+            #expect(progress.fraction == expected)
+            #expect(abs(system.fractionCompleted - expected) < 1e-9)
+            #expect(!system.isFinished)
+        }
+    }
+
+    @Test func systemProgressRecalculatesWhenPageCountChanges() {
         var progress = DownloadTaskProgress()
         progress.update(processed: 940, total: 1000)
-        let before = progress.completedUnits
-        #expect(before == DownloadTaskProgress.totalUnits * 94 / 100)
-        // 下一本拿到真实页数，直接相除会退到 77%。后续每一页都应该推进实时活动。
+        #expect(progress.completedUnits == DownloadTaskProgress.totalUnits * 94 / 100)
+        // 真实页数替换估计值，即使没有新页完成，也应立即修正进度。
         progress.update(processed: 940, total: 1220)
-        #expect(progress.completedUnits == before)
+        #expect(progress.fraction == 940.0 / 1220)
+        progress.update(processed: 940, total: 1000)
+        #expect(progress.completedUnits == DownloadTaskProgress.totalUnits * 94 / 100)
+        progress.update(processed: 940, total: 1220)
         for page in 941..<1220 {
             let previous = progress.completedUnits
             progress.update(processed: Int64(page), total: 1220)
@@ -320,21 +358,31 @@ import Testing
         #expect(progress.completedUnits == last)
     }
 
-    @Test func liveProgressContinuesAfterFailedGalleryAndRetry() {
+    @Test func liveProgressDoesNotDoubleCountRetriedWork() {
         var progress = DownloadTaskProgress()
         progress.update(processed: 9, total: 30)
+        let original = progress.completedUnits
         progress.update(processed: 10, total: 30)
         let afterFailure = progress.completedUnits
         progress.update(processed: 11, total: 30)
         #expect(progress.completedUnits > afterFailure)
-        let prior = progress.completedUnits
-        progress.update(processed: 8, total: 30)
-        #expect(progress.completedUnits == prior)
-        progress.update(processed: 9, total: 30)
-        #expect(progress.completedUnits > prior)
+        for _ in 0..<10 {
+            progress.update(processed: 8, total: 30)
+            #expect(progress.completedUnits < original)
+            progress.update(processed: 9, total: 30)
+            #expect(progress.completedUnits == original)
+        }
+    }
+
+    @Test func liveProgressReservesCompletionAndHandlesEmptyQueue() {
+        var progress = DownloadTaskProgress()
+        #expect(progress.completedUnits == 0)
         progress.update(processed: 30, total: 30)
-        #expect(progress.completedUnits < DownloadTaskProgress.totalUnits)
-        #expect(DownloadTaskProgress().completedUnits == 0)
+        #expect(progress.completedUnits == DownloadTaskProgress.totalUnits - 1)
+        progress.update(processed: 31, total: 30)
+        #expect(progress.completedUnits == DownloadTaskProgress.totalUnits - 1)
+        progress.update(processed: 0, total: 0)
+        #expect(progress.completedUnits == 0)
     }
 
     @Test func recoveryShowsOnlyCurrentWork() {

@@ -20,8 +20,9 @@ struct FavoritesTab: View {
     @State private var showSignIn = false
 
     var body: some View {
+        let items = vm.visibleItems
         NavigationStack(path: $path) {
-            content
+            content(items)
                 .navigationTitle(navigationTitleText)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbarTitleMenu {
@@ -32,6 +33,7 @@ struct FavoritesTab: View {
                 .submittedSearch(search,
                                  committed: { vm.isLocal ? committedLocalQuery : (vm.keyword ?? "") },
                                  prompt: "搜索\(vm.name(of: vm.favCat))",
+                                 resultText: resultText(items.count),
                                  onSubmit: { text in
                                      if vm.isLocal {
                                          committedLocalQuery = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -166,11 +168,11 @@ struct FavoritesTab: View {
     // MARK: 内容
 
     @ViewBuilder
-    private var content: some View {
+    private func content(_ items: [GalleryInfo]) -> some View {
         if vm.isLocal {
             if !vm.localLoaded {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if vm.visibleItems.isEmpty {
+            } else if items.isEmpty {
                 let searching = !vm.localFilter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ContentUnavailableView {
                     Label(searching ? "没有匹配的收藏" : "还没有本地收藏",
@@ -185,11 +187,11 @@ struct FavoritesTab: View {
                     }
                 }
             } else {
-                galleryList
+                galleryList(items)
             }
         } else if !model.isSignedIn || isNotSignedInError {
             signInPrompt
-        } else if vm.items.isEmpty {
+        } else if items.isEmpty {
             switch vm.phase {
             case .idle, .loading:
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -221,7 +223,7 @@ struct FavoritesTab: View {
                 .refreshable { await vm.refresh() }
             }
         } else {
-            galleryList
+            galleryList(items)
         }
     }
 
@@ -244,18 +246,17 @@ struct FavoritesTab: View {
     }
 
     @ViewBuilder
-    private var galleryList: some View {
+    private func galleryList(_ items: [GalleryInfo]) -> some View {
         if model.setting(\.listMode) == .thumb {
-            gridView
+            gridView(items)
         } else {
-            listView
+            listView(items)
         }
     }
 
-    private var listView: some View {
-        let items = vm.visibleItems
-        return List(selection: Binding(get: { selection }, set: { if isEditing { selection = $0 } })) {
-            header
+    private func listView(_ items: [GalleryInfo]) -> some View {
+        List(selection: Binding(get: { selection }, set: { if isEditing { selection = $0 } })) {
+            header(items.count)
                 .selectionDisabled()
             previousButton
                 .selectionDisabled()
@@ -289,11 +290,10 @@ struct FavoritesTab: View {
         .modifier(ConditionalRefreshable(enabled: !vm.isLocal) { await vm.refresh() })
     }
 
-    private var gridView: some View {
-        let items = vm.visibleItems
+    private func gridView(_ items: [GalleryInfo]) -> some View {
         let minWidth = GalleryCellStyle.gridMinimumWidth(for: model.setting(\.thumbSize).rawValue)
         return ScrollView {
-            header.padding(.horizontal, 16)
+            header(items.count).padding(.horizontal, 16)
             previousButton
             LazyVGrid(columns: [GridItem(.adaptive(minimum: minWidth), spacing: 10)], spacing: 14) {
                 ForEach(Array(items.enumerated()), id: \.element.gid) { index, info in
@@ -327,24 +327,16 @@ struct FavoritesTab: View {
         }
     }
 
+    private func resultText(_ count: Int) -> String? {
+        vm.isLocal ? "\(count) 项" : ResultSummaryBar.onlineCount(vm.resultCount, loaded: count)
+    }
+
     @ViewBuilder
-    private var header: some View {
-        if !vm.isLocal, vm.keyword != nil {
-            ResultSummaryBar(
-                text: vm.resultCount.flatMap { $0.isEmpty ? nil : "约 \($0) 个结果" } ?? "已加载 \(vm.visibleItems.count) 项",
-                resetTitle: "清除搜索",
-                onReset: clearSearch
-            )
-            .listRowSeparator(.hidden)
-            .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 16))
-        } else if vm.isLocal, !committedLocalQuery.isEmpty, !search.isPresented {
-            ResultSummaryBar(
-                text: "\(vm.visibleItems.count) 项",
-                resetTitle: "清除搜索",
-                onReset: clearSearch
-            )
-            .listRowSeparator(.hidden)
-            .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 16))
+    private func header(_ count: Int) -> some View {
+        if vm.isLocal ? !committedLocalQuery.isEmpty && !search.isPresented : vm.keyword != nil {
+            ResultSummaryBar(text: resultText(count), resetTitle: "清除搜索", onReset: clearSearch)
+                .listRowSeparator(.hidden)
+                .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 16))
         }
     }
 

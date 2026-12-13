@@ -602,18 +602,20 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
         completionHandler(isSilentUpdate ? [.list] : [])
     }
 
-    nonisolated func userNotificationCenter(
-        _ center: UNUserNotificationCenter,
-        didReceive response: UNNotificationResponse,
-        withCompletionHandler completionHandler: @escaping () -> Void
-    ) {
-        let route = response.notification.request.content.userInfo[DownloadNotifier.routeKey] as? String
-        if route == DownloadNotifier.downloadsRoute {
-            Task { @MainActor in
-                DownloadNotifier.shared.model?.showDownloads()
-                DownloadNotifier.shared.scheduleReconcile(force: true)
-            }
-        }
-        completionHandler()
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        let request = response.notification.request
+        guard let model, Self.opensDownloads(request, action: response.actionIdentifier) else { return }
+        DownloadLog.write("点开下载通知")
+        model.router.pendingDownloadNotification = true
+        scheduleReconcile(force: true)
+    }
+
+    static func opensDownloads(_ request: UNNotificationRequest, action: String) -> Bool {
+        guard action == UNNotificationDefaultActionIdentifier else { return false }
+        let content = request.content
+        if let route = content.userInfo[routeKey] as? String { return route == downloadsRoute }
+        // 旧版本的逐本通知和续传通知可能没有 route。
+        return content.threadIdentifier == threadID || request.identifier == "download-recovery-progress"
+            || DownloadNotificationReconciler.infer(identifier: request.identifier, title: content.title, body: content.body) != nil
     }
 }

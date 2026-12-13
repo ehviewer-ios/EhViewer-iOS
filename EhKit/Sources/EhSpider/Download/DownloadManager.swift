@@ -106,16 +106,14 @@ public final class DownloadManager {
             if let label = info.label, knownLabels.insert(label).inserted {
                 if let added = try? database.addDownloadLabel(label) { labels.append(added) }
             }
-            if info.gid == activeGid, let running = existingInfos[info.gid] {
-                info.state = running.state
+            if (info.gid == activeGid || waiting.contains(info.gid)), let running = existingInfos[info.gid] {
+                info.state = info.gid == activeGid ? running.state : DownloadInfo.stateWait
                 info.finished = running.finished
                 info.downloaded = running.downloaded
                 info.total = running.total
                 info.legacy = running.legacy
                 info.speed = running.speed
                 info.remaining = running.remaining
-            } else if waiting.contains(info.gid) {
-                info.state = DownloadInfo.stateWait
             } else if restorePending, info.state == DownloadInfo.stateWait || info.state == DownloadInfo.stateDownload {
                 info.state = DownloadInfo.stateWait
                 pending.append(info.gid)
@@ -242,7 +240,8 @@ public final class DownloadManager {
             info.state = DownloadInfo.stateDownload
             info.speed = -1
             info.remaining = -1
-            info.total = -1
+            // 沿用入队时已知的页数，加载器发出 pageCount 时再校正。
+            if info.total <= 0 { info.total = -1 }
             info.finished = 0
             info.downloaded = 0
             info.legacy = -1
@@ -371,10 +370,14 @@ public final class DownloadManager {
     /// 对应 `startDownload(GalleryInfo, label)`
     public func startDownload(_ galleryInfo: GalleryInfo, label: String?) {
         if currentGid == galleryInfo.gid { return }
+        let pages = (1...SpiderInfo.maxPages).contains(galleryInfo.pages) ? galleryInfo.pages : 0
         if let info = infos[galleryInfo.gid] {
             if info.archiveUri != nil { return }
             if info.state != DownloadInfo.stateWait {
-                update(info.gid, persist: true) { $0.state = DownloadInfo.stateWait }
+                update(info.gid, persist: true) {
+                    $0.state = DownloadInfo.stateWait
+                    if $0.total <= 0 { $0.total = pages }
+                }
                 waitList.append(info.gid)
                 ensureDownload()
             }
@@ -382,7 +385,8 @@ public final class DownloadManager {
         }
         // 与 Android 不同：标签不存在时自动创建（Android 静默放弃）
         ensureLabelExists(label)
-        let info = DownloadInfo(galleryInfo, state: DownloadInfo.stateWait, time: now(), label: label)
+        var info = DownloadInfo(galleryInfo, state: DownloadInfo.stateWait, time: now(), label: label)
+        info.total = pages
         infos[info.gid] = info
         order.insert(info.gid, at: 0)
         waitList.append(info.gid)

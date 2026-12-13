@@ -559,8 +559,6 @@ final class ContinuedDownloadSession {
             let pages: Int64
             if let info, info.total > 0 {
                 pages = Int64(info.total)
-            } else if let info, info.galleryInfo.pages > 0 {
-                pages = Int64(info.galleryInfo.pages)
             } else if let cached = galleryWeights[gid] {
                 pages = max(cached / Self.unitsPerPage, 1)
             } else {
@@ -617,9 +615,7 @@ final class ContinuedDownloadSession {
 
         // 等待归档状态时任务可能已到期。旧任务不得覆盖新任务或暂停提示。
         guard Self.current === self, !Task.isCancelled else { return false }
-        let safeTotal = max(totalUnits, 1)
-        let clampedDone = min(doneUnits, safeTotal)
-        reported.update(processed: clampedDone, total: safeTotal)
+        reported.update(processed: doneUnits, total: totalUnits)
         if task.progress.completedUnitCount != reported.completedUnits {
             task.progress.completedUnitCount = reported.completedUnits
         }
@@ -637,7 +633,7 @@ final class ContinuedDownloadSession {
         st.batchTotal = totalItems
         st.batchCompleted = completedItems
         st.batchFailed = failedItems
-        st.overallFraction = Double(clampedDone) / Double(safeTotal)
+        st.overallFraction = reported.fraction
 
         let currentIndex = min(completedItems + failedItems + 1, max(totalItems, 1))
         let (title, subtitle) = Self.describe(
@@ -654,8 +650,9 @@ final class ContinuedDownloadSession {
         }
         if UIApplication.shared.applicationState == .background, Date().timeIntervalSince(lastBackgroundLog) >= 30 {
             lastBackgroundLog = Date()
-            let systemPercent = reported.completedUnits * 100 / DownloadTaskProgress.totalUnits
-            BackgroundDownloads.log("后台下载中：\(title)，本次接收 \(dm.receivedBytes) B，队列 \(clampedDone * 100 / safeTotal)%，系统 \(systemPercent)%")
+            let queuePercent = Int((reported.fraction * 100).rounded())
+            let systemPercent = Int((task.progress.fractionCompleted * 100).rounded())
+            BackgroundDownloads.log("后台下载中：\(title)，本次接收 \(dm.receivedBytes) B，队列 \(queuePercent)%，系统 \(systemPercent)%")
         }
         return dm.hasActiveDownloads || lastActiveArchiveCount > 0 || !st.importingArchiveGids.isEmpty
     }

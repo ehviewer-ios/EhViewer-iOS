@@ -24,14 +24,16 @@ struct HistoryTab: View {
     private enum ClearScope { case today, all }
 
     var body: some View {
+        let matches = filtered
         NavigationStack(path: $path) {
-            content
+            content(matches)
                 .navigationTitle("历史")
                 .navigationBarTitleDisplayMode(.inline)
                 .submittedSearch(
                     search,
                     committed: { committedQuery },
                     prompt: "搜索历史",
+                    resultText: "\(matches.count) 条结果",
                     onSubmit: { committedQuery = $0.trimmingCharacters(in: .whitespacesAndNewlines) },
                     onClear: { committedQuery = "" }
                 )
@@ -151,15 +153,15 @@ struct HistoryTab: View {
         return .earlier
     }
 
-    private var groups: [(Bucket, [HistoryInfo])] {
-        let dict = Dictionary(grouping: filtered, by: bucket)
+    private func groups(_ matches: [HistoryInfo]) -> [(Bucket, [HistoryInfo])] {
+        let dict = Dictionary(grouping: matches, by: bucket)
         return Bucket.allCases.compactMap { b in dict[b].map { (b, $0) } }
     }
 
     // MARK: 内容
 
     @ViewBuilder
-    private var content: some View {
+    private func content(_ matches: [HistoryInfo]) -> some View {
         if !loaded {
             ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let loadError, history.isEmpty {
@@ -170,7 +172,7 @@ struct HistoryTab: View {
             }
         } else if history.isEmpty {
             EmptyStateView(title: "没有浏览历史", systemImage: "clock", message: "打开过的画廊会显示在这里。")
-        } else if filtered.isEmpty {
+        } else if matches.isEmpty {
             ContentUnavailableView {
                 Label("没有“\(activeQuery)”的历史记录", systemImage: "magnifyingglass")
             } actions: {
@@ -181,13 +183,13 @@ struct HistoryTab: View {
         } else {
             List {
                 if !committedQuery.isEmpty, !search.isPresented {
-                    ResultSummaryBar(text: "\(filtered.count) 条结果", resetTitle: "清除搜索") {
+                    ResultSummaryBar(text: "\(matches.count) 条结果", resetTitle: "清除搜索") {
                         committedQuery = ""
                     }
                     .listRowSeparator(.hidden)
                     .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 16))
                 }
-                ForEach(groups, id: \.0) { bucket, items in
+                ForEach(groups(matches), id: \.0) { bucket, items in
                     Section(bucket.title) {
                         ForEach(items) { h in
                             row(h, bucket: bucket)

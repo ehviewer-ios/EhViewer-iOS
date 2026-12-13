@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 提交式搜索框的状态（画廊列表、下载列表共用）。交互约定见 docs/APP_DESIGN.md「交互规范」：
+/// 提交式搜索框的状态（浏览、收藏、下载、历史共用）。交互约定见 docs/APP_DESIGN.md「交互规范」：
 /// - 摆放见 `ListSearch`：搜索栏在列表顶部、下滑时收起；导航栏的搜索按钮（`present()`）随时可打开
 /// - 提交（键盘搜索键、点搜索历史）后收起搜索框，让导航栏按钮恢复显示；搜索框保留已生效的搜索词
 /// - 取消：恢复为已生效的搜索词；用户清空搜索框后再取消，则清除搜索
@@ -38,17 +38,19 @@ extension View {
     /// 提交式搜索框。
     /// - Parameters:
     ///   - committed: 已生效条件对应的搜索词，每次调用读取最新值
+    ///   - resultText: 搜索栏收起后与搜索词一起显示的结果数
     ///   - onSubmit: 用户按了键盘搜索键（之后自动收起搜索框）
     ///   - onClear: 用户清空搜索框后取消
     ///   - onEdit: 编辑中文字变化（含开始编辑时），用于建议或实时筛选
     ///   - onEndEditing: 退出编辑
     ///   - onSync: 搜索框写回已生效的搜索词之后
     func submittedSearch(_ state: SubmittedSearchState, committed: @escaping () -> String, prompt: String,
+                         resultText: String?,
                          onSubmit: @escaping (String) -> Void, onClear: @escaping () -> Void,
                          onEdit: @escaping (String) -> Void = { _ in },
                          onEndEditing: @escaping () -> Void = {},
                          onSync: @escaping () -> Void = {}) -> some View {
-        modifier(SubmittedSearchModifier(state: state, committed: committed, prompt: prompt,
+        modifier(SubmittedSearchModifier(state: state, committed: committed, prompt: prompt, resultText: resultText,
                                          onSubmit: onSubmit, onClear: onClear, onEdit: onEdit,
                                          onEndEditing: onEndEditing, onSync: onSync))
     }
@@ -58,6 +60,7 @@ private struct SubmittedSearchModifier: ViewModifier {
     @Bindable var state: SubmittedSearchState
     let committed: () -> String
     let prompt: String
+    let resultText: String?
     let onSubmit: (String) -> Void
     let onClear: () -> Void
     let onEdit: (String) -> Void
@@ -65,7 +68,9 @@ private struct SubmittedSearchModifier: ViewModifier {
     let onSync: () -> Void
 
     func body(content: Content) -> some View {
+        let query = committed()
         content
+            .modifier(SearchSummaryBar(query: state.isPresented ? "" : query, resultText: resultText))
             .searchable(text: $state.text, isPresented: $state.isPresented,
                         placement: ListSearch.placement, prompt: Text(prompt))
             .onSubmit(of: .search) {
@@ -75,7 +80,7 @@ private struct SubmittedSearchModifier: ViewModifier {
             .onChange(of: state.text) { _, text in textChanged(text) }
             .onChange(of: state.isPresented) { _, active in presentationChanged(active) }
             // 条件在别处被改变（筛选、快速搜索、重置等）时，搜索框随之更新
-            .onChange(of: committed()) { _, _ in
+            .onChange(of: query) { _, _ in
                 if !state.isPresented { scheduleSync() }
             }
             // 出现后再写入（初始化时就有文字的话，系统会一直显示搜索范围栏）
@@ -154,5 +159,87 @@ private struct SubmittedSearchModifier: ViewModifier {
         guard state.text != text else { return }
         state.programmaticText = text
         state.text = text
+    }
+}
+
+/// 搜索栏收起后，在导航栏下方保留一行已提交的搜索词和结果数。
+private struct SearchSummaryBar: ViewModifier {
+    let query: String
+    let resultText: String?
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @ScaledMetric(relativeTo: .footnote) private var revealOffset: CGFloat = 40
+    @State private var isScrolled = false
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18, *) {
+            bar(content, show: isScrolled && !query.isEmpty)
+                .onScrollGeometryChange(for: Bool.self) { geometry in
+                    // 系统收起搜索框时顶部留白也在变化。等列表再滚过一行，避开这段变化。
+                    geometry.contentOffset.y + geometry.contentInsets.top > revealOffset
+                } action: { _, scrolled in
+                    isScrolled = scrolled
+                }
+        } else {
+            // iOS 17 无滚动几何回调，提交后常驻，编辑时隐藏。
+            bar(content, show: !query.isEmpty)
+        }
+    }
+
+    @ViewBuilder
+    private func bar(_ content: Content, show: Bool) -> some View {
+        let list = content.environment(\.isSearchCountPinned, show && visibleCount != nil)
+        if #available(iOS 26, *) {
+            list.safeAreaBar(edge: .top, spacing: 0) {
+                fadingSummary(show: show)
+            }
+        } else {
+            list.safeAreaInset(edge: .top, spacing: 0) {
+                fadingSummary(show: show, topPadding: 4)
+                    .background(.bar, ignoresSafeAreaEdges: [])
+            }
+        }
+    }
+
+    /// 只对摘要做淡入淡出，避免动画改变列表的滚动位置。
+    private func fadingSummary(show: Bool, topPadding: CGFloat = 0) -> some View {
+        VStack(spacing: 0) {
+            if show {
+                summary
+                    .padding(.top, topPadding)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: isScrolled)
+    }
+
+    private var visibleCount: String? {
+        typeSize.isAccessibilitySize ? nil : resultText
+    }
+
+    private var summary: some View {
+        HStack(spacing: 7) {
+            Text("搜索")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize()
+            Text(verbatim: query)
+                .font(.footnote.weight(.medium))
+                .truncationMode(.middle)
+            Spacer(minLength: 10)
+            if let visibleCount {
+                Text(visibleCount)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+            }
+        }
+        .lineLimit(1)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 6)
+        .readableListWidth()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text("当前搜索：\(query)"))
+        .accessibilityValue(Text(verbatim: resultText ?? ""))
+        .accessibilityIdentifier("search-summary")
     }
 }

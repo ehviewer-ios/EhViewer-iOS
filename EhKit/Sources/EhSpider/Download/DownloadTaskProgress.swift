@@ -5,22 +5,16 @@ import Foundation
 public struct DownloadTaskProgress: Sendable {
     /// 同一个 Progress 的总量保持不变，最后一个单位留给任务收尾。
     public static let totalUnits: Int64 = 1_000_000_000
-    public private(set) var completedUnits: Int64 = 0
-    private var previousProcessed: Int64 = 0
-    private var fraction = 0.0
+    public private(set) var fraction = 0.0
+    public var completedUnits: Int64 {
+        min(Int64((fraction * Double(Self.totalUnits)).rounded()), Self.totalUnits - 1)
+    }
 
     public init() {}
 
-    /// 新画廊入队或真实页数替换估计值后，把剩余进度分给剩余工作。
-    /// 仅按新处理的工作量推进，避免回退后长时间停在旧进度，也不把等待时间算作进度。
+    /// 每次按当前队列重新计算。追加画廊、修正页数或重试时，旧百分比不再适用。
     public mutating func update(processed: Int64, total: Int64) {
-        guard total > 0, processed >= 0, processed < total else { return }
-        let delta = processed - previousProcessed
-        previousProcessed = processed
-        guard delta > 0 else { return }
-        let remaining = total - processed
-        fraction += (1 - fraction) * Double(delta) / Double(remaining + delta)
-        completedUnits = min(Int64((fraction * Double(Self.totalUnits)).rounded()), Self.totalUnits - 1)
+        fraction = total > 0 ? Double(min(max(processed, 0), total)) / Double(total) : 0
     }
 
     /// 后台续传只显示当前项和剩余数量，不包含标题、地址或旧任务的错误。

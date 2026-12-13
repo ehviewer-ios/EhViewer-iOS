@@ -80,11 +80,23 @@ struct FilterChip: View {
     }
 }
 
+extension EnvironmentValues {
+    /// 导航栏下方已显示结果数，列表内的同一计数可以隐藏。
+    @Entry var isSearchCountPinned = false
+}
+
 /// 轻量列表结果摘要行（无厚重灰底卡片，避免与顶部搜索栏视觉重复）
 struct ResultSummaryBar: View {
     let text: String?
     var resetTitle: String?
     var onReset: (() -> Void)?
+    @Environment(\.isSearchCountPinned) private var isCountPinned
+
+    /// 站点未给出总数时，分页列表只能报告已加载的条数。
+    static func onlineCount(_ count: String?, loaded: Int) -> String? {
+        if let count, !count.isEmpty { return "约 \(count) 个结果" }
+        return loaded > 0 ? "已加载 \(loaded) 项" : nil
+    }
 
     var body: some View {
         HStack(spacing: 8) {
@@ -93,6 +105,9 @@ struct ResultSummaryBar: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    // 保留行高，避免慢速滚动时列表跳动；重置按钮仍可用。
+                    .opacity(isCountPinned ? 0 : 1)
+                    .animation(isCountPinned ? nil : .easeIn(duration: 0.16), value: isCountPinned)
             }
             Spacer(minLength: 8)
             if let resetTitle, let onReset {

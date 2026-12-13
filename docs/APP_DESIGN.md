@@ -58,9 +58,10 @@ iPad：同一套 TabView（iOS 18 起可 `.tabViewStyle(.sidebarAdaptable)`，�
 
 ## 后台与系统集成
 - 下载（`Core/BackgroundDownloads.swift`）：
-  - iOS 26+ 在开始下载或即将离开 App 时提交 `BGContinuedProcessingTask`（标识 `<Bundle ID>.continuedDownload.<UUID>`）。每秒按实际完成页数和并发页已接收字节占比更新进度。图片长度未知时仅计入已完成的页。每个归档按 50 页加权。系统进度条总量固定。队列扩充或页数估计变化时，按剩余工作量分配进度条的剩余部分。应用内总览仍显示当前队列的实际加权比例。
+  - iOS 26+ 在开始下载或即将离开 App 时提交 `BGContinuedProcessingTask`（标识 `<Bundle ID>.continuedDownload.<UUID>`）。实时活动进度圈和下载页总览每秒共用同一个队列进度。已完成页和并发页已接收的字节比例计入进度。图片长度未知时仅计入已完成的页。画廊入队时保留已知页数，未知时暂按 30 页估算。每个归档按 50 页加权。追加任务、校正页数或重试时重新计算比例，允许百分比下降。系统进度总量固定，最后一个单位留到任务结束时上报。
   - 实时活动显示当前进度和本轮成功、失败项数。系统结束实时活动时，先将标题更新为暂停或结束。没有实时活动时，在有限后台时间或 `BGProcessingTask` 续传期间每 5 秒检查进度。内容变化时静默更新同一条通知，显示本轮统计、页数、等待数量和归档状态。回到前台或实时活动接管时清除静默进度。
   - 画廊和归档共用一个下载批次。按画廊编号记录最后一次结果，重试时移除旧结果。队列空闲且归档已结束导入后，后台只提醒一次。静默进度与最终汇总共用 `download-all`，由 `kind` 区分。新一轮下载开始时清理旧汇总和旧版逐本成功通知。配额耗尽和系统暂停仍单独提醒。首次开始下载时请求通知权限。
+  - 下载通知由 `DownloadNotifier` 接收默认点开操作，兼容旧版通知标识。系统实时活动通过 `NSUserActivityTypeLiveActivity` 接入。当前只有下载使用实时活动。两个入口都先在 `Router` 记录请求。场景活跃且应用解锁后，根视图收起弹窗、关闭阅读器并回到下载列表。普通唤醒和划掉通知保留原页面。
   - 普通下载默认连续 12 秒无新数据时取消本次图片请求，手动指定超时时沿用指定值。先下载后续页再补慢页。最后一张缺图超时且还有其他画廊时，当前画廊可以移到队尾一次。下载管理器在内存中保留换节点参数和重试次数。再次轮到该画廊时，先检查本地图片，再对同一站点、同一页的缺图接续重试。手动停止或退出进程后清除这些参数。阅读模式单独加载时不使用此超时策略。
   - 进入后台保存队列，提前登记需联网的 `BGProcessingTask`（标识 `<Bundle ID>.download`）。没有持续处理任务时申请有限的后台时间。时间耗尽时暂停，待系统允许续跑或回到前台时恢复。持续任务延迟获批时也会恢复。手动停止的任务不自动恢复。
   - 下载诊断 `Library/Caches/download.log` 记录页码、请求耗时、接收字节、错误类型、网络状态和后台任务交接。避免写入标题、地址和响应正文。
@@ -81,11 +82,13 @@ iPad：同一套 TabView（iOS 18 起可 `.tabViewStyle(.sidebarAdaptable)`，�
 - 可点的行用 `Button(.plain)` / `NavigationLink`，不用 `onTapGesture`；触控区 ≥ 44pt；不写死字号；图标按钮有 `accessibilityLabel`；选中态加 `.isSelected`。
 - 只有不可撤销且有代价的操作才确认（删除文件、消耗 GP）；`confirmationDialog` 标题简短、说明放 `message`；菜单中破坏性项放末尾 Section。
 - 系统权限（通知、相册、相机、本地网络）在用户首次触发相关功能时请求，被拒后提供"前往设置"。
-- 跨 Tab 跳转用 `model.router.requestedTab` / `model.showDownloads()`；页面跳转用 `model.router.pendingRoute`。
+- 标签栏绑定 `model.router.tabSelection`。跨标签跳转用 `model.router.selectedTab` 或 `model.showDownloads()`。页面跳转用 `model.router.pendingRoute`。
 - 列表页（画廊列表、下载、收藏、历史）的搜索栏在列表顶部，下滑时随导航栏收起（`.navigationBarDrawer(displayMode: .automatic)`，见 `Components/ListSearch.swift`）；导航栏另有搜索按钮（`ListSearchButton`），翻到多深都能一点打开搜索栏修改搜索词。没有用 iOS 26 的 `searchToolbarBehavior(.minimize)`：在标签栏 App 中点展开后的关闭按钮无法退出搜索（iOS 27.2 实测，最小示例可复现）。
-- 画廊列表与下载列表的搜索共用 `Components/SubmittedSearch.swift`（`SubmittedSearchState` + `.submittedSearch`）：
+- 浏览、收藏、下载和历史共用 `Components/SubmittedSearch.swift`（`SubmittedSearchState` + `.submittedSearch`）：
   - 提交后收起搜索框，让导航栏按钮恢复显示；搜索框保留当前条件对应的搜索词。标签、上传者页使用站点搜索语法，如 `female:"big breasts$"`，获得焦点时光标在末尾，可直接追加条件。
-  - 取消编辑不改变列表；清空搜索框后取消则回到初始列表（也可用条件栏的“重置”）。
+  - 搜索栏随滚动收起后，在导航栏下方显示单行摘要。左侧显示“搜索”和已提交的搜索词，长词省略中间部分。右侧显示结果数，站点未提供总数时显示已加载条数。本地列表显示匹配数。使用辅助功能大字号时优先显示搜索词，旁白仍可读出完整搜索词和结果数。
+  - iOS 26 起用 `safeAreaBar`，旧系统用 `safeAreaInset`。iOS 18 起，搜索框收起后再滚过约一行，摘要用 0.2 秒淡入。向上翻回首行时淡出。iOS 17 提交后常驻。编辑或清空搜索时隐藏摘要。
+  - 取消编辑恢复已提交的搜索词。清空搜索框后取消则清除文本搜索，保留画廊列表的分类和高级筛选。
   - 建议面板由列表自己绘制（`BrowseSearchSuggestions`），不用系统的 `.searchSuggestions`，因为系统面板中点按任何一行都会直接提交。点搜索历史直接搜索；点标签建议只替换输入末尾的关键字、不提交（同 Android），便于组合多个标签。
 - 下载列表：
   - 点击行阅读，点击封面进入详情（与 Android 一致）。

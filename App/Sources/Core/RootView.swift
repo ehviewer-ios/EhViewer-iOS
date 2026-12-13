@@ -1,13 +1,13 @@
 import SwiftUI
+import WidgetKit
 import EhCore
 
 /// 根视图：五个标签页。见 docs/APP_DESIGN.md「导航」
 struct RootView: View {
     @Environment(AppModel.self) private var model
-    // 调试：启动参数 -EHInitialTab favorites|downloads|history|me
+    @Environment(\.scenePhase) private var scenePhase
     @State private var debugWebSignIn = false
     @State private var startupAlertDismissed = false
-    @State private var tab: AppTab = AppTab(debugName: UserDefaults.standard.string(forKey: "EHInitialTab")) ?? .browse
 
     enum AppTab: Hashable {
         case browse, favorites, downloads, history, me
@@ -30,6 +30,11 @@ struct RootView: View {
         // 应用锁、隐私遮罩、轻提示位于顶层覆盖窗口（盖住 sheet 与阅读器）
         .background(OverlayWindowInstaller(model: model))
         .onOpenURL { model.handleOpenURL($0) }
+        // 当前只有后台下载创建系统实时活动。它的点击不经过本地通知代理。
+        .onContinueUserActivity(NSUserActivityTypeLiveActivity) { _ in
+            DownloadLog.write("点开下载实时活动")
+            model.router.pendingDownloadNotification = true
+        }
         .task { DownloadNotifier.shared.start(model) }
         .task {
             // 调试：启动参数 -EHDebugRoute settings:eh|topList|news|transfer|myTags
@@ -60,16 +65,14 @@ struct RootView: View {
                 }
             }
         }
-        .onChange(of: model.router.requestedTab, initial: true) { _, t in
-            if let t {
-                tab = t
-                model.router.requestedTab = nil
-            }
+        .onChange(of: model.router.pendingDownloadNotification && scenePhase == .active && !model.lock.isLocked,
+                  initial: true) { _, ready in
+            if ready { model.openPendingDownloadNotification(isActive: scenePhase == .active) }
         }
         .onChange(of: model.router.pendingRoute) { _, route in
             if route != nil {
                 model.router.dismissSheetsTick &+= 1
-                tab = .browse
+                model.router.selectedTab = .browse
             }
         }
         .sheet(isPresented: $debugWebSignIn) {
@@ -91,23 +94,11 @@ struct RootView: View {
         }
     }
 
-    private var tabSelection: Binding<AppTab> {
-        Binding(
-            get: { tab },
-            set: { next in
-                if next == tab {
-                    model.router.requestPopToRoot(next)
-                } else {
-                    tab = next
-                }
-            }
-        )
-    }
-
     /// iOS 18+ 使用新 Tab API：iPhone 为标签栏，iPad 可切换为侧边栏
     @ViewBuilder private var tabs: some View {
+        @Bindable var router = model.router
         if #available(iOS 18, *) {
-            TabView(selection: tabSelection) {
+            TabView(selection: $router.tabSelection) {
                 Tab("浏览", systemImage: "square.grid.2x2", value: AppTab.browse) { BrowseTab() }
                 Tab("收藏", systemImage: "heart", value: AppTab.favorites) { FavoritesTab() }
                 Tab("下载", systemImage: "arrow.down.circle", value: AppTab.downloads) { DownloadsTab() }
@@ -116,7 +107,7 @@ struct RootView: View {
             }
             .tabViewStyle(.sidebarAdaptable)
         } else {
-            TabView(selection: tabSelection) {
+            TabView(selection: $router.tabSelection) {
                 BrowseTab()
                     .tabItem { Label("浏览", systemImage: "square.grid.2x2") }
                     .tag(AppTab.browse)

@@ -67,6 +67,7 @@ struct DownloadsTab: View {
                 .toolbar { toolbarContent(visible) }
                 .toolbar(isEditing ? .hidden : .automatic, for: .tabBar)
                 .submittedSearch(search, committed: { committedQuery }, prompt: "搜索标题或标签",
+                                 resultText: visible.isEmpty ? nil : "\(visible.count) 项",
                                  onSubmit: { committedQuery = $0.trimmingCharacters(in: .whitespacesAndNewlines) },
                                  onClear: { committedQuery = "" },
                                  onEdit: { updateTagSuggestions($0) },
@@ -122,7 +123,13 @@ struct DownloadsTab: View {
         }
         .navigate(appendingTo: $path)
         .popToRoot(for: .downloads, path: $path)
+        .onChange(of: model.router.popToRootTick) { _, _ in
+            guard model.router.popToRootTab == .downloads else { return }
+            showLabels = false
+        }
         .onChange(of: model.router.dismissSheetsTick) { _, _ in
+            downloadReport = nil
+            showImporter = false
             exportRequest = nil
             sharedCBZ = nil
         }

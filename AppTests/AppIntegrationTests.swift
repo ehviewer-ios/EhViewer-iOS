@@ -1,5 +1,7 @@
 import Testing
 import UIKit
+import UserNotifications
+import WidgetKit
 import EhCore
 import EhStorage
 import EhNetwork
@@ -21,8 +23,9 @@ private struct OfflineTestTransport: HTTPTransport {
     private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     private let suite = UUID().uuidString
 
-    private func fixture() throws -> AppModel {
+    private func fixture(locked: Bool = false) throws -> AppModel {
         let settings = try #require(EhSettings(suiteName: suite))
+        settings.enableFingerprint = locked
         let model = AppModel(directories: AppDirectories(root: root), settings: settings,
                              database: try .inMemory(), transport: OfflineTestTransport(), startServices: false)
         #expect(model.startupError == nil)
@@ -32,6 +35,65 @@ private struct OfflineTestTransport: HTTPTransport {
     private func cleanup() {
         UserDefaults.standard.removePersistentDomain(forName: suite)
         try? FileManager.default.removeItem(at: root)
+    }
+
+    @Test("下载通知只响应点开操作，兼容旧版进度、逐本结果和异常提醒")
+    func downloadNotificationActions() {
+        func opens(_ id: String, route: String? = nil, action: String = UNNotificationDefaultActionIdentifier) -> Bool {
+            let content = UNMutableNotificationContent()
+            if let route { content.userInfo["route"] = route }
+            let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
+            return DownloadNotifier.opensDownloads(request, action: action)
+        }
+        for id in ["download-all", "download-recovery-progress", "download-42", "archive-17",
+                   "download-suspended", "download-509"] {
+            #expect(opens(id))
+            #expect(!opens(id, route: "downloads", action: UNNotificationDismissActionIdentifier))
+        }
+        #expect(opens("new", route: "downloads"))
+        #expect(!opens("download-all", route: "other"))
+        #expect(!opens("other"))
+        let activities = Bundle.main.object(forInfoDictionaryKey: "NSUserActivityTypes") as? [String]
+        #expect(activities?.contains(NSUserActivityTypeLiveActivity) == true)
+    }
+
+    @Test("下载通知等待前台解锁，收起阅读器并回到下载列表，普通唤醒不跳转")
+    func downloadNotificationRouting() throws {
+        defer { cleanup() }
+        let model = try fixture(locked: true)
+        let router = model.router
+        router.selectedTab = .me
+        model.openPendingDownloadNotification(isActive: true)
+        #expect(router.selectedTab == .me)
+        let reader = ReaderRequest(source: .archive(root, title: "Forest"))
+        model.readerRequest = reader
+        router.pendingRoute = .settings(.about)
+        router.pendingDownloadNotification = true
+        model.openPendingDownloadNotification(isActive: false)
+        #expect(router.selectedTab == .me)
+        #expect(router.pendingDownloadNotification)
+        #expect(model.lock.isLocked)
+        model.openPendingDownloadNotification(isActive: true)
+        #expect(router.pendingDownloadNotification)
+        #expect(model.readerRequest == reader)
+        model.lock.isEnabled = false
+        model.openPendingDownloadNotification(isActive: true)
+        #expect(router.selectedTab == .downloads)
+        #expect(model.readerRequest == nil)
+        #expect(router.pendingRoute == nil)
+        #expect(router.dismissSheetsTick == 1)
+        #expect(router.popToRootTab == .downloads)
+        #expect(router.popToRootTick == 1)
+        #expect(!router.pendingDownloadNotification)
+        model.openPendingDownloadNotification(isActive: true)
+        #expect(router.popToRootTick == 1)
+        router.pendingDownloadNotification = true
+        model.openPendingDownloadNotification(isActive: true)
+        #expect(router.popToRootTick == 2)
+        router.tabSelection = .history
+        #expect(router.selectedTab == .history)
+        router.tabSelection = .history
+        #expect(router.popToRootTab == .history)
     }
 
     private func album(_ model: AppModel) async throws -> DownloadInfo {

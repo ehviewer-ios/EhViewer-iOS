@@ -664,8 +664,22 @@ final class AppModel {
 final class Router {
     /// 外部链接打开的画廊，由根视图监听并展示
     var pendingRoute: Route?
-    /// 请求切换到某个标签页（由根视图监听并清空）
-    var requestedTab: RootView.AppTab?
+    /// 标签栏直接绑定路由中的选择，冷启动或恢复场景时无需转交给视图的临时状态。
+    var selectedTab: RootView.AppTab = RootView.AppTab(debugName: UserDefaults.standard.string(forKey: "EHInitialTab")) ?? .browse
+    /// 冷启动或解锁期间保留通知点击，待根视图可以跳转时清空。
+    var pendingDownloadNotification = false
+
+    /// 仅用户重复点选标签栏时返回根页面。外部路由自行决定是否重置导航栈。
+    var tabSelection: RootView.AppTab {
+        get { selectedTab }
+        set {
+            if selectedTab == newValue {
+                requestPopToRoot(newValue)
+            } else {
+                selectedTab = newValue
+            }
+        }
+    }
     /// 重复点击当前标签页时，通知对应 Tab 退回根视图
     private(set) var popToRootTab: RootView.AppTab?
     private(set) var popToRootTick = 0
@@ -682,7 +696,17 @@ extension AppModel {
     /// 切换到“下载”标签页（会关闭阅读器）
     func showDownloads() {
         readerRequest = nil
-        router.requestedTab = .downloads
+        router.selectedTab = .downloads
+    }
+
+    /// 下载通知等到场景活跃且应用解锁后再执行，避免冷启动、后台恢复或阅读器挡住下载列表。
+    func openPendingDownloadNotification(isActive: Bool) {
+        guard router.pendingDownloadNotification, isActive, !lock.isLocked else { return }
+        router.pendingDownloadNotification = false
+        router.pendingRoute = nil
+        router.dismissSheetsTick &+= 1
+        router.requestPopToRoot(.downloads)
+        showDownloads()
     }
 }
 

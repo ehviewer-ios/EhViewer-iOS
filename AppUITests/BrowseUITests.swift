@@ -203,9 +203,11 @@ final class BrowseUITests: XCTestCase {
     // MARK: 搜索栏随滚动收起；翻到列表很后面时用导航栏的搜索按钮直接修改搜索词
 
     func testSearchButtonWhenScrolled() {
+        let summary = element("search-summary")
         XCTAssertTrue(firstGallery.waitForExistence(timeout: 30))
         snap("7-home-top")
         scrollFar()
+        XCTAssertFalse(summary.exists, "没有搜索词时不应显示摘要")
         snap("7-home-scrolled")
         tapSearchButton()
         let field = app.searchFields.firstMatch
@@ -217,13 +219,28 @@ final class BrowseUITests: XCTestCase {
         snap("7-submitted")
         XCTAssertTrue(app.buttons["重置"].isHittable, "新的搜索结果应从顶部开始")
         XCTAssertEqual(app.searchFields.firstMatch.value as? String, "chinese")
+        if #available(iOS 18, *) {
+            XCTAssertFalse(summary.exists, "列表顶部已有搜索框")
+            // 轻轻拖动后停住，避免惯性把列表带过首行。
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6))
+            start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -28)),
+                        withVelocity: .slow, thenHoldForDuration: 0.3)
+            XCTAssertFalse(summary.exists, "刚开始滚动时不应弹出摘要")
+        }
 
-        // 翻到搜索结果很后面：搜索按钮打开的搜索栏显示当前搜索词
+        // 翻到搜索结果很后面：摘要保留已提交的词和结果数，打开搜索栏后隐藏
         scrollFar()
+        XCTAssertTrue(summary.waitForExistence(timeout: 5))
+        XCTAssertEqual(summary.label, "当前搜索：chinese")
+        let count = summary.value as? String ?? ""
+        XCTAssertTrue(count.hasSuffix("个结果") || count.hasPrefix("已加载"), "缺少结果数：\(count)")
+        XCTAssertTrue(app.navigationBars.buttons["搜索"].isHittable)
+        XCTAssertTrue(app.navigationBars.buttons["快速搜索"].isHittable)
         snap("7-results-scrolled")
         tapSearchButton()
         XCTAssertTrue(app.searchFields.firstMatch.waitForExistence(timeout: 5))
         XCTAssertEqual(app.searchFields.firstMatch.value as? String, "chinese")
+        XCTAssertFalse(summary.exists)
         snap("7-results-search")
         // 取消：留在原来的位置，搜索不变
         cancelSearch()
@@ -231,6 +248,7 @@ final class BrowseUITests: XCTestCase {
         snap("7-results-cancelled")
         let reset = app.buttons["重置"]
         XCTAssertFalse(reset.exists && reset.isHittable, "取消后应留在原来的位置")
+        XCTAssertEqual(summary.label, "当前搜索：chinese")
         XCTAssertTrue(app.navigationBars.buttons["快速搜索"].exists)
 
         // 再次打开，追加条件后提交
@@ -243,6 +261,9 @@ final class BrowseUITests: XCTestCase {
         snap("7-refined")
         XCTAssertEqual(app.searchFields.firstMatch.value as? String, "chinese -zzqqxx")
         XCTAssertTrue(app.buttons["重置"].isHittable, "新的搜索结果应从顶部开始")
+        if #available(iOS 18, *) {
+            XCTAssertFalse(summary.exists, "再次提交后不应保留原搜索词的摘要")
+        }
 
         // 收藏、下载、历史同样有搜索按钮
         for tab in ["收藏", "下载", "历史"] {
