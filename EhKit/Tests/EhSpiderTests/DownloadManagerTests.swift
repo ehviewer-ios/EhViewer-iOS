@@ -98,8 +98,9 @@ final class TestClock: @unchecked Sendable {
         #expect(SpiderInfo.read(contentsOf: dir.appendingPathComponent(".ehviewer"))?.pages == 4)
         // 历史记录
         #expect(try f.db.allHistory().count == 2)
-        // 注册表已释放
-        #expect(await f.registry.activeCount == 0)
+        // 完成状态先于异步释放生效，等待注册表清空。
+        let registry = f.registry
+        #expect(await eventuallyAsync { @Sendable in await registry.activeCount == 0 })
 
         var seen: [DownloadEvent] = []
         for await e in events {

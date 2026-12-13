@@ -31,7 +31,13 @@ import Testing
     static func sampleResponse() -> [UInt8] {
         var m: [UInt8] = [0xab, 0xcd, 0x81, 0x80, 0, 1, 0, 4, 0, 0, 0, 0]
         // question at offset 12
-        m += [3] + Array("www".utf8) + [7] + Array("example".utf8) + [3] + Array("org".utf8) + [0, 0, 1, 0, 1]
+        m.append(3)
+        m.append(contentsOf: "www".utf8)
+        m.append(7)
+        m.append(contentsOf: "example".utf8)
+        m.append(3)
+        m.append(contentsOf: "org".utf8)
+        m += [0, 0, 1, 0, 1]
         // CNAME: name ptr 12, type 5, class 1, ttl 300, rdata = ptr to "example.org" (offset 16)
         m += [0xc0, 12, 0, 5, 0, 1, 0, 0, 0x01, 0x2c, 0, 2, 0xc0, 16]
         // A example.org (ptr 16) ttl 120 1.2.3.4
