@@ -60,14 +60,24 @@ struct GalleryContextMenu: View {
     @Environment(AppModel.self) private var model
     @Environment(\.navigate) private var navigate
     let info: GalleryInfo
+    /// 自定义阅读动作；nil 时直接调用 `model.openReader(info)`
+    var onRead: (() -> Void)? = nil
+    /// 查看详情动作；非 nil 时在“阅读”下方展示“详情”项（用于点击行直接阅读的列表，如历史）
+    var onOpenDetail: (() -> Void)? = nil
     /// 收藏状态变化（新的 favoriteSlot 与收藏夹名）
     var onFavoriteChanged: (Int, String?) -> Void = { _, _ in }
 
     var body: some View {
         Button {
-            model.openReader(info)
+            if let onRead { onRead() } else { model.openReader(info) }
         } label: {
             Label("阅读", systemImage: "book")
+        }
+
+        if let onOpenDetail {
+            Button(action: onOpenDetail) {
+                Label("详情", systemImage: "info.circle")
+            }
         }
 
         if model.downloadState(gid: info.gid) != nil {

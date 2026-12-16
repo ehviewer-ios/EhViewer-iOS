@@ -167,3 +167,40 @@ extension GalleryRow where Accessory == EmptyView {
         self.init(info: info, thumbWidth: thumbWidth) { EmptyView() }
     }
 }
+
+/// 盖在 `GalleryRow` 封面上的透明按钮（与行按钮是兄弟视图，不嵌套），右下角轻量提示可进详情
+struct GalleryCoverDetailButton: View {
+    var thumbWidth: CGFloat
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            ZStack(alignment: .bottomTrailing) {
+                Color.clear
+                Image(systemName: "info")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 18, height: 18)
+                    .background(.black.opacity(0.5), in: Circle())
+                    .padding(3)
+            }
+            .frame(width: thumbWidth, height: thumbWidth / GalleryCellStyle.coverAspect)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(CoverPressStyle())
+        // GalleryRow 的上内边距
+        .padding(.top, 4)
+        // VoiceOver 通过行上的“查看详情”操作
+        .accessibilityHidden(true)
+    }
+}
+
+/// 封面按钮按下时压暗封面
+private struct CoverPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.overlay {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(.black.opacity(configuration.isPressed ? 0.25 : 0))
+        }
+    }
+}

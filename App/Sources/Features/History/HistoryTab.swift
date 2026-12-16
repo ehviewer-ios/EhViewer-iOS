@@ -4,8 +4,8 @@ import EhStorage
 import EhSpider
 
 /// 历史标签页。对应 Android `HistoryScene`：
-/// 列表（`observeHistory`，按时间降序，今天 / 昨天 / 更早 分组并显示浏览时间）、点击进入详情、
-/// 左滑删除、清空（确认）、长按菜单（复用 `GalleryContextMenu`）、搜索。
+/// 列表（`observeHistory`，按时间降序，今天 / 昨天 / 更早 分组并显示浏览时间与阅读进度）、
+/// 点击行继续阅读、点击封面进入详情（与下载页一致）、左滑删除、清空（确认）、长按菜单（复用 `GalleryContextMenu`）、搜索。
 struct HistoryTab: View {
     @Environment(AppModel.self) private var model
     @State private var path = NavigationPath()
@@ -211,36 +211,48 @@ struct HistoryTab: View {
             info.favoriteSlot = -1
             info.favoriteName = "本地收藏"
         }
-        return HistoryEntry(info: info, time: timeText(h, bucket: bucket))
-        .contextMenu {
-            if !info.token.isEmpty, info.token != DownloadManager.localToken {
-                GalleryContextMenu(info: info, onFavoriteChanged: { slot, name in
-                    if slot >= 0 {
-                        favOverrides[info.gid] = (slot, name)
-                    } else {
-                        favOverrides.removeValue(forKey: info.gid)
+        if info.rating < 0 { info.rating = 0 }
+        if info.pages == 0, let dl = model.downloads.downloadInfo(info.gid), dl.token == info.token, dl.total > 0 {
+            info.pages = dl.total
+        }
+        let local = info.token.isEmpty || info.token == DownloadManager.localToken
+        let openDetailAction: (() -> Void)? = local ? nil : { openDetail(info) }
+        return HistoryEntry(info: info, time: timeText(h, bucket: bucket),
+                            onOpen: { open(info) }, onOpenDetail: openDetailAction)
+            .contextMenu {
+                if !local {
+                    GalleryContextMenu(info: info, onRead: { open(info) }, onOpenDetail: openDetailAction,
+                                       onFavoriteChanged: { slot, name in
+                        if slot >= 0 {
+                            favOverrides[info.gid] = (slot, name)
+                        } else {
+                            favOverrides.removeValue(forKey: info.gid)
+                        }
+                    })
+                } else {
+                    Button { open(info) } label: {
+                        Label("阅读", systemImage: "book")
                     }
-                })
+                }
+                Section {
+                    Button(role: .destructive) {
+                        delete(h)
+                    } label: {
+                        Label("删除记录", systemImage: "trash")
+                    }
+                }
+            } preview: {
+                GalleryContextPreview(info: info).environment(model)
             }
-            Section {
+            .swipeActions(edge: .trailing) {
                 Button(role: .destructive) {
                     delete(h)
                 } label: {
-                    Label("删除记录", systemImage: "trash")
+                    Label("删除", systemImage: "trash")
                 }
             }
-        } preview: {
-            if !info.token.isEmpty, info.token != DownloadManager.localToken {
-                GalleryContextPreview(info: info).environment(model)
-            }
-        }
-        .swipeActions(edge: .trailing) {
-            Button(role: .destructive) {
-                delete(h)
-            } label: {
-                Label("删除", systemImage: "trash")
-            }
-        }
+            .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 6, trailing: 16))
+            .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
     }
 
     private func timeText(_ h: HistoryInfo, bucket: Bucket) -> String {
@@ -254,6 +266,24 @@ struct HistoryTab: View {
     }
 
     // MARK: 操作
+
+    private func commitActiveSearchIfNeeded() {
+        guard search.isPresented else { return }
+        committedQuery = search.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        search.isPresented = false
+    }
+
+    /// 点击行直接继续阅读（与下载页对齐）
+    private func open(_ info: GalleryInfo) {
+        commitActiveSearchIfNeeded()
+        model.resumeReading(info)
+    }
+
+    /// 点击封面或菜单“详情”进入画廊详情
+    private func openDetail(_ info: GalleryInfo) {
+        commitActiveSearchIfNeeded()
+        path.append(Route.gallery(info))
+    }
 
     private func delete(_ h: HistoryInfo) {
         do {
@@ -281,50 +311,83 @@ struct HistoryTab: View {
     }
 }
 
-/// 对应 Android HistoryScene。独立按钮避免阅读与详情同时触发，进度只为可见行加载。
+/// 历史列表行：复用 `GalleryRow`，下方独立一行显示浏览时间、阅读进度与下载状态。
+/// 点击行直接继续阅读，点击封面进入详情（与下载页对齐），进度只为可见行加载。
 private struct HistoryEntry: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.navigate) private var navigate
     let info: GalleryInfo
     let time: String
+    var onOpen: () -> Void
+    var onOpenDetail: (() -> Void)?
     @State private var page: Int?
 
+    private var thumbWidth: CGFloat { model.setting(\.detailSize) == .short ? 64 : 84 }
+
     var body: some View {
-        let local = info.token.isEmpty || info.token == DownloadManager.localToken
         let showProgress = model.setting(\.showReadProgress)
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                if local { model.resumeReading(info) }
-                else { navigate(.gallery(info)) }
-            } label: {
-                GalleryRow(info: info, thumbWidth: model.setting(\.detailSize) == .short ? 64 : 84) {
-                    HStack(spacing: 6) {
-                        Label(time, systemImage: "clock").font(.caption2.monospacedDigit())
-                        Spacer()
-                        if let state = model.downloadState(gid: info.gid) { GalleryDownloadBadge(state: state) }
-                    }
-                    .foregroundStyle(.secondary)
+        let progressKey: Int? = showProgress ? model.readingProgressRevision : nil
+        ZStack(alignment: .topLeading) {
+            Button(action: onOpen) {
+                VStack(alignment: .leading, spacing: 4) {
+                    GalleryRow(info: info, thumbWidth: thumbWidth)
+                    footer(showProgress: showProgress)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            Button { model.resumeReading(info) } label: {
-                HStack {
-                    if showProgress, let page {
-                        Text("上次读到第 \(page + 1) 页").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Label(page == nil ? "阅读" : "继续阅读", systemImage: "book").font(.subheadline.weight(.medium))
-                }
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
+            .accessibilityIdentifier("history-item")
+            .accessibilityActions {
+                if let onOpenDetail { Button("查看详情", action: onOpenDetail) }
             }
-            .buttonStyle(.borderless)
-            .accessibilityIdentifier("history-read-\(info.gid)")
+            if let onOpenDetail {
+                GalleryCoverDetailButton(thumbWidth: thumbWidth, action: onOpenDetail)
+            }
         }
-        .task(id: model.readingProgressRevision) {
+        .task(id: progressKey) {
+            guard showProgress else {
+                page = nil
+                return
+            }
             let progress = await model.readProgress(gid: info.gid, token: info.token)
             if !Task.isCancelled { page = progress }
+        }
+    }
+
+    private func footer(showProgress: Bool) -> some View {
+        let pageText = (showProgress ? page : nil).map { "读到第 \($0 + 1) 页" }
+        return HStack(spacing: 6) {
+            if let pageText {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 4) {
+                        timeLabel
+                        Text("·").accessibilityHidden(true)
+                        Text(pageText)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        timeLabel
+                        Text(pageText)
+                    }
+                }
+                .font(.caption.monospacedDigit())
+                .lineLimit(1)
+            } else {
+                timeLabel
+                    .font(.caption.monospacedDigit())
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            if let state = model.downloadState(gid: info.gid) {
+                GalleryDownloadBadge(state: state)
+            }
+        }
+        .foregroundStyle(.secondary)
+    }
+
+    private var timeLabel: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "clock")
+                .accessibilityHidden(true)
+            Text(time)
         }
     }
 }
