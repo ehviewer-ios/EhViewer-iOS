@@ -132,7 +132,9 @@ public enum SpiderNaming {
     public static func findImageFile(in dir: URL, index: Int, fileManager: FileManager = .default) -> URL? {
         for name in imageFilenameCandidates(index: index) {
             let url = dir.appendingPathComponent(name)
-            if fileManager.fileExists(atPath: url.path) { return url }
+            if let attrs = try? fileManager.attributesOfItem(atPath: url.path),
+               attrs[.type] as? FileAttributeType == .typeRegular,
+               let bytes = attrs[.size] as? NSNumber, bytes.int64Value > 0 { return url }
         }
         return nil
     }

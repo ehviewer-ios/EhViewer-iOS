@@ -136,6 +136,30 @@ final class TestClock: @unchecked Sendable {
         #expect(a.with { $0.downloads }.sorted() == [0, 1, 2])
     }
 
+    @Test func restartingMustRepairZeroBytePage() async throws {
+        let provider = FakeProvider(gid: 100, pages: 1)
+        let f = try Fixture([provider])
+        defer { f.dirs.cleanup() }
+        let dir = f.dirs.download.appendingPathComponent("100-Forest")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let page = dir.appendingPathComponent("00000001.jpg")
+        try Data().write(to: page)
+        var si = SpiderInfo(gid: 100, token: "tok100", pages: 1)
+        si.pTokenMap = [0: FakeProvider.pToken(0)]
+        try si.write(to: dir.appendingPathComponent(".ehviewer"))
+        let gallery = galleryInfo(100)
+        try f.manager.registerDirectory(DownloadInfo(gallery, state: DownloadInfo.stateFinish), dirname: dir.lastPathComponent)
+        let before = await f.manager.checkDownloadFiles([100])
+        try #require(before.first?.outcome == .missing)
+        f.manager.startDownload(gallery, label: nil)
+        let done = await eventually { f.manager.isIdle }
+        try #require(done)
+        let state = f.manager.downloadState(100)
+        let bytes = try Data(contentsOf: page)
+        #expect(state == DownloadInfo.stateFinish && bytes == FakeProvider.imageData(0))
+        _ = await eventuallyAsync { @Sendable in await f.registry.activeCount == 0 }
+    }
+
     @Test func stopAndDeleteWithFiles() async throws {
         let a = FakeProvider(gid: 11, pages: 5)
         let gate = AsyncGate()

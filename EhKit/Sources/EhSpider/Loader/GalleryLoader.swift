@@ -1198,7 +1198,7 @@ public actor GalleryLoader: ReaderPageSource {
             }
         }
 
-        den.remove(index)
+        // 失败分支已清理本次请求的临时文件。刷新失败时保留原来的下载页。
         updatePageState(index, .failed, error: error)
         if !interrupt {
             if retryable { retryablePages.insert(index) }

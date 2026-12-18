@@ -307,7 +307,54 @@ struct Loopback {
         #expect(again.skippedFiles == 5)
     }
 
-    @Test func checksumMismatchDeletesFile() async throws {
+    @Test func interruptedReplacementKeepsOriginal() async throws {
+        let root = try makeTransferTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = MemoryTransferStore(root: root)
+        let dir = root.appendingPathComponent("42-Forest")
+        let page = dir.appendingPathComponent("00000001.jpg")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let old = Data("old valid copy".utf8)
+        let new = Data("replacement".utf8)
+        try old.write(to: page)
+        let engine = TransferEngine(store: store)
+        let generation = await engine.attach(sender: { _ in })
+        let md5 = MD5.hexString(new)
+        let manifest = try WiFiFrameCodec.encodeManifest(
+            gid: 42, dirname: dir.lastPathComponent,
+            files: [.init(name: page.lastPathComponent, md5: md5, size: Int64(new.count))], pageIndex: 1, pageSize: 1)
+        await engine.handle(manifest)
+        let part = try WiFiFrameCodec.encodeFileChunk(gid: 42, name: page.lastPathComponent, fileMd5: md5,
+            chunkIndex: 0, chunkTotal: 2, data: Data(new.prefix(4)), lastChunk: false)
+        await engine.handle(part)
+        await engine.connectionClosed(generation: generation, reason: "offline")
+        let result = try Data(contentsOf: page)
+        #expect(result == old)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == [page.lastPathComponent])
+    }
+
+    @Test func manifestMustNotReplaceUsableMapping() async throws {
+        let root = try makeTransferTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = MemoryTransferStore(root: root)
+        let old = root.appendingPathComponent("42-Local")
+        try FileManager.default.createDirectory(at: old, withIntermediateDirectories: true)
+        try SpiderInfo(gid: 42, token: "0123456789", pages: 1).write(to: old.appendingPathComponent(".ehviewer"))
+        try Data("existing".utf8).write(to: old.appendingPathComponent("00000001.jpg"))
+        try store.putDownloadDirname(gid: 42, dirname: old.lastPathComponent)
+        let engine = TransferEngine(store: store)
+        let generation = await engine.attach(sender: { _ in })
+        let manifest = try WiFiFrameCodec.encodeManifest(
+            gid: 42, dirname: "42-Remote",
+            files: [.init(name: "00000001.jpg", md5: MD5.hexString(Data("image".utf8)), size: 5)], pageIndex: 1, pageSize: 1)
+        await engine.handle(manifest)
+        await engine.connectionClosed(generation: generation, reason: "offline")
+        let now = try store.downloadDirname(gid: 42)
+        #expect(now == old.lastPathComponent)
+    }
+
+    @Test(arguments: [false, true])
+    func checksumMismatchDiscardsOnlyIncomingFile(existing: Bool) async throws {
         let rootB = try makeTransferTempDir()
         defer { try? FileManager.default.removeItem(at: rootB) }
         let b = MemoryTransferStore(root: rootB)
@@ -323,12 +370,22 @@ struct Loopback {
             pageIndex: 1, pageSize: 1)
         await receiver.handle(manifest)
         #expect(replies.events.count == 1)
+        let target = rootB.appendingPathComponent("3-x/a.jpg")
+        let old = existing ? Data("old".utf8) : nil
+        try old?.write(to: target)
         let chunk = try WiFiFrameCodec.encodeFileChunk(gid: 3, name: "a.jpg", fileMd5: MD5.hexString(Data("good".utf8)),
                                                        chunkIndex: 0, chunkTotal: 1, data: Data("bad!".utf8),
                                                        lastChunk: true)
         await receiver.handle(chunk)
-        #expect(!FileManager.default.fileExists(atPath: rootB.appendingPathComponent("3-x/a.jpg").path))
+        #expect((try? Data(contentsOf: target)) == old)
         #expect(log.events.contains(.fileChecksumFailed(gid: 3, name: "a.jpg")))
+        #expect(!log.events.contains(.directoryCompleted(gid: 3, dirname: "3-x")))
+
+        let good = Data("good".utf8)
+        await receiver.handle(try WiFiFrameCodec.encodeFileChunk(gid: 3, name: "a.jpg", fileMd5: MD5.hexString(good),
+            chunkIndex: 0, chunkTotal: 1, data: good, lastChunk: true))
+        #expect(try Data(contentsOf: target) == good)
+        #expect(log.events.contains(.directoryCompleted(gid: 3, dirname: "3-x")))
 
         // 路径穿越被忽略
         let evil = try WiFiFrameCodec.encodeFileChunk(gid: 3, name: "../evil", fileMd5: "", chunkIndex: 0,

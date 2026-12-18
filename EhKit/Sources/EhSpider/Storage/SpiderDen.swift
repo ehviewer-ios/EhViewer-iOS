@@ -30,13 +30,10 @@ public struct DownloadLocation: Sendable {
                 return dirname
             }
         }
-        guard let root else { return nil }
-        let found = SpiderNaming.findExistingDirname(gid: gid, in: root)
-        if let found, Self.isSafeDirname(found) {
-            try? database?.putDownloadDirname(gid: gid, dirname: found)
-            return found
-        }
-        return nil
+        // 名称匹配只供读取。写回猜测结果会让后续删除误以为用户已明确选中某个目录。
+        guard let root, let found = SpiderNaming.findExistingDirname(gid: gid, in: root),
+              Self.isSafeDirname(found) else { return nil }
+        return found
     }
 
     private static func isSafeDirname(_ name: String) -> Bool {
@@ -222,12 +219,12 @@ public final class SpiderDen: @unchecked Sendable {
         guard let dir = downloadDir ?? (ensureDownloadDirExists() ? lock.withLock({ _downloadDir }) : nil) else {
             throw EhError.other("写入失败：下载目录不可用")
         }
-        // 删除其它扩展名的旧文件，避免 findImageFile 命中旧图
-        for name in SpiderNaming.imageFilenameCandidates(index: index) {
+        let dst = dir.appendingPathComponent(SpiderNaming.imageFilename(index: index, extension: SpiderNaming.fixExtension(ext)))
+        // 临时文件和下载目录位于同一卷。替换成功后再清理旧扩展名。
+        guard rename(temp.path, dst.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        for name in SpiderNaming.imageFilenameCandidates(index: index) where name != dst.lastPathComponent {
             try? fileManager.removeItem(at: dir.appendingPathComponent(name))
         }
-        let dst = dir.appendingPathComponent(SpiderNaming.imageFilename(index: index, extension: SpiderNaming.fixExtension(ext)))
-        try fileManager.moveItem(at: temp, to: dst)
         return dst
     }
 

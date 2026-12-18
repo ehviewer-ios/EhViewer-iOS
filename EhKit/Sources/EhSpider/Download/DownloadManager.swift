@@ -577,43 +577,51 @@ public final class DownloadManager {
 
     /// 对应 `deleteDownload`。deleteFiles 为 true 时同时删除下载目录、目录名记录与阅读进度缓存
     public func deleteDownload(_ gid: Int64, deleteFiles: Bool = false) {
-        stopDownloadInternal(gid)
-        guard let info = infos[gid] else { return }
-        removeEntry(info, deleteFiles: deleteFiles)
-        ensureDownload()
+        deleteRangeDownload([gid], deleteFiles: deleteFiles)
     }
 
-    public func deleteRangeDownload(_ gids: [Int64], deleteFiles: Bool = false) {
+    public func deleteRangeDownload(_ gids: [Int64], deleteFiles: Bool = false, archiveDirectories: [URL] = []) {
         let set = Set(gids)
         if let c = currentGid, set.contains(c) { stopCurrentDownloadInternal() }
         waitList.removeAll { set.contains($0) }
-        for gid in gids {
-            guard let info = infos[gid] else { continue }
-            removeEntry(info, deleteFiles: deleteFiles)
-        }
-        ensureDownload()
-    }
 
-    private func removeEntry(_ info: DownloadInfo, deleteFiles: Bool) {
-        yieldedPages[info.gid] = nil
-        try? database.removeDownloadInfo(gid: info.gid)
-        infos.removeValue(forKey: info.gid)
-        order.removeAll { $0 == info.gid }
-        if Self.isLocalArchive(info) { spiderInfoCache?.remove(gid: info.gid) }
-        guard deleteFiles else { return }
-        if let dir = location.existingGalleryDownloadDir(gid: info.gid) {
-            try? FileManager.default.removeItem(at: dir)
+        // 删除前只建一次索引。读取时按名称猜测的目录不能直接用于删除。
+        let rows = set.compactMap { infos[$0] }
+        let index = deleteFiles && rows.contains(where: { !Self.isLocalArchive($0) })
+            ? location.root.flatMap { try? DownloadDirectoryIndex(root: $0, database: database) } : nil
+        var archives = Set<URL>()
+        for info in rows {
+            let gid = info.gid
+            yieldedPages[gid] = nil
+            try? database.removeDownloadInfo(gid: gid)
+            infos.removeValue(forKey: gid)
+            if deleteFiles || Self.isLocalArchive(info) { spiderInfoCache?.remove(gid: gid) }
+            guard deleteFiles else { continue }
+            if Self.isLocalArchive(info) {
+                // 只删除明确记录的压缩包。按同名文件回退仅用于读取。
+                if let file = Self.resolvedArchiveURL(for: info, archiveDirectory: nil) {
+                    archives.insert(file.standardizedFileURL)
+                }
+            } else if let dir = try? index?.directory(for: gid),
+                      (try? Self.checkedDirectory(dir, gid: gid, token: info.token)) != nil {
+                try? FileManager.default.removeItem(at: dir)
+            }
+            try? database.removeDownloadDirname(gid: gid)
         }
-        try? database.removeDownloadDirname(gid: info.gid)
-        spiderInfoCache?.remove(gid: info.gid)
-        // 导入时复制进 App 的压缩包一并删除
-        if let s = info.archiveUri, let u = URL(string: s), u.isFileURL, let root = location.root {
-            let rootPrefix = root.standardizedFileURL.path.hasSuffix("/")
-                ? root.standardizedFileURL.path : root.standardizedFileURL.path + "/"
-            if u.standardizedFileURL.path.hasPrefix(rootPrefix) {
-                try? FileManager.default.removeItem(at: u)
+        order.removeAll { set.contains($0) }
+
+        if !archives.isEmpty {
+            let roots = (archiveDirectories + [location.root].compactMap { $0 }).map { $0.standardizedFileURL.path + "/" }
+            for info in infos.values where Self.isLocalArchive(info) {
+                if let file = Self.resolvedArchiveURL(for: info, archiveDirectory: nil) {
+                    archives.remove(file.standardizedFileURL)
+                }
+            }
+            for file in archives where roots.contains(where: { file.path.hasPrefix($0) }) && ImageFiles.isFile(file) {
+                try? FileManager.default.removeItem(at: file)
             }
         }
+        ensureDownload()
     }
 
     // MARK: - 标签

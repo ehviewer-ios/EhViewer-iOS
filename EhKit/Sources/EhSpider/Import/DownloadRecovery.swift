@@ -187,6 +187,10 @@ extension DownloadManager {
                         return (row, info, nil, .init(.missing, name: name, gid: row.gid, detail: "找不到画廊目录"))
                     }
                     let si = try Self.checkedDirectory(dir, gid: row.gid, token: row.token)
+                    // 互传不发送原设备的路径，核对目录后在本机恢复相册标记。
+                    if si.token == Self.localToken, info.archiveUri == nil {
+                        info.archiveUri = Self.localAlbumURIPrefix + dir.absoluteString
+                    }
                     let total = max(0, si.pages)
                     let (count, missing) = try Self.downloadPageSummary(in: dir, total: total)
                     let mapping = dirs.needsMapping(dir.lastPathComponent, for: row.gid) ? dir.lastPathComponent : nil
@@ -195,7 +199,7 @@ extension DownloadManager {
                     info.finished = count
                     info.downloaded = count
                     info.legacy = max(0, total - count)
-                    let repaired = row.state != DownloadInfo.stateFinish || mapping != nil
+                    let repaired = row.state != DownloadInfo.stateFinish || mapping != nil || row.archiveUri != info.archiveUri
                     return (row, info, mapping, .init(info, success: repaired ? .repaired : .existing, missingPages: missing))
                 } catch let error as DownloadConflict {
                     return problem(.conflict, error.reason)

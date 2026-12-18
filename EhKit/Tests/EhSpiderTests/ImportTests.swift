@@ -243,6 +243,52 @@ final class FakeArchiveProvider: ArchiveProvider, @unchecked Sendable {
 }
 
 @Suite struct ArchiverDownloaderTests {
+    @Test(arguments: [false, true])
+    func oldImportCannotFinishNewArchiveTask(firstFails: Bool) async throws {
+        let dirs = TestDirs()
+        defer { dirs.cleanup() }
+        let p = FakeArchiveProvider(size: 1000)
+        p.hangFirst = false
+        let gate1 = AsyncGate(), gate2 = AsyncGate()
+        let started = LockedBox<[Int64]>([])
+        let dl = ArchiverDownloader(provider: p, directory: dirs.root) { _, _, id in
+            let count = started.withLock { tasks in tasks.append(id); return tasks.count }
+            if count == 1 {
+                await gate1.wait()
+                if firstFails { throw SpiderImportError.noImages }
+            } else {
+                await gate2.wait()
+            }
+        }
+        let events = dl.events
+        let old = await dl.start(galleryInfo(8, title: "A"), url: "https://archive.example/old")
+        let first = await eventuallyAsync { started.get == [old] }
+        try #require(first)
+        let new = await dl.start(galleryInfo(8, title: "A"), url: "https://archive.example/new")
+        let second = await eventuallyAsync { started.get == [old, new] }
+        try #require(second)
+        let stale = LockedBox<Bool>(false)
+        let monitor = Task {
+            for await e in events {
+                switch e {
+                case .imported(8, old), .failure(8, old, _):
+                    stale.withLock { $0 = true }
+                    return
+                default: break
+                }
+            }
+        }
+        await gate1.release()
+        _ = await eventuallyAsync(timeout: .milliseconds(500)) { stale.get }
+        let current = await dl.progress(gid: 8)
+        #expect(current?.taskId == new)
+        #expect(!stale.get)
+        #expect(FileManager.default.fileExists(atPath: dirs.root.appendingPathComponent("A.zip").path))
+        await gate2.release()
+        monitor.cancel()
+        _ = await eventuallyAsync { await dl.activeGids.isEmpty }
+    }
+
     @Test func pauseAndResumeWithRange() async throws {
         let dirs = TestDirs()
         defer { dirs.cleanup() }

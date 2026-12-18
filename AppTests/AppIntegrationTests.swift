@@ -6,6 +6,7 @@ import EhCore
 import EhStorage
 import EhNetwork
 import EhSpider
+import EhTransfer
 @testable import EhViewer
 
 /// 所有测试仅使用临时数据和系统绘制的纯色页。网络访问在传输层拦截。
@@ -19,15 +20,29 @@ private struct OfflineTestTransport: HTTPTransport {
     }
 }
 
+private struct LoginPageTransport: HTTPTransport {
+    func send(_ request: EhHTTPRequest) async throws -> EhHTTPResponse {
+        if request.method == .post {
+            return EhHTTPResponse(status: 302, headers: ["Location": "/bounce_login.php"], url: request.url)
+        }
+        return EhHTTPResponse(status: 200, headers: ["Content-Type": "text/html"],
+                              body: Data("<html><form action='bounce_login.php'>Sign in</form></html>".utf8),
+                              url: request.url)
+    }
+    func download(_ request: EhHTTPRequest, to fileURL: URL, progress: EhDownloadProgress?) async throws -> EhHTTPResponse {
+        throw URLError(.notConnectedToInternet)
+    }
+}
+
 @MainActor @Suite(.serialized) struct AppIntegrationTests {
     private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     private let suite = UUID().uuidString
 
-    private func fixture(locked: Bool = false) throws -> AppModel {
+    private func fixture(locked: Bool = false, transport: any HTTPTransport = OfflineTestTransport()) throws -> AppModel {
         let settings = try #require(EhSettings(suiteName: suite))
         settings.enableFingerprint = locked
         let model = AppModel(directories: AppDirectories(root: root), settings: settings,
-                             database: try .inMemory(), transport: OfflineTestTransport(), startServices: false)
+                             database: try .inMemory(), transport: transport, startServices: false)
         #expect(model.startupError == nil)
         return model
     }
@@ -140,6 +155,101 @@ private struct OfflineTestTransport: HTTPTransport {
         for _ in 0..<100 where model.readingProgressRevision < 2 { try await Task.sleep(for: .milliseconds(10)) }
         await model.downloads.resetAllReadingProgress()
         #expect(await model.readProgress(gid: history.gid, token: history.token) == nil)
+    }
+
+    @Test func loginPageMustNotConfirmCloudMove() async throws {
+        defer { cleanup() }
+        let app = try fixture(transport: LoginPageTransport())
+        app.settings.recentFavCat = FavoritesModel.local
+        app.cookieStore.setLoginCookies(memberId: "9", passHash: "offline")
+        app.refreshSignInState()
+        let item = GalleryInfo(gid: 42, token: "0123456789", title: "Forest")
+        try app.database.putLocalFavorites([item])
+        let list = FavoritesModel()
+        list.start(app)
+        try #require(list.isLocal && app.isSignedIn)
+        try #require(try app.database.containLocalFavorites(gid: 42))
+        await list.modify([item], to: .cloud(2))
+        #expect(try app.database.containLocalFavorites(gid: 42))
+        #expect(app.resolved(item).favoriteSlot != 2)
+    }
+
+    @Test func deletingStaleArchiveMustKeepOtherOwnersFile() throws {
+        defer { cleanup() }
+        let app = try fixture()
+        let archive = try #require(app.activeArchiveDir)
+        let old = root.appendingPathComponent("old-container/archive/forest.cbz")
+        let current = archive.appendingPathComponent("forest.cbz")
+        try Data("owner 502".utf8).write(to: current)
+        app.downloads.addDownload([
+            DownloadInfo(gid: 501, token: "", title: "old", archiveUri: old.absoluteString),
+            DownloadInfo(gid: 502, token: "", title: "new", archiveUri: current.absoluteString)
+        ])
+        try #require(!FileManager.default.fileExists(atPath: old.path))
+        try #require(FileManager.default.fileExists(atPath: current.path))
+        let stale = try #require(app.downloads.downloadInfo(501))
+        #expect(DownloadDisplay.resolvedArchiveURL(stale, model: app) == current)
+        DownloadImporter.delete([501], deleteFiles: true, model: app)
+        #expect(app.downloads.containDownloadInfo(502))
+        #expect(FileManager.default.fileExists(atPath: current.path))
+
+        app.downloads.addDownload([DownloadInfo(gid: 503, token: "", archiveUri: current.absoluteString)])
+        DownloadImporter.delete([502], deleteFiles: true, model: app)
+        #expect(FileManager.default.fileExists(atPath: current.path))
+        DownloadImporter.delete([503], deleteFiles: true, model: app)
+        #expect(!FileManager.default.fileExists(atPath: current.path))
+    }
+
+    @Test func freshAccountMustNotInheritOldFavoriteOverride() async throws {
+        defer { cleanup() }
+        let app = try fixture()
+        app.cookieStore.setLoginCookies(memberId: "9", passHash: "offline")
+        app.refreshSignInState()
+        app.recordFavoriteChange(gid: 42, slot: 1, name: "A")
+        app.recordFavoriteChange(gid: 43, slot: -1, name: nil)
+        app.signOut()
+        await app.webSignOutTask?.value
+        app.cookieStore.setLoginCookies(memberId: "10", passHash: "offline")
+        app.refreshSignInState()
+        let fresh = GalleryInfo(gid: 42, token: "0123456789", favoriteSlot: 3, favoriteName: "B")
+        #expect(app.resolved(fresh).favoriteSlot == 3)
+        #expect(app.resolved(fresh).favoriteName == "B")
+        #expect(app.resolved(GalleryInfo(gid: 43, token: "1234567890")).favoriteSlot == -1)
+    }
+
+    @Test func transferredAlbumShouldOpenOffline() async throws {
+        defer { cleanup() }
+        let app = try fixture()
+        let downloads = try #require(app.activeDownloadDir)
+        let sender = EhDatabaseTransferStore(database: try .inMemory(), downloadRoot: nil)
+        let receiver = EhDatabaseTransferStore(database: app.database, downloadRoot: downloads)
+        try sender.database.putDownloadInfo(DownloadInfo(gid: 57, token: "local", title: "Forest",
+                                                        state: DownloadInfo.stateFinish, archiveUri: "local-album:source"))
+        let rows = try sender.downloadItems()
+        try #require(rows.count == 1)
+        try receiver.addDownloadItems(rows)
+        let dir = downloads.appendingPathComponent("57-Forest")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 60, height: 90)).pngData { ctx in
+            ctx.fill(CGRect(x: 0, y: 0, width: 60, height: 90))
+        }
+        try image.write(to: dir.appendingPathComponent("00000001.png"))
+        try SpiderInfo(gid: 57, token: "local", pages: 1).write(to: dir.appendingPathComponent(".ehviewer"))
+        try receiver.putDownloadDirname(gid: 57, dirname: dir.lastPathComponent)
+        app.downloads.reloadFromDatabase()
+        await app.downloads.reconcileDownloadFiles([57])
+        let row = try #require(app.downloads.downloadInfo(57))
+        try #require(row.state == DownloadInfo.stateFinish)
+        app.resumeReading(row.galleryInfo)
+        #expect(DownloadManager.isLocalAlbum(row))
+        guard case .directory(_, _, 57) = app.readerRequest?.source else {
+            Issue.record("已完成的互传相册没有打开本地目录阅读器")
+            return
+        }
+        let reader = ReaderViewModel(request: try #require(app.readerRequest))
+        await reader.start(model: app)
+        #expect(reader.pageCount == 1)
+        reader.close()
     }
 
     @Test func galleryProgressUsesOnlyMatchingIdentity() async throws {

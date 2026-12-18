@@ -163,7 +163,7 @@ final class AppModel {
             provider: DefaultArchiveProvider(client: http, siteProvider: { settingsRef.gallerySite }),
             directory: dirs.archiverDir ?? tempDir,
             completion: { zip, info, _ in
-                _ = try await manager.importDownloadedArchive(zip: zip, galleryInfo: info, tempDirectory: tempDir)
+                _ = try await manager.importDownloadedArchive(zip: zip, galleryInfo: info, tempDirectory: tempDir, deleteZip: false)
             }
         )
 
@@ -564,19 +564,9 @@ final class AppModel {
         settings.favCat = (0..<10).map { "Favorites \($0)" }
         settings.favCount = Array(repeating: 0, count: 10)
         settings.favCloudCount = 0
-        // 登出后清除云端收藏/评分状态补丁，仅保留本地收藏补丁
-        for (gid, patch) in galleryPatches {
-            if let slot = patch.favoriteSlot, slot >= 0 {
-                var p = patch
-                p.favoriteSlot = -2
-                p.favoriteName = .some(nil)
-                p.rated = false
-                galleryPatches[gid] = p
-            } else if patch.rated == true {
-                var p = patch
-                p.rated = false
-                galleryPatches[gid] = p
-            }
+        // 仅本地收藏跨账号保留。旧账号的“未收藏”也不能覆盖新账号返回的结果。
+        galleryPatches = galleryPatches.compactMapValues { patch in
+            patch.favoriteSlot == -1 ? GalleryPatch(favoriteSlot: -1, favoriteName: .some(nil)) : nil
         }
         if settings.gallerySite == .ex {
             settings.gallerySite = .e

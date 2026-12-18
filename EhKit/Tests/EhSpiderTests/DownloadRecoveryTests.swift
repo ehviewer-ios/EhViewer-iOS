@@ -13,6 +13,108 @@ import Testing
         return dir
     }
 
+    @Test func ambiguousDeleteMustKeepUnrelatedFolder() async throws {
+        let f = try ImportTests.Fixture()
+        defer { f.dirs.cleanup() }
+        _ = try directory(f.dirs.download, name: "42-Forest")
+        let other = f.dirs.download.appendingPathComponent("42-Forest-other-backup")
+        try ImportTests().writeImages(other, count: 1)
+        try SpiderInfo(gid: 42, token: "9999999999", pages: 1).write(to: other.appendingPathComponent(".ehviewer"))
+        let unrelated = other.appendingPathComponent("memo.txt")
+        try Data("keep".utf8).write(to: unrelated)
+        f.manager.addDownload([DownloadInfo(gid: 42, token: token)])
+        let check = await f.manager.checkDownloadFiles([42])
+        try #require(check.first?.outcome == .conflict)
+        try #require(f.db.downloadDirname(gid: 42) == nil)
+        f.manager.deleteDownload(42, deleteFiles: true)
+        #expect(FileManager.default.fileExists(atPath: unrelated.path))
+    }
+
+    @Test func damagedExportMustNotBecomeComplete() async throws {
+        let f = try ImportTests.Fixture()
+        defer { f.dirs.cleanup() }
+        let dir = f.dirs.download.appendingPathComponent("42-Forest")
+        try ImportTests().writeImages(dir, count: 3)
+        try SpiderInfo(gid: 42, token: token, pages: 3).write(to: dir.appendingPathComponent(".ehviewer"))
+        // 模拟重启后 total 为 0，只能从 .ehviewer 得到原始页数。
+        let row = DownloadInfo(gid: 42, token: token, title: "Forest", state: DownloadInfo.stateFinish)
+        try f.db.saveDownload(row, dirname: dir.lastPathComponent)
+        try GalleryMetadataWriter.write(info: row, tags: nil, pages: 3, to: dir)
+        try FileManager.default.removeItem(at: dir.appendingPathComponent("00000002.jpg"))
+        let summary = await GalleryCBZExporter.exportBatch(
+            items: [CBZExportItem(info: row, sourceURL: dir)], to: f.dirs.root, tempDirectory: f.dirs.temp)
+        #expect(summary.exported == 0)
+        #expect(summary.failures.first?.contains("第 2 页") == true)
+        #expect(GalleryMetadataWriter.read(in: dir).sidecar?.pages == 3)
+    }
+
+    @Test func readBeforeDeleteDoesNotSelectOneOfTwoCopies() throws {
+        let f = try ImportTests.Fixture()
+        defer { f.dirs.cleanup() }
+        let first = try directory(f.dirs.download, name: "42-Forest")
+        let second = try directory(f.dirs.download, name: "42-Forest-backup")
+        f.manager.addDownload([DownloadInfo(gid: 42, token: token)])
+        _ = f.manager.downloadDirectory(for: 42)
+        #expect(try f.db.downloadDirname(gid: 42) == nil)
+        f.manager.deleteDownload(42, deleteFiles: true)
+        #expect(FileManager.default.fileExists(atPath: first.path))
+        #expect(FileManager.default.fileExists(atPath: second.path))
+    }
+
+    @Test func incompleteArchiveMustNotReplaceExistingDownload() async throws {
+        let f = try ImportTests.Fixture()
+        defer { f.dirs.cleanup() }
+        let dir = f.dirs.download.appendingPathComponent("42-Forest")
+        try ImportTests().writeImages(dir, count: 3)
+        try SpiderInfo(gid: 42, token: token, pages: 3).write(to: dir.appendingPathComponent(".ehviewer"))
+        let info = GalleryInfo(gid: 42, token: token, title: "Forest", pages: 3)
+        try f.manager.registerDirectory(DownloadInfo(info, state: DownloadInfo.stateFinish), dirname: dir.lastPathComponent)
+        let zip = f.dirs.root.appendingPathComponent("short.zip")
+        try makeZip(at: zip, entries: [("1.jpg", FakeProvider.imageData(9))])
+        await #expect(throws: SpiderImportError.self) {
+            try await f.manager.importDownloadedArchive(zip: zip, galleryInfo: info, tempDirectory: f.dirs.temp)
+        }
+        #expect(FileManager.default.fileExists(atPath: dir.appendingPathComponent("00000003.jpg").path))
+        #expect(try Data(contentsOf: dir.appendingPathComponent("00000001.jpg")) == FakeProvider.imageData(0))
+    }
+
+    @Test func completeArchiveReplacesPagesAndPreservesOtherFiles() async throws {
+        let f = try ImportTests.Fixture()
+        defer { f.dirs.cleanup() }
+        let dir = try directory(f.dirs.download, name: "42-Forest")
+        let info = GalleryInfo(gid: 42, token: token, title: "Forest", pages: 2)
+        try f.manager.registerDirectory(DownloadInfo(info, state: DownloadInfo.stateFinish), dirname: dir.lastPathComponent)
+        let note = dir.appendingPathComponent("memo.txt")
+        try Data("keep".utf8).write(to: note)
+        let zip = f.dirs.root.appendingPathComponent("full.zip")
+        try makeZip(at: zip, entries: [("1.png", FakeProvider.imageData(8)), ("2.jpg", FakeProvider.imageData(9))])
+        let result = try await f.manager.importDownloadedArchive(zip: zip, galleryInfo: info, tempDirectory: f.dirs.temp)
+        #expect(result.finished == 2)
+        #expect(try Data(contentsOf: note) == Data("keep".utf8))
+        #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("00000001.jpg").path))
+        #expect(try Data(contentsOf: dir.appendingPathComponent("00000001.png")) == FakeProvider.imageData(8))
+    }
+
+    @Test func failedRegistrationMustLeaveImportRetryable() async throws {
+        let f = try ImportTests.Fixture()
+        defer { f.dirs.cleanup() }
+        let file = f.dirs.root.appendingPathComponent("forest.cbz")
+        try makeZip(at: file, entries: [("1.jpg", FakeProvider.imageData(0)),
+                                         (".ehviewer", SpiderInfo(gid: 42, token: token, pages: 1).textData())])
+        try await f.db.writer.write { db in
+            try db.execute(sql: """
+            CREATE TRIGGER fail_once BEFORE INSERT ON DOWNLOADS
+            BEGIN SELECT RAISE(ABORT, 'offline write failure'); END
+            """)
+        }
+        await #expect(throws: (any Error).self) { try await f.manager.importArchive(file) }
+        try #require(f.db.downloadInfo(gid: 42) == nil)
+        try await f.db.writer.write { try $0.execute(sql: "DROP TRIGGER fail_once") }
+        // 以直接重试成功为准，不限制临时目录或缓存的内部处理方式。
+        let retry = try await f.manager.importArchive(file)
+        #expect(retry.state == DownloadInfo.stateFinish)
+    }
+
     @Test func reportsMissingPartialConflictAndFailureInOneScan() async throws {
         let f = try ImportTests.Fixture()
         defer { f.dirs.cleanup() }

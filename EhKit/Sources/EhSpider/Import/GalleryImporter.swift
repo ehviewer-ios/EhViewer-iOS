@@ -35,12 +35,9 @@ extension DownloadManager {
         guard isLocalArchive(info), let s = info.archiveUri, let u = URL(string: s), u.isFileURL else {
             return nil
         }
-        if fileManager.fileExists(atPath: u.path) { return u }
-        if let dir = archiveDirectory {
-            let fallback = dir.appendingPathComponent(u.lastPathComponent)
-            if fileManager.fileExists(atPath: fallback.path) { return fallback }
-        }
-        return u
+        guard let dir = archiveDirectory, !fileManager.fileExists(atPath: u.path) else { return u }
+        let fallback = dir.appendingPathComponent(u.lastPathComponent)
+        return fileManager.fileExists(atPath: fallback.path) ? fallback : u
     }
 
     /// 生成不冲突的本地 gid（毫秒时间戳，与 Android 一致）
@@ -279,18 +276,16 @@ extension DownloadManager {
         let dirname = SpiderNaming.downloadDirname(for: gi, preferJapanese: location.preferJapaneseTitle)
         let dir = root.appendingPathComponent(dirname, isDirectory: true)
 
-        let spiderInfoCache = spiderInfoCache
         let existingSpiderInfo = snapshot.spiderInfo
-        let extractedCount = try await Task.detached {
+        let staging = root.appendingPathComponent(".import-\(gid)-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: staging) }
+        let extracted = try await Task.detached {
             let fm = FileManager.default
             let archive = try ArchiveSource.openArchive(url)
             let entries = ArchiveSource.imageEntryPaths(of: archive)
             if entries.isEmpty { throw SpiderImportError.noImages }
 
-            let staging = dir.deletingLastPathComponent()
-                .appendingPathComponent(".import-\(gid)-\(UUID().uuidString)", isDirectory: true)
             try fm.createDirectory(at: staging, withIntermediateDirectories: true)
-            defer { try? fm.removeItem(at: staging) }
 
             for (idx, entry) in entries.enumerated() {
                 let ext = ImageFiles.imageExtension(ofFilename: entry.path)
@@ -304,7 +299,7 @@ extension DownloadManager {
                 : SpiderInfo(startPage: 0, gid: gid, token: token, pages: entries.count)
             si.pages = entries.count
             if si.token?.isEmpty ?? true { si.token = token }
-            try? si.write(to: staging.appendingPathComponent(SpiderNaming.spiderInfoFilename))
+            try si.write(to: staging.appendingPathComponent(SpiderNaming.spiderInfoFilename))
 
             // 保留包内伴生元数据（若有）
             for entry in archive where entry.type == .file {
@@ -316,12 +311,7 @@ extension DownloadManager {
                 }
             }
 
-            if fm.fileExists(atPath: dir.path) {
-                throw SpiderImportError.conflict("目标目录已存在：\(dir.lastPathComponent)")
-            }
-            try fm.moveItem(at: staging, to: dir)
-            spiderInfoCache?.write(si)
-            return entries.count
+            return si
         }.value
 
         var info = DownloadInfo(
@@ -331,15 +321,26 @@ extension DownloadManager {
             label: resolvedLabel
         )
         info.legacy = 0
-        info.total = extractedCount
-        info.finished = extractedCount
-        info.downloaded = extractedCount
+        info.total = extracted.pages
+        info.finished = extracted.pages
+        info.downloaded = extracted.pages
 
-        info = try registerDirectory(info, dirname: dirname)
+        // 移入与登记之间不挂起，失败时只撤销本次新建的目录。
+        guard !FileManager.default.fileExists(atPath: dir.path) else {
+            throw SpiderImportError.conflict("目标目录已存在：\(dir.lastPathComponent)")
+        }
+        try FileManager.default.moveItem(at: staging, to: dir)
+        do {
+            info = try registerDirectory(info, dirname: dirname)
+        } catch {
+            try? FileManager.default.removeItem(at: dir)
+            throw error
+        }
+        spiderInfoCache?.write(extracted)
         let savedTags = saveImportedTags(gid: gid, sidecar: sidecar, comicInfo: comic)
         // 若包内缺少某份伴生文件，顺手补齐
         if !GalleryMetadataWriter.hasSidecarMetadata(in: dir) {
-            _ = try? GalleryMetadataWriter.write(info: info, tags: savedTags, pages: extractedCount, to: dir)
+            _ = try? GalleryMetadataWriter.write(info: info, tags: savedTags, pages: extracted.pages, to: dir)
         }
         return infos[gid] ?? info
     }
@@ -726,47 +727,58 @@ extension DownloadManager {
         let gid = galleryInfo.gid
         let token = galleryInfo.token
         if currentGid == gid { stopCurrentDownload() }
-        let spiderInfoCache = spiderInfoCache
-        let temp = tempDirectory.appendingPathComponent("archiver_\(gid)", isDirectory: true)
-        let pages: Int = try await Task.detached {
+        let previous = infos[gid]
+        let temp = tempDirectory.appendingPathComponent("archiver_\(gid)_\(UUID().uuidString)", isDirectory: true)
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: temp) }
+        let si = try await Task.detached {
             let fm = FileManager.default
-            defer { try? fm.removeItem(at: temp) }
-            try ArchiveExtractor.unzipArchive(zip, to: temp, fileManager: fm)
-            guard let importRoot = ArchiveExtractor.resolveImportRoot(temp, fileManager: fm) else {
-                throw SpiderImportError.noImages
-            }
-            let pictures = ArchiveExtractor.collectImageFiles(importRoot, fileManager: fm)
-                .sorted { $0.lastPathComponent < $1.lastPathComponent }
-            if pictures.isEmpty { throw SpiderImportError.noImages }
-            do { try fm.createDirectory(at: dir, withIntermediateDirectories: true) } catch {
-                throw SpiderImportError.downloadLocationUnavailable
-            }
-            let n = ArchiveExtractor.copyImages(pictures, to: dir, move: true, fileManager: fm)
-            if n == 0 { throw SpiderImportError.copyFailed("没有图片被复制") }
-            if let existing = try? fm.contentsOfDirectory(atPath: dir.path) {
-                for name in existing {
-                    if let idx = SpiderNaming.imageIndex(fromFilename: name), idx >= n {
-                        try? fm.removeItem(at: dir.appendingPathComponent(name))
+            // unzipArchive 已按页编号。用整个解压目录替换，避免逐页覆盖时只成功一部分。
+            let pages = try ArchiveExtractor.unzipArchive(zip, to: temp)
+            if ImageFiles.isDirectory(dir) {
+                if let previous, previous.state == DownloadInfo.stateFinish {
+                    let file = dir.appendingPathComponent(SpiderNaming.spiderInfoFilename)
+                    let storedPages = SpiderInfo.read(contentsOf: file, includePTokens: false)?.pages ?? 0
+                    let expected = max(previous.total, galleryInfo.pages, storedPages)
+                    guard pages >= expected else {
+                        throw SpiderImportError.invalidArchive("归档仅有 \(pages)/\(expected) 页，已保留原下载")
                     }
                 }
+                // 保留封面、伴生文件和用户放在目录中的其他内容。
+                for name in try fm.contentsOfDirectory(atPath: dir.path)
+                    where name != SpiderNaming.spiderInfoFilename && SpiderNaming.imageIndex(fromFilename: name) == nil {
+                    try fm.copyItem(at: dir.appendingPathComponent(name), to: temp.appendingPathComponent(name))
+                }
             }
-            let si = SpiderInfo(startPage: 0, gid: gid, token: token, pages: n)
-            try? si.write(to: dir.appendingPathComponent(SpiderNaming.spiderInfoFilename))
-            spiderInfoCache?.write(si)
-            if deleteZip { try? fm.removeItem(at: zip) }
-            return n
+            let si = SpiderInfo(startPage: 0, gid: gid, token: token, pages: pages)
+            try si.write(to: temp.appendingPathComponent(SpiderNaming.spiderInfoFilename))
+            return si
         }.value
 
-        addLabel(label)
-        if infos[gid] != nil {
-            markFinished(gid, pages: pages)
-        } else {
-            addDownload(galleryInfo, label: label, state: DownloadInfo.stateFinish)
-            markFinished(gid, pages: pages)
+        try Task.checkCancellation()
+        let backup = dir.deletingLastPathComponent().appendingPathComponent(".previous-\(UUID().uuidString)")
+        let replacing = ImageFiles.isDirectory(dir)
+        if replacing { try fm.moveItem(at: dir, to: backup) }
+        do {
+            try fm.moveItem(at: temp, to: dir)
+        } catch {
+            if replacing { try fm.moveItem(at: backup, to: dir) }
+            throw error
         }
+        spiderInfoCache?.write(si)
+        if deleteZip { try? fm.removeItem(at: zip) }
+        let pages = si.pages
+        addLabel(label)
+        if infos[gid] == nil {
+            addDownload(galleryInfo, label: label, state: DownloadInfo.stateFinish)
+        }
+        markFinished(gid, pages: pages)
         let result = infos[gid]!
         let existingTags = try? database.galleryTags(gids: [gid]).first
         _ = try? GalleryMetadataWriter.write(info: result, tags: existingTags, pages: pages, to: dir)
+        if replacing {
+            await Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: backup) }.value
+        }
         return result
     }
 

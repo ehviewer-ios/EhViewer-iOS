@@ -460,6 +460,7 @@ public actor ArchiverDownloader {
 
     private func complete(_ record: TaskRecord, zip: URL) async {
         let gid = record.galleryInfo.gid
+        guard active[gid]?.record.taskId == record.taskId else { return }
         broadcaster.yield(.success(gid: gid, taskId: record.taskId, zip: zip))
         guard let completion else {
             active.removeValue(forKey: gid)
@@ -468,10 +469,14 @@ public actor ArchiverDownloader {
         }
         do {
             try await completion(zip, record.galleryInfo, record.taskId)
+            // 导入期间同一画廊可能已经重启，旧任务不能清理新任务或它的同名文件。
+            guard active[gid]?.record.taskId == record.taskId else { return }
             active.removeValue(forKey: gid)
+            try? FileManager.default.removeItem(at: zip)
             saveRecords()
             broadcaster.yield(.imported(gid: gid, taskId: record.taskId))
         } catch {
+            guard active[gid]?.record.taskId == record.taskId else { return }
             active.removeValue(forKey: gid)
             try? FileManager.default.removeItem(at: zip)
             saveRecords()

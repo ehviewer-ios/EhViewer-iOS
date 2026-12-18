@@ -9,6 +9,34 @@ import Testing
                                                                                                settings: settings))
     }
 
+    @Test func failedRefreshKeepsDownloadedPage() async throws {
+        let dirs = TestDirs()
+        defer { dirs.cleanup() }
+        let dir = dirs.download.appendingPathComponent("100-Forest")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let page = dir.appendingPathComponent("00000001.jpg")
+        let previous = FakeProvider.imageData(0)
+        try previous.write(to: page)
+        var si = SpiderInfo(gid: 100, token: "tok100", pages: 1)
+        si.pTokenMap = [0: FakeProvider.pToken(0)]
+        try si.write(to: dir.appendingPathComponent(".ehviewer"))
+        let provider = FakeProvider(gid: 100, pages: 1)
+        provider.fail509 = [0]
+        let loader = makeLoader(provider, dirs, settings: LoaderSettings(workerCount: 1, preloadCount: 0))
+        let events = loader.events
+        await loader.start()
+        await loader.request(0)
+        let first = await collect(events) { event, _ in if case .pageLoaded(0, _, _) = event { return true }; return false }
+        try #require(first != nil)
+        let next = loader.events
+        await loader.request(0, force: true)
+        let second = await collect(next) { event, _ in if case .pageFailed(0, _, _) = event { return true }; return false }
+        await loader.stop()
+        try #require(second?.contains(.got509(index: 0)) == true)
+        let after = try? Data(contentsOf: page)
+        #expect(after == previous)
+    }
+
     @Test func loadsPageCountAndImage() async throws {
         let dirs = TestDirs()
         defer { dirs.cleanup() }

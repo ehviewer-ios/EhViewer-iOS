@@ -379,6 +379,12 @@ public final class EhAPI: Sendable {
         ], referer: url, origin: env.site.origin)
         let (resp, body) = try await send(req)
         try EhEngineErrors.check(resp, body: body)
+        // 登录跳转最终也可能返回 200。让批量移动保留本地收藏。
+        if resp.url.lastPathComponent == "bounce_login.php" || resp.url.query?.contains("act=Login") == true
+            || body.contains("This page requires you to log on.</p>")
+            || (body.contains("<form") && body.contains("bounce_login.php")) {
+            throw EhError.notSignedIn
+        }
     }
 
     /// 逐个调用 addFavorites（note 为空）。对应 `addFavoritesRange`

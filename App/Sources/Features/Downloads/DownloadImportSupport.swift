@@ -77,26 +77,8 @@ enum DownloadImporter {
 
     /// 删除下载项；deleteFiles 时一并删除导入时复制进当前归档目录（私有或公开）的压缩包
     static func delete(_ gids: [Int64], deleteFiles: Bool, model: AppModel) {
-        var copies: [URL] = []
-        if deleteFiles {
-            let candidateDirs = [
-                model.directories.privateArchiveDirURL.standardizedFileURL.path,
-                model.directories.publicArchiveDirURL.standardizedFileURL.path,
-            ]
-            for gid in gids {
-                guard let info = model.downloads.downloadInfo(gid),
-                      let u = DownloadDisplay.resolvedArchiveURL(info, model: model) else { continue }
-                let path = u.standardizedFileURL.path
-                if candidateDirs.contains(where: { path.hasPrefix($0 + "/") }) {
-                    copies.append(u)
-                }
-            }
-        }
-        if gids.count == 1, let gid = gids.first {
-            model.deleteDownload(gid: gid, deleteFiles: deleteFiles)
-        } else {
-            model.downloads.deleteRangeDownload(gids, deleteFiles: deleteFiles)
-        }
-        for u in copies { try? FileManager.default.removeItem(at: u) }
+        model.downloads.deleteRangeDownload(gids, deleteFiles: deleteFiles, archiveDirectories: [
+            model.directories.privateArchiveDirURL, model.directories.publicArchiveDirURL,
+        ])
     }
 }

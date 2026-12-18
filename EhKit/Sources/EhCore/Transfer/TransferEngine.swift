@@ -193,12 +193,10 @@ public actor TransferEngine {
     private var replyWaiter: CheckedContinuation<WiFiFrame, Error>?
 
     // 接收端状态（对应 WiFiClientActivity 字段）
-    private var fileWriteState = WiFiDownloadMigration.FileWriteState()
+    private var incomingFiles: [URL: (temp: URL, offset: Int64)] = [:]
     private var galleryDirCache: [String: URL] = [:]
     private var dirnameByGid: [Int64: String] = [:]
     private var pendingFiles: [String: Set<String>] = [:]
-    private var dirFilesCompleted = 0
-    private var dirFilesNeeded = 0
     private var currentDirProgress: TransferProgress?
     private var receivedBytes: Int64 = 0
 
@@ -230,6 +228,7 @@ public actor TransferEngine {
     public func connectionClosed(generation: Int, reason: String?) {
         guard generation == connectionGeneration else { return }
         frameSender = nil
+        resetReceiverState()
         failWaiter(TransferError.disconnected(reason))
         emit(.disconnected(reason: reason))
     }
@@ -483,12 +482,11 @@ public actor TransferEngine {
     // MARK: - 接收
 
     private func resetReceiverState() {
-        fileWriteState = .init()
+        for file in incomingFiles.values { try? FileManager.default.removeItem(at: file.temp) }
+        incomingFiles.removeAll()
         galleryDirCache.removeAll()
         dirnameByGid.removeAll()
         pendingFiles.removeAll()
-        dirFilesCompleted = 0
-        dirFilesNeeded = 0
         currentDirProgress = nil
         receivedBytes = 0
     }
@@ -569,10 +567,11 @@ public actor TransferEngine {
             await sendAck(manifest, needed: [])
             return
         }
-        // Android 仅在新建目录时写 DownloadDirname；这里额外在库中没有该 gid 的记录时也写入
+        // 新建接收目录不代表原目录已失效。保留本机仍可用的关联。
         do {
-            let hasRecord = ensured.created ? false : try store.downloadDirname(gid: manifest.gid) != nil
-            if !hasRecord {
+            let existing = try store.downloadDirname(gid: manifest.gid)
+                .flatMap { WiFiDownloadMigration.resolveGalleryDir(root: root, dirname: $0) }
+            if existing.map({ WiFiDownloadMigration.isDirectory($0, .default) }) != true {
                 try store.putDownloadDirname(gid: manifest.gid, dirname: manifest.dirname)
             }
         } catch {
@@ -580,13 +579,9 @@ public actor TransferEngine {
         }
         dirnameByGid[manifest.gid] = manifest.dirname
         galleryDirCache[key] = ensured.url
-        if manifest.pageIndex == 1 {
-            dirFilesCompleted = 0
-            receivedBytes = 0
-        }
+        if manifest.pageIndex == 1 { receivedBytes = 0 }
         let needed = WiFiDownloadMigration.filterFilesNeeded(ensured.url, remoteFiles: manifest.files)
         pendingFiles[key] = Set(needed)
-        dirFilesNeeded = needed.count
 
         var p = TransferProgress(direction: .receiving, kind: .downloadDir, current: Int(manifest.pageIndex),
                                  total: Int(manifest.pageSize))
@@ -612,53 +607,39 @@ public actor TransferEngine {
     private func applyFileChunk(_ chunk: WiFiDownloadMigration.FileChunk) {
         guard let dirname = dirnameByGid[chunk.gid] else { return }
         let key = Self.dirKey(chunk.gid, dirname)
-        var galleryDir = galleryDirCache[key]
-        if galleryDir == nil {
-            guard let root = store.downloadRoot,
-                  let ensured = WiFiDownloadMigration.ensureGalleryDir(root: root, dirname: dirname) else { return }
-            galleryDir = ensured.url
-            galleryDirCache[key] = ensured.url
-        }
-        guard let dir = galleryDir, let target = WiFiDownloadMigration.resolveFileInGallery(dir, chunk.name)
-        else { return }
-        let fileKey = key + "/" + chunk.name
+        guard let dir = galleryDirCache[key], pendingFiles[key]?.contains(chunk.name) == true,
+              let target = WiFiDownloadMigration.resolveFileInGallery(dir, chunk.name) else { return }
+
+        // 同目录暂存，校验通过后再替换。首块重传时从头写入。
+        let parent = target.deletingLastPathComponent()
+        let temp = incomingFiles[target]?.temp ?? parent.appendingPathComponent(".transfer-\(UUID().uuidString)")
+        let offset = chunk.chunkIndex == 0 ? 0 : (incomingFiles[target]?.offset ?? 0)
         do {
-            var offset = fileWriteState.offset(fileKey)
-            if chunk.chunkIndex == 0 {
-                offset = 0
-                fileWriteState.clear(fileKey)
-                var isDir: ObjCBool = false
-                if FileManager.default.fileExists(atPath: target.path, isDirectory: &isDir), !isDir.boolValue {
-                    try? FileManager.default.removeItem(at: target)
-                }
+            try WiFiDownloadMigration.writeChunk(parent, relPath: temp.lastPathComponent, data: chunk.data, offset: offset)
+            receivedBytes += Int64(chunk.data.count)
+            guard chunk.lastChunk else {
+                incomingFiles[target] = (temp, offset + Int64(chunk.data.count))
+                return
             }
-            if !chunk.data.isEmpty || chunk.chunkIndex == 0 {
-                // 空文件也要创建（Android 空数据不写，文件不存在会导致 MD5 校验失败）
-                try WiFiDownloadMigration.writeChunk(dir, relPath: chunk.name, data: chunk.data, offset: offset)
-                fileWriteState.addWritten(fileKey, chunk.data.count)
-                receivedBytes += Int64(chunk.data.count)
+            incomingFiles[target] = nil
+            guard WiFiDownloadMigration.verifyFileMd5(temp, expected: chunk.fileMd5) else {
+                try? FileManager.default.removeItem(at: temp)
+                emit(.fileChecksumFailed(gid: chunk.gid, name: chunk.name))
+                return
             }
-            if chunk.lastChunk {
-                if !WiFiDownloadMigration.verifyFileMd5(target, expected: chunk.fileMd5) {
-                    try? FileManager.default.removeItem(at: target)
-                    emit(.fileChecksumFailed(gid: chunk.gid, name: chunk.name))
-                }
-                fileWriteState.clear(fileKey)
-                dirFilesCompleted += 1
-                if var p = currentDirProgress, p.dirname == dirname {
-                    p.fileIndex += 1
-                    p.fileName = chunk.name
-                    p.bytes = receivedBytes
-                    currentDirProgress = p
-                    emit(.progress(p))
-                }
-                if var pending = pendingFiles[key] {
-                    pending.remove(chunk.name)
-                    pendingFiles[key] = pending
-                    if pending.isEmpty { finishDirectory(gid: chunk.gid, dirname: dirname, dir: dir) }
-                }
+            guard rename(temp.path, target.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+            if var p = currentDirProgress, p.dirname == dirname {
+                p.fileIndex += 1
+                p.fileName = chunk.name
+                p.bytes = receivedBytes
+                currentDirProgress = p
+                emit(.progress(p))
             }
+            pendingFiles[key]?.remove(chunk.name)
+            if pendingFiles[key]?.isEmpty == true { finishDirectory(gid: chunk.gid, dirname: dirname, dir: dir) }
         } catch {
+            incomingFiles[target] = nil
+            try? FileManager.default.removeItem(at: temp)
             emit(.error("写入文件失败：\(chunk.name)：\(error)"))
         }
     }
