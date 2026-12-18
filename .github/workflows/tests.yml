@@ -23,7 +23,7 @@ jobs:
         run: swift test --jobs 4 -Xswiftc -strict-concurrency=complete
 
   ios:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
