@@ -138,7 +138,7 @@ struct FavoriteSheet: View {
             saving = false
             if let error {
                 if !GalleryDetailModel.isCancellation(error) {
-                    failureTitle = "收藏失败"
+                    failureTitle = slot == -1 && vm.isLocalFavorite ? "收藏未完成" : "收藏失败"
                     failure = error.localizedDescription
                 }
             } else {

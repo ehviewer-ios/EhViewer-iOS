@@ -71,7 +71,9 @@ extension AppModel {
                 let name = dir.lastPathComponent
                 guard gid > 0, let token else {
                     if let prefix = name.split(separator: "-").first, let id = Int64(prefix), !known.contains(id) {
-                        issues.append(.init(.failed, name: name, detail: "缺少有效的画廊元数据"))
+                        let reason = meta.spider?.token == DownloadManager.localToken
+                            ? "本地相册需要从下载页重新导入原文件夹" : "缺少有效的画廊元数据"
+                        issues.append(.init(.failed, name: name, detail: reason))
                     }
                     continue
                 }
@@ -195,10 +197,9 @@ extension AppModel {
         }.value
     }
 
-    /// 清理无效下载：跳过正在下载或排队的画廊；删除空目录；.ehviewer 缺失/无效、或图片数与页数不符的目录记为无效，
-    /// 页数不符时仅删除其中图片文件（保留 ComicInfo.xml 等附属文件）并把下载项重置为未下载。返回无效数量与日志
+    /// 清理空目录和明确缺页的下载。跳过活动任务、重复页及无法核对的图片，保留附属文件。
     func cleanInvalidDownloads() async -> (count: Int, logs: [String]) {
-        guard startupError == nil, !isMigratingDownloads, let root = downloadRoot,
+        guard startupError == nil, !isMigratingDownloads, !downloads.isImporting, let root = downloadRoot,
               (try? database.allDownloadInfo()) != nil else { return (0, []) }
         let activeGids = Set([downloads.currentGid].compactMap { $0 } + downloads.waitList)
         let activeDirnames: Set<String> = Set(activeGids.compactMap { downloads.location.findDownloadDirname(gid: $0) })
@@ -236,7 +237,9 @@ extension AppModel {
                 if activeGids.contains(si.gid) { continue }
                 // 只统计规范命名的图片文件（%08d.ext），避免把 ComicInfo.xml 等附属文件计入页数导致误删
                 let images = sub.filter { SpiderNaming.imageIndex(fromFilename: $0.lastPathComponent) != nil }
-                if images.count != si.pages {
+                // 只有每个待删文件都对应唯一有效页，才按缺页处理。
+                if images.count < si.pages,
+                   (try? DownloadManager.downloadedPages(in: dir, total: si.pages)) == images.count {
                     logs.append("文件数不一致：\(name)，应为 \(si.pages)，实际 \(images.count)")
                     invalid += 1
                     for f in images {

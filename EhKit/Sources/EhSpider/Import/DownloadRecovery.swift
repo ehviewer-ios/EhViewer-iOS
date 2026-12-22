@@ -49,6 +49,37 @@ public struct DownloadConflict: LocalizedError, Sendable {
     init(_ reason: String) { self.reason = reason }
 }
 
+/// 同一批检查、导出或大小统计共用。仅在需要按文件名回退时建立同名索引。
+public struct DownloadArchiveIndex: Sendable {
+    private let infos: [Int64: DownloadInfo]
+    private let directory: URL?
+
+    public init(infos: [Int64: DownloadInfo], directory: URL?) {
+        self.infos = infos
+        self.directory = directory
+    }
+
+    private lazy var duplicates: Set<String> = {
+        var names = Set<String>()
+        var conflicts = Set<String>()
+        for row in infos.values {
+            guard let url = DownloadManager.resolvedArchiveURL(for: row, archiveDirectory: nil) else { continue }
+            let name = url.lastPathComponent.lowercased()
+            if !names.insert(name).inserted { conflicts.insert(name) }
+        }
+        return conflicts
+    }()
+
+    /// 原路径优先。合并数据库后，同名文件可能属于其他记录，需用户重新关联。
+    public mutating func url(for info: DownloadInfo) throws -> URL? {
+        guard let url = DownloadManager.resolvedArchiveURL(for: info, archiveDirectory: directory) else { return nil }
+        if url.absoluteString != info.archiveUri, duplicates.contains(url.lastPathComponent.lowercased()) {
+            throw DownloadConflict("多个下载项使用同名压缩包，请手动重新关联")
+        }
+        return url
+    }
+}
+
 /// 对应 SpiderDen.findDownloadDirname。一次读取全部映射和一级目录，批量操作不逐本扫盘。
 public struct DownloadDirectoryIndex: Sendable {
     public let directories: [String: URL]
@@ -147,11 +178,13 @@ extension DownloadManager {
         activeImports += 1
         defer { activeImports -= 1 }
         let db = database
+        let records = infos
         typealias Checked = (DownloadInfo, DownloadInfo?, String?, DownloadCheck)
         let checked: [Checked] = await Task.detached {
             let dirs: DownloadDirectoryIndex
             do { dirs = try index ?? DownloadDirectoryIndex(root: root, database: db) }
             catch { return [(rows[0], nil, nil, .init(.failed, name: "无法读取下载目录或数据库"))] }
+            var archives = DownloadArchiveIndex(infos: records, directory: archiveDirectory)
             return rows.map { row -> Checked in
                 let name = row.title ?? row.titleJpn ?? String(row.gid)
                 func problem(_ outcome: DownloadCheck.Outcome, _ detail: String) -> Checked {
@@ -160,8 +193,9 @@ extension DownloadManager {
                 do {
                     var info = row
                     if Self.isLocalArchive(row) {
-                        guard let url = Self.resolvedArchiveURL(for: row, archiveDirectory: archiveDirectory),
-                              ImageFiles.isFile(url) else { return problem(.missing, "找不到压缩包") }
+                        guard let url = try archives.url(for: row), ImageFiles.isFile(url) else {
+                            return problem(.missing, "找不到压缩包")
+                        }
                         guard try url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
                             return problem(.conflict, "压缩包不能是符号链接")
                         }
@@ -322,6 +356,7 @@ extension DownloadManager {
             let snapshot = try inspectArchiveMetadata(source)
             try validateIdentity(gid: row.gid, token: row.token ?? "", spider: snapshot.spiderInfo,
                                  sidecar: snapshot.sidecar, comic: snapshot.comicInfo)
+            try snapshot.validatePageCount()
             let archive = try ArchiveSource.openArchive(source)
             try fm.createDirectory(at: dest, withIntermediateDirectories: false)
             for (i, entry) in ArchiveSource.imageEntryPaths(of: archive).enumerated() {
@@ -329,8 +364,6 @@ extension DownloadManager {
                 let dst = dest.appendingPathComponent(SpiderNaming.imageFilename(index: i, extension: ext))
                 _ = try archive.extract(entry, to: dst)
             }
-            let declared = snapshot.spiderInfo?.pages ?? snapshot.sidecar?.pages ?? snapshot.comicInfo?.pageCount ?? 0
-            guard declared <= 0 || declared == snapshot.imageCount else { throw DownloadConflict("压缩包页数与元数据不符") }
             var si = snapshot.spiderInfo ?? SpiderInfo(gid: row.gid, token: row.token)
             si.pages = snapshot.imageCount
             if let sidecar = snapshot.sidecar {

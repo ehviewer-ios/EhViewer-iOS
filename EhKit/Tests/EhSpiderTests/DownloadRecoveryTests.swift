@@ -48,6 +48,25 @@ import Testing
         #expect(GalleryMetadataWriter.read(in: dir).sidecar?.pages == 3)
     }
 
+    @Test func exportUsesReaderPagesAndPreservesPageCount() throws {
+        let f = try ImportTests.Fixture()
+        defer { f.dirs.cleanup() }
+        let dir = try directory(f.dirs.download, name: "42-Forest")
+        for name in ["00000001.png", "00000003.jpg"] {
+            try FakeProvider.imageData(8).write(to: dir.appendingPathComponent(name))
+        }
+        let row = DownloadInfo(gid: 42, token: token, title: "Forest", state: DownloadInfo.stateFinish)
+        let file = f.dirs.root.appendingPathComponent("forest.cbz")
+        try GalleryCBZExporter.exportItem(.init(info: row, sourceURL: dir), to: file, tempDirectory: f.dirs.temp)
+        let snapshot = try DownloadManager.inspectArchiveMetadata(file)
+        #expect(snapshot.imageCount == 2)
+        #expect(snapshot.sidecar?.pages == 2)
+        #expect(GalleryMetadataWriter.read(in: dir).sidecar?.pages == 2)
+        let archive = try ArchiveSource.openArchive(file)
+        let entries = ArchiveSource.imageEntryPaths(of: archive)
+        #expect(entries.map(\.path) == ["00000001.jpg", "00000002.jpg"])
+    }
+
     @Test func readBeforeDeleteDoesNotSelectOneOfTwoCopies() throws {
         let f = try ImportTests.Fixture()
         defer { f.dirs.cleanup() }
@@ -61,7 +80,41 @@ import Testing
         #expect(FileManager.default.fileExists(atPath: second.path))
     }
 
-    @Test func incompleteArchiveMustNotReplaceExistingDownload() async throws {
+    @Test(arguments: [false, true])
+    func conflictedArchiveKeepsOriginalFiles(ambiguous: Bool) async throws {
+        let f = try ImportTests.Fixture()
+        defer { f.dirs.cleanup() }
+        let info = GalleryInfo(gid: 42, token: token, title: "Forest", pages: 2)
+        let dir = try directory(f.dirs.download, name: "42-Forest-backup")
+        if ambiguous {
+            _ = try directory(f.dirs.download, name: "42-Forest")
+        } else {
+            try SpiderInfo(gid: 42, token: "9999999999", pages: 2).write(to: dir.appendingPathComponent(".ehviewer"))
+            try f.db.putDownloadDirname(gid: 42, dirname: dir.lastPathComponent)
+        }
+        let zip = f.dirs.root.appendingPathComponent("new.zip")
+        try makeZip(at: zip, entries: [("1.jpg", FakeProvider.imageData(8)), ("2.jpg", FakeProvider.imageData(9))])
+        await #expect(throws: DownloadConflict.self) {
+            try await f.manager.importDownloadedArchive(zip: zip, galleryInfo: info, tempDirectory: f.dirs.temp)
+        }
+        #expect(try Data(contentsOf: dir.appendingPathComponent("00000001.jpg")) == FakeProvider.imageData(0))
+        #expect(f.manager.downloadInfo(42) == nil)
+    }
+
+    @Test func incompleteNativeCBZCannotRenumberPages() async throws {
+        let f = try ImportTests.Fixture()
+        defer { f.dirs.cleanup() }
+        let file = f.dirs.root.appendingPathComponent("forest.cbz")
+        try makeZip(at: file, entries: [("00000001.jpg", FakeProvider.imageData(0)), ("00000003.jpg", FakeProvider.imageData(2)),
+                                       (".ehviewer", SpiderInfo(gid: 42, token: token, pages: 3).textData())])
+        await #expect(throws: DownloadConflict.self) { try await f.manager.importArchive(file) }
+        #expect(f.manager.downloadInfo(42) == nil)
+        #expect(try f.db.downloadDirname(gid: 42) == nil)
+        #expect(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    @Test(arguments: [false, true])
+    func incompleteArchiveMustNotReplaceExistingDownload(emptyPage: Bool) async throws {
         let f = try ImportTests.Fixture()
         defer { f.dirs.cleanup() }
         let dir = f.dirs.download.appendingPathComponent("42-Forest")
@@ -70,7 +123,9 @@ import Testing
         let info = GalleryInfo(gid: 42, token: token, title: "Forest", pages: 3)
         try f.manager.registerDirectory(DownloadInfo(info, state: DownloadInfo.stateFinish), dirname: dir.lastPathComponent)
         let zip = f.dirs.root.appendingPathComponent("short.zip")
-        try makeZip(at: zip, entries: [("1.jpg", FakeProvider.imageData(9))])
+        var entries = [("1.jpg", FakeProvider.imageData(9))]
+        if emptyPage { entries += [("2.jpg", Data()), ("3.jpg", FakeProvider.imageData(8))] }
+        try makeZip(at: zip, entries: entries)
         await #expect(throws: SpiderImportError.self) {
             try await f.manager.importDownloadedArchive(zip: zip, galleryInfo: info, tempDirectory: f.dirs.temp)
         }
@@ -91,8 +146,23 @@ import Testing
         let result = try await f.manager.importDownloadedArchive(zip: zip, galleryInfo: info, tempDirectory: f.dirs.temp)
         #expect(result.finished == 2)
         #expect(try Data(contentsOf: note) == Data("keep".utf8))
+        #expect(SpiderInfo.read(contentsOf: dir.appendingPathComponent(".ehviewer"))?.startPage == 1)
+        #expect(f.manager.spiderInfoCache?.read(gid: 42)?.startPage == 1)
         #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("00000001.jpg").path))
         #expect(try Data(contentsOf: dir.appendingPathComponent("00000001.png")) == FakeProvider.imageData(8))
+    }
+
+    @Test(arguments: [true, false])
+    func archiveUsesMatchingCachedProgressWithinBounds(matching: Bool) async throws {
+        let f = try ImportTests.Fixture()
+        defer { f.dirs.cleanup() }
+        let info = GalleryInfo(gid: 42, token: token, title: "Forest", pages: 2)
+        f.manager.spiderInfoCache?.write(SpiderInfo(startPage: 6, gid: 42, token: matching ? token : "9999999999", pages: 7))
+        let zip = f.dirs.root.appendingPathComponent("full.zip")
+        try makeZip(at: zip, entries: [("1.jpg", FakeProvider.imageData(0)), ("2.jpg", FakeProvider.imageData(1))])
+        try await f.manager.importDownloadedArchive(zip: zip, galleryInfo: info, tempDirectory: f.dirs.temp)
+        let dir = try #require(f.manager.downloadDirectory(for: 42))
+        #expect(SpiderInfo.read(contentsOf: dir.appendingPathComponent(".ehviewer"))?.startPage == (matching ? 1 : 0))
     }
 
     @Test func failedRegistrationMustLeaveImportRetryable() async throws {
@@ -281,6 +351,33 @@ import Testing
         #expect(await f.manager.checkDownloadFiles([42]).first?.outcome == .missing)
         try await f.manager.relinkDownload(42, to: file, archiveDirectory: nil)
         #expect(await f.manager.checkDownloadFiles([42]).first?.outcome == .existing)
+    }
+
+    @Test func databaseMergeOnlyRecoversUniqueArchiveNames() async throws {
+        let f = try ImportTests.Fixture()
+        defer { f.dirs.cleanup() }
+        let old = try EhDatabase.inMemory()
+        let previous = f.dirs.root.appendingPathComponent("previous")
+        let current = f.dirs.root.appendingPathComponent("archive")
+        try FileManager.default.createDirectory(at: current, withIntermediateDirectories: true)
+        for (gid, name) in [(41, "forest.cbz"), (42, "lake.cbz")] {
+            let row = DownloadInfo(gid: Int64(gid), token: "", title: name, state: DownloadInfo.stateFinish,
+                                   archiveUri: previous.appendingPathComponent(name).absoluteString)
+            try old.putDownloadInfo(row)
+            try makeZip(at: current.appendingPathComponent(name), entries: [("1.jpg", FakeProvider.imageData(gid))])
+        }
+        let owner = DownloadInfo(gid: 43, token: "", title: "Forest", state: DownloadInfo.stateFinish,
+                                 archiveUri: current.appendingPathComponent("forest.cbz").absoluteString)
+        try f.db.putDownloadInfo(owner)
+        let file = f.dirs.root.appendingPathComponent("previous.db")
+        try old.exportDatabase(to: file)
+        try f.db.importDatabase(from: file)
+        f.manager.reloadFromDatabase()
+        // 只检查新合并的记录，也必须考虑原库中未选中的文件所有者。
+        let checks = await f.manager.checkDownloadFiles([41, 42], archiveDirectory: current)
+        #expect(checks.first { $0.gid == 41 }?.outcome == .conflict)
+        #expect(checks.first { $0.gid == 42 }?.outcome == .existing)
+        #expect(f.manager.downloadInfo(43)?.archiveUri == owner.archiveUri)
     }
 
     @Test func brokenArchiveIsNotReportedAsPresent() async throws {

@@ -308,6 +308,8 @@ final class FavoritesModel {
         isModifying = true
         defer { isModifying = false }
         let ids = targets.map(\.gid)
+        let session = app.accountSession
+        let gen = generation
         do {
             if isLocal {
                 switch dst {
@@ -317,7 +319,12 @@ final class FavoritesModel {
                     Haptics.success() // 条目从列表消失，无需提示
                 case let .cloud(n):
                     guard app.isSignedIn else { throw EhError.notSignedIn }
-                    try await app.api.addFavoritesRange(gids: ids, tokens: targets.map(\.token), dstCat: n)
+                    let memberID = app.cookieStore.identityCookies().memberId
+                    let changed = EhError.other("登录状态已变化，已停止移动并保留本地收藏")
+                    try await app.api.addFavoritesRange(gids: ids, tokens: targets.map(\.token), dstCat: n) {
+                        guard await app.isCurrentSession(session, memberID: memberID) else { throw changed }
+                    }
+                    guard app.isCurrentSession(session, memberID: memberID) else { throw changed }
                     try app.database.removeLocalFavorites(gids: ids)
                     let catName = name(of: n)
                     for gid in ids { app.recordFavoriteChange(gid: gid, slot: n, name: catName) }
@@ -332,6 +339,7 @@ final class FavoritesModel {
             switch dst {
             case .delete:
                 result = try await app.api.modifyFavorites(url: url, gids: ids, dstCat: -1)
+                guard session == app.accountSession else { return }
                 for gid in ids { app.recordFavoriteChange(gid: gid, slot: -2, name: nil) }
                 Haptics.success() // 条目从列表消失，无需提示
             case .local:
@@ -347,14 +355,18 @@ final class FavoritesModel {
                     app.toast.showError("已保存到本地收藏。云端状态待确认，请刷新云端收藏。")
                     return
                 }
+                guard session == app.accountSession else { return }
                 for gid in ids { app.recordFavoriteChange(gid: gid, slot: -1, name: nil) }
                 app.toast.show("已移动到本地收藏", systemImage: "iphone")
             case let .cloud(n):
                 result = try await app.api.modifyFavorites(url: url, gids: ids, dstCat: n)
+                guard session == app.accountSession else { return }
                 let catName = name(of: n)
                 for gid in ids { app.recordFavoriteChange(gid: gid, slot: n, name: catName) }
                 app.toast.show("已移动到 \(catName)", systemImage: "folder")
             }
+            // 修改返回的是原收藏夹的整页列表，不能覆盖后来切换的收藏夹或搜索结果。
+            guard gen == generation else { return }
             generation += 1
             isRefreshing = false
             loadingMore = false

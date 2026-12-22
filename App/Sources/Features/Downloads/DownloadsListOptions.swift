@@ -147,9 +147,10 @@ enum DownloadDisplay {
         model.activeArchiveDir ?? model.directories.privateArchiveDirURL
     }
 
-    /// 解析本地压缩包当前有效路径
-    static func resolvedArchiveURL(_ info: DownloadInfo, model: AppModel) -> URL? {
-        DownloadManager.resolvedArchiveURL(for: info, archiveDirectory: model.activeArchiveDir)
+    /// 只读检查不创建目录，避免每条菜单都设置一次备份属性。
+    static func archiveIndex(_ model: AppModel) -> DownloadArchiveIndex {
+        let dir = model.isDownloadHidden ? model.directories.privateArchiveDirURL : model.directories.publicArchiveDirURL
+        return DownloadArchiveIndex(infos: model.downloads.infos, directory: dir)
     }
 
     /// 是否是本地导入（压缩包 / 相册）
@@ -234,16 +235,17 @@ final class DownloadSizeCache {
         guard !model.isMigratingDownloads, let root = model.downloads.location.root else { return }
         let infos = model.downloads.infos
         let db = model.database
-        let archive = model.activeArchiveDir
+        let archiveIndex = DownloadDisplay.archiveIndex(model)
         let cached = paths
         let scan = Task.detached(priority: .utility) { () -> ([Int64], [(Int64, URL)])? in
             guard let index = try? DownloadDirectoryIndex(root: root, database: db) else { return nil }
             var stale = Set(cached.keys)
             var pending: [(Int64, URL)] = []
+            var archives = archiveIndex
             for (gid, info) in infos where info.state == DownloadInfo.stateFinish {
                 guard !Task.isCancelled else { return nil }
                 let url = DownloadManager.isLocalArchive(info)
-                    ? DownloadManager.resolvedArchiveURL(for: info, archiveDirectory: archive)
+                    ? try? archives.url(for: info)
                     : try? index.directory(for: gid)
                 guard let url else { continue }
                 if cached[gid] == url { stale.remove(gid) }

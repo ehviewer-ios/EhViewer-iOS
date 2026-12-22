@@ -39,7 +39,7 @@ final class GalleryListModel {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var isRefreshing = false
     @ObservationIgnored private var loadingMore = false
-    @ObservationIgnored private var started = false
+    @ObservationIgnored private var accountSession: UUID?
 
     init(builder: ListUrlBuilder) {
         base = builder
@@ -99,8 +99,17 @@ final class GalleryListModel {
 
     func start(_ model: AppModel) {
         app = model
-        guard !started else { return }
-        started = true
+        let previous = accountSession
+        accountSession = model.accountSession
+        if let previous {
+            guard previous != model.accountSession, builder.mode == .subscription else { return }
+            resetContent()
+        }
+        if builder.mode == .subscription, !model.isSignedIn {
+            lastError = EhError.notSignedIn
+            phase = .failed
+            return
+        }
         Task { await refresh() }
     }
 
@@ -202,7 +211,7 @@ final class GalleryListModel {
         case .keyword:
             let source = keywordSearchBase()
             b = ListUrlBuilder()
-            b.mode = base.mode == .subscription ? .subscription : .normal
+            b.mode = source.mode
             b.category = source.category
             b.advanceSearch = source.advanceSearch
             b.minRating = source.minRating
@@ -332,6 +341,12 @@ final class GalleryListModel {
 
     private func resetContent() {
         generation += 1
+        pages = 0
+        firstPage = 0
+        lastPage = 0
+        firstHrefs = ListPageHrefs()
+        lastHrefs = ListPageHrefs()
+        lastError = nil
         items = []
         gids = []
         phase = .idle

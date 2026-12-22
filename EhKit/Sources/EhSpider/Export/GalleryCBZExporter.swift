@@ -214,17 +214,19 @@ public enum GalleryCBZExporter {
             throw SpiderImportError.notADirectory
         }
         // 下载总页数不入库，重启后从 .ehviewer 取回。普通相册没有原生页码约束。
-        if item.info.archiveUri == nil, item.info.token != DownloadManager.localToken {
-            let file = dir.appendingPathComponent(SpiderNaming.spiderInfoFilename)
-            let total = max(item.info.total, SpiderInfo.read(contentsOf: file, includePTokens: false)?.pages ?? 0)
-            if total > 0 {
-                let pages = try DownloadManager.downloadPageSummary(in: dir, total: total)
-                guard pages.finished == total else {
-                    throw SpiderImportError.conflict("缺少第 \(pages.missing.map(String.init).joined(separator: "、")) 页")
-                }
+        let images: [URL]
+        let file = dir.appendingPathComponent(SpiderNaming.spiderInfoFilename)
+        let native = item.info.archiveUri == nil && item.info.token != DownloadManager.localToken
+        let total = native ? max(item.info.total, SpiderInfo.read(contentsOf: file, includePTokens: false)?.pages ?? 0) : 0
+        if total > 0 {
+            let pages = try DownloadManager.downloadPageFiles(in: dir, total: total, fileManager: fileManager)
+            guard pages.files.count == total else {
+                throw SpiderImportError.conflict("缺少第 \(pages.missing.map(String.init).joined(separator: "、")) 页")
             }
+            images = (0..<total).compactMap { pages.files[$0] }
+        } else {
+            images = GalleryMetadataWriter.orderedImageFiles(in: dir, fileManager: fileManager)
         }
-        let images = GalleryMetadataWriter.orderedImageFiles(in: dir, fileManager: fileManager)
         guard !images.isEmpty else { throw SpiderImportError.noImages }
 
         // 先顺手把最新伴生元数据同步回原画廊目录，再写入 CBZ

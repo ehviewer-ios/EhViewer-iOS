@@ -35,17 +35,23 @@ extension CBZExportNaming {
 enum DownloadCBZExportHelper {
     /// 判断画廊是否具备可导出的本地文件
     static func canExport(_ info: DownloadInfo, model: AppModel) -> Bool {
+        var archives = DownloadDisplay.archiveIndex(model)
+        return sourceURL(for: info, model: model, archives: &archives) != nil
+    }
+
+    private static func sourceURL(for info: DownloadInfo, model: AppModel, archives: inout DownloadArchiveIndex) -> URL? {
         if DownloadManager.isLocalArchive(info) {
-            return DownloadDisplay.resolvedArchiveURL(info, model: model)
-                .map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+            guard let file = try? archives.url(for: info), FileManager.default.fileExists(atPath: file.path) else { return nil }
+            return file
         }
-        guard DownloadDisplay.isLocal(info) || info.state == DownloadInfo.stateFinish else { return false }
-        return model.downloads.downloadDirectory(for: info.gid) != nil
+        guard DownloadDisplay.isLocal(info) || info.state == DownloadInfo.stateFinish else { return nil }
+        return model.downloads.downloadDirectory(for: info.gid)
     }
 
     /// 构造批量导出请求（自动过滤未完成或缺失目录的项）
     static func makeRequest(from infos: [DownloadInfo], model: AppModel) -> CBZExportRequest {
-        let ready = infos.filter { canExport($0, model: model) }
+        var archives = DownloadDisplay.archiveIndex(model)
+        let ready = infos.filter { sourceURL(for: $0, model: model, archives: &archives) != nil }
         return CBZExportRequest(infos: ready, skippedUnfinished: max(infos.count - ready.count, 0))
     }
 
@@ -54,15 +60,11 @@ enum DownloadCBZExportHelper {
         let gids = infos.map(\.gid)
         let tagRows = (try? model.database.galleryTags(gids: gids)) ?? []
         let tagsByGid = Dictionary(tagRows.map { ($0.gid, $0) }, uniquingKeysWith: { _, b in b })
+        var archives = DownloadDisplay.archiveIndex(model)
         return infos.compactMap { info in
-            if DownloadManager.isLocalArchive(info) {
-                guard let url = DownloadDisplay.resolvedArchiveURL(info, model: model),
-                      FileManager.default.fileExists(atPath: url.path) else { return nil }
-                return CBZExportItem(info: info, sourceURL: url, isArchive: true, tags: tagsByGid[info.gid])
-            } else {
-                guard let dir = model.downloads.downloadDirectory(for: info.gid) else { return nil }
-                return CBZExportItem(info: info, sourceURL: dir, isArchive: false, tags: tagsByGid[info.gid])
-            }
+            guard let url = sourceURL(for: info, model: model, archives: &archives) else { return nil }
+            return CBZExportItem(info: info, sourceURL: url, isArchive: DownloadManager.isLocalArchive(info),
+                                 tags: tagsByGid[info.gid])
         }
     }
 

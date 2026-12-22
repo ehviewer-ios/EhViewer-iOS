@@ -280,7 +280,7 @@ struct DownloadSettingsView: View {
                 }
             }
             Button("清理无效下载") { confirmInvalid = true }
-                .disabled(maintenanceRunning != nil || isMigratingStorage || model.startupError != nil)
+                .disabled(maintenanceRunning != nil || isMigratingStorage || model.downloads.isImporting || model.startupError != nil)
                 .confirmationDialog("清理无效下载？", isPresented: $confirmInvalid,
                                     titleVisibility: .visible) {
                     Button("清理", role: .destructive) {
@@ -290,7 +290,7 @@ struct DownloadSettingsView: View {
                         }
                     }
                 } message: {
-                    Text("将删除空的下载文件夹；已下载图片数与画廊页数不符的，会删除已下载的图片并重置为未下载。")
+                    Text("将删除空的下载文件夹。对确认缺页的画廊，将删除已下载的图片并重置为未下载。含重复页的目录会保留。")
                 }
             if let maintenanceRunning {
                 HStack { ProgressView(); Text("正在\(maintenanceRunning)…").foregroundStyle(.secondary) }
@@ -298,7 +298,7 @@ struct DownloadSettingsView: View {
         } header: {
             Text("维护")
         } footer: {
-            Text("更新画廊元数据：为已有下载补齐标签（不消耗图片额度）并写入 ComicInfo.xml 与 eh-metadata.json（含中文标签）。\n恢复下载项：找回未登记的画廊，检查缺页、文件冲突和失败原因。可手动关联原文件。\n清理冗余文件：核对未入库的画廊目录，确认后删除。含未知文件的目录会保留。\n清理无效下载：删除空的下载文件夹；已下载图片数与画廊页数不符的，删除已下载的图片并重置为未下载。")
+            Text("更新画廊元数据：为已有下载补齐标签（不消耗图片额度）并写入 ComicInfo.xml 与 eh-metadata.json（含中文标签）。\n恢复下载项：找回未登记的画廊，检查缺页、文件冲突和失败原因。可手动关联原文件。\n清理冗余文件：核对未入库的画廊目录，确认后删除。含未知文件的目录会保留。\n清理无效下载：删除空的下载文件夹，删除确认缺页的画廊图片并重置为未下载。含重复页的目录会保留。")
         }
     }
 

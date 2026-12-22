@@ -26,7 +26,7 @@ extension DownloadManager {
         return !uri.hasPrefix(localAlbumURIPrefix)
     }
 
-    /// 解析本地压缩包的实际文件位置：优先 `archiveUri` 原路径，失效时按文件名在当前归档目录中回退查找
+    /// 单条记录的候选路径，不判断归属。访问文件时用 DownloadArchiveIndex 核对同名记录。
     public nonisolated static func resolvedArchiveURL(
         for info: DownloadInfo,
         archiveDirectory: URL?,
@@ -55,6 +55,14 @@ extension DownloadManager {
         let sidecar: GallerySidecarMetadata?
         let comicInfo: ComicInfo?
         let spiderInfo: SpiderInfo?
+
+        /// 仅在还原原生下载时核对页数。普通压缩包仍按图片顺序阅读。
+        func validatePageCount() throws {
+            let declared = spiderInfo?.pages ?? sidecar?.pages ?? comicInfo?.pageCount ?? 0
+            guard declared <= 0 || declared == imageCount else {
+                throw DownloadConflict("压缩包含 \(imageCount) 张图片，与元数据标注的 \(declared) 页不符")
+            }
+        }
     }
 
     /// 读取压缩包内的 `eh-metadata.json`、`ComicInfo.xml`、`.ehviewer` 与图片数
@@ -242,6 +250,7 @@ extension DownloadManager {
         try Self.validateIdentity(gid: gid, token: token, spider: snapshot.spiderInfo,
                                   sidecar: snapshot.sidecar, comic: snapshot.comicInfo)
         try checkImportIdentity(gid: gid, token: token)
+        try snapshot.validatePageCount()
         guard let root = location.root else { throw SpiderImportError.downloadLocationUnavailable }
 
         let sidecar = snapshot.sidecar
@@ -541,20 +550,30 @@ extension DownloadManager {
 
     /// 缺页按阅读器页码（从 1 开始）显示。大画廊只保留前 10 个缺页，避免报告占用大量内存。
     public nonisolated static func downloadPageSummary(in dir: URL, total: Int) throws -> (finished: Int, missing: [Int]) {
+        let pages = try downloadPageFiles(in: dir, total: total)
+        return (pages.files.count, pages.missing)
+    }
+
+    /// 检查与导出共用有效页。互传后同页可能有多种扩展名，优先选阅读器实际打开的文件。
+    nonisolated static func downloadPageFiles(in dir: URL, total: Int, fileManager: FileManager = .default)
+        throws -> (files: [Int: URL], missing: [Int]) {
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
-        let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys))
-        var indices = Set<Int>()
+        let files = try fileManager.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys))
+        var pages: [Int: URL] = [:]
         for file in files {
             guard let index = SpiderNaming.imageIndex(fromFilename: file.lastPathComponent),
                   total <= 0 || index < total else { continue }
             let values = try file.resourceValues(forKeys: keys)
-            if values.isRegularFile == true, values.isSymbolicLink != true, (values.fileSize ?? 0) > 0 {
-                indices.insert(index)
+            guard values.isRegularFile == true, values.isSymbolicLink != true, (values.fileSize ?? 0) > 0 else { continue }
+            if pages[index] == nil {
+                pages[index] = file
+            } else if let preferred = SpiderNaming.findImageFile(in: dir, index: index, fileManager: fileManager) {
+                pages[index] = preferred
             }
         }
-        guard total > indices.count else { return (indices.count, []) }
-        let missing = (0..<total).lazy.filter { !indices.contains($0) }.prefix(10).map { $0 + 1 }
-        return (indices.count, Array(missing))
+        guard total > pages.count else { return (pages, []) }
+        let missing = (0..<total).lazy.filter { pages[$0] == nil }.prefix(10).map { $0 + 1 }
+        return (pages, Array(missing))
     }
 
     private func importAndroidDownloadDirectory(
@@ -721,43 +740,62 @@ extension DownloadManager {
         activeImports += 1
         defer { activeImports -= 1 }
         guard ImageFiles.isFile(zip) else { throw SpiderImportError.invalidArchive("文件不存在") }
-        guard let dir = location.galleryDownloadDir(for: galleryInfo) else {
-            throw SpiderImportError.downloadLocationUnavailable
-        }
         let gid = galleryInfo.gid
         let token = galleryInfo.token
+        if let old = infos[gid], old.archiveUri != nil || old.token != token {
+            throw DownloadConflict("归档与已有下载项不符，已保留原下载")
+        }
+        guard let root = location.root, let dir = location.galleryDownloadDir(for: galleryInfo) else {
+            throw SpiderImportError.downloadLocationUnavailable
+        }
         if currentGid == gid { stopCurrentDownload() }
         let previous = infos[gid]
+        let db = database
+        let cache = spiderInfoCache
         let temp = tempDirectory.appendingPathComponent("archiver_\(gid)_\(UUID().uuidString)", isDirectory: true)
         let fm = FileManager.default
         defer { try? fm.removeItem(at: temp) }
-        let si = try await Task.detached {
+        let (si, replacing) = try await Task.detached {
             let fm = FileManager.default
             // unzipArchive 已按页编号。用整个解压目录替换，避免逐页覆盖时只成功一部分。
             let pages = try ArchiveExtractor.unzipArchive(zip, to: temp)
-            if ImageFiles.isDirectory(dir) {
+            var startPage = 0
+            let replacing = ImageFiles.isDirectory(dir)
+            if replacing {
+                // 未登记时按名称推测的目录仅供读取。覆盖前排除多个候选目录和身份冲突。
+                let index = try DownloadDirectoryIndex(root: root, database: db)
+                guard try index.directory(for: gid)?.lastPathComponent == dir.lastPathComponent else {
+                    throw DownloadConflict("归档目标目录已变化，请重新关联")
+                }
+                let names = try fm.contentsOfDirectory(atPath: dir.path)
+                let hasPages = names.contains { SpiderNaming.imageIndex(fromFilename: $0) != nil }
+                let stored = hasPages || names.contains(SpiderNaming.spiderInfoFilename)
+                    ? try Self.checkedDirectory(dir, gid: gid, token: token) : nil
+                startPage = stored?.startPage ?? 0
                 if let previous, previous.state == DownloadInfo.stateFinish {
-                    let file = dir.appendingPathComponent(SpiderNaming.spiderInfoFilename)
-                    let storedPages = SpiderInfo.read(contentsOf: file, includePTokens: false)?.pages ?? 0
-                    let expected = max(previous.total, galleryInfo.pages, storedPages)
+                    let expected = max(previous.total, galleryInfo.pages, stored?.pages ?? 0)
                     guard pages >= expected else {
                         throw SpiderImportError.invalidArchive("归档仅有 \(pages)/\(expected) 页，已保留原下载")
                     }
                 }
                 // 保留封面、伴生文件和用户放在目录中的其他内容。
-                for name in try fm.contentsOfDirectory(atPath: dir.path)
+                for name in names
                     where name != SpiderNaming.spiderInfoFilename && SpiderNaming.imageIndex(fromFilename: name) == nil {
                     try fm.copyItem(at: dir.appendingPathComponent(name), to: temp.appendingPathComponent(name))
                 }
             }
-            let si = SpiderInfo(startPage: 0, gid: gid, token: token, pages: pages)
+            // 阅读缓存可能比目录中的进度更新。只继承同一本的进度。
+            if let cache, let cached = SpiderInfo.read(contentsOf: cache.fileURL(gid: gid), includePTokens: false),
+               cached.gid == gid, cached.token == token, cached.pages > 0 {
+                startPage = max(startPage, min(cached.startPage, cached.pages - 1))
+            }
+            let si = SpiderInfo(startPage: max(0, min(startPage, pages - 1)), gid: gid, token: token, pages: pages)
             try si.write(to: temp.appendingPathComponent(SpiderNaming.spiderInfoFilename))
-            return si
+            return (si, replacing)
         }.value
 
         try Task.checkCancellation()
         let backup = dir.deletingLastPathComponent().appendingPathComponent(".previous-\(UUID().uuidString)")
-        let replacing = ImageFiles.isDirectory(dir)
         if replacing { try fm.moveItem(at: dir, to: backup) }
         do {
             try fm.moveItem(at: temp, to: dir)

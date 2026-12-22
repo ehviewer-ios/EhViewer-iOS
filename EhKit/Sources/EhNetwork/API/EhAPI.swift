@@ -388,9 +388,11 @@ public final class EhAPI: Sendable {
     }
 
     /// 逐个调用 addFavorites（note 为空）。对应 `addFavoritesRange`
-    public func addFavoritesRange(gids: [Int64], tokens: [String], dstCat: Int) async throws {
+    public func addFavoritesRange(gids: [Int64], tokens: [String], dstCat: Int,
+                                  validateSession: @Sendable () async throws -> Void = {}) async throws {
         guard gids.count == tokens.count else { throw EhError.other("gids 与 tokens 数量不一致") }
         for (gid, token) in zip(gids, tokens) {
+            try await validateSession()
             try await addFavorites(gid: gid, token: token, dstCat: dstCat, note: nil)
         }
     }

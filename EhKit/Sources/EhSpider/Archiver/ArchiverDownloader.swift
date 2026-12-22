@@ -116,11 +116,11 @@ public actor ArchiverDownloader {
     public func start(_ info: GalleryInfo, url: String, fileName: String? = nil) -> Int64 {
         cancel(gid: info.gid)
         nextTaskId += 1
-        var name = fileName.map { SpiderNaming.sanitizeFilename($0) } ?? ArchiveExtractor.createFileName(info.title, gid: info.gid)
+        var name = ArchiveExtractor.createFileName(fileName ?? info.title, gid: info.gid)
         if name.isEmpty || name == "." || name == ".." {
             name = ArchiveExtractor.createFileName(nil, gid: info.gid)
         }
-        // 与其他活动任务重名时拼入 gid，避免互相覆写 .zip / .part
+        // 与其他活动任务重名时拼入 gid，避免互相覆写 .zip
         if active.values.contains(where: { $0.record.fileName == name }) {
             let suffix = "_\(info.gid)"
             name = ArchiveExtractor.truncateUTF8(name, maxBytes: max(1, ArchiveExtractor.maxArchiverBasenameUTF8Bytes - suffix.utf8.count)) + suffix
@@ -276,8 +276,9 @@ public actor ArchiverDownloader {
         let gid = record.galleryInfo.gid
         let taskId = record.taskId
         let fm = FileManager.default
-        let chunk = directory.appendingPathComponent(record.fileName + ".zip.part")
-        let keep = directory.appendingPathComponent(record.fileName + ".zip.keep")
+        // 临时文件按任务隔离，旧请求的取消回调不能删除重下的文件。长标题也不占用后缀空间。
+        let chunk = directory.appendingPathComponent("\(taskId).zip.part")
+        let keep = directory.appendingPathComponent("\(taskId).zip.keep")
         try? fm.removeItem(at: chunk)
         try? fm.removeItem(at: keep)
         let linked = LockedBox<UInt64?>(nil)

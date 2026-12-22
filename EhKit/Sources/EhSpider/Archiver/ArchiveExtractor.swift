@@ -66,6 +66,9 @@ public enum ArchiveExtractor {
                 if components.contains("..") || components.contains("__MACOSX") { continue }
                 let baseName = entryBaseName(entry.path)
                 if baseName.isEmpty || baseName.hasPrefix("._") || !ImageFiles.isSupportedImageName(baseName) { continue }
+                guard entry.uncompressedSize > 0 else {
+                    throw SpiderImportError.invalidArchive("归档含空图片，已停止导入")
+                }
                 let ext = ImageFiles.imageExtension(ofFilename: baseName)
                 let outFile = destDir.appendingPathComponent(SpiderNaming.imageFilename(index: imageIndex, extension: ext))
                 do {

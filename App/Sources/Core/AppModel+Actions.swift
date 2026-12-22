@@ -135,12 +135,16 @@ extension AppModel {
         if let info = downloads.downloadInfo(gallery.gid), info.token == gallery.token {
             let title = title(of: info.galleryInfo)
             if DownloadManager.isLocalArchive(info) {
-                guard let file = DownloadDisplay.resolvedArchiveURL(info, model: self),
-                      FileManager.default.fileExists(atPath: file.path) else {
-                    toast.showError("找不到压缩包，请在下载页重新关联")
-                    return
+                var archives = DownloadDisplay.archiveIndex(self)
+                do {
+                    guard let file = try archives.url(for: info), FileManager.default.fileExists(atPath: file.path) else {
+                        toast.showError("找不到压缩包，请在下载页重新关联")
+                        return
+                    }
+                    openReader(.init(source: .archive(file, title: title, gid: info.gid)))
+                } catch {
+                    toast.error(error)
                 }
-                openReader(.init(source: .archive(file, title: title, gid: info.gid)))
                 return
             }
             if DownloadManager.isLocalAlbum(info) {

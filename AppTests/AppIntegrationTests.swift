@@ -174,13 +174,15 @@ private struct LoginPageTransport: HTTPTransport {
         #expect(app.resolved(item).favoriteSlot != 2)
     }
 
-    @Test func deletingStaleArchiveMustKeepOtherOwnersFile() throws {
+    @Test func staleArchiveCannotReadShareOrDeleteOtherOwnersFile() async throws {
         defer { cleanup() }
         let app = try fixture()
         let archive = try #require(app.activeArchiveDir)
         let old = root.appendingPathComponent("old-container/archive/forest.cbz")
         let current = archive.appendingPathComponent("forest.cbz")
-        try Data("owner 502".utf8).write(to: current)
+        let album = try await album(app)
+        let dir = try #require(app.downloads.downloadDirectory(for: album.gid))
+        try GalleryCBZExporter.exportItem(.init(info: album, sourceURL: dir), to: current)
         app.downloads.addDownload([
             DownloadInfo(gid: 501, token: "", title: "old", archiveUri: old.absoluteString),
             DownloadInfo(gid: 502, token: "", title: "new", archiveUri: current.absoluteString)
@@ -188,7 +190,19 @@ private struct LoginPageTransport: HTTPTransport {
         try #require(!FileManager.default.fileExists(atPath: old.path))
         try #require(FileManager.default.fileExists(atPath: current.path))
         let stale = try #require(app.downloads.downloadInfo(501))
-        #expect(DownloadDisplay.resolvedArchiveURL(stale, model: app) == current)
+        let owner = try #require(app.downloads.downloadInfo(502))
+        let checks = await app.downloads.checkDownloadFiles([501, 502], archiveDirectory: archive)
+        #expect(checks.first { $0.gid == 501 }?.outcome == .conflict)
+        var archives = DownloadDisplay.archiveIndex(app)
+        #expect(try archives.url(for: owner) == current)
+        #expect(throws: DownloadConflict.self) { try archives.url(for: stale) }
+        app.resumeReading(stale.galleryInfo)
+        #expect(app.readerRequest == nil)
+        #expect(!DownloadCBZExportHelper.canExport(stale, model: app))
+        #expect(DownloadCBZExportHelper.buildItems(from: [owner, stale], model: app).map(\.info.gid) == [502])
+        await #expect(throws: SpiderImportError.noImages) {
+            try await DownloadCBZExportHelper.prepareSingleShare(stale, model: app)
+        }
         DownloadImporter.delete([501], deleteFiles: true, model: app)
         #expect(app.downloads.containDownloadInfo(502))
         #expect(FileManager.default.fileExists(atPath: current.path))
@@ -198,6 +212,46 @@ private struct LoginPageTransport: HTTPTransport {
         #expect(FileManager.default.fileExists(atPath: current.path))
         DownloadImporter.delete([503], deleteFiles: true, model: app)
         #expect(!FileManager.default.fileExists(atPath: current.path))
+    }
+
+    @Test func cleanupSkipsDuplicatePagesButStillRemovesIncompleteDownload() async throws {
+        defer { cleanup() }
+        let app = try fixture()
+        let root = try #require(app.activeDownloadDir)
+        let bytes = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).pngData { ctx in
+            ctx.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+        }
+        for gid in [42, 43] as [Int64] {
+            let dir = root.appendingPathComponent("\(gid)-Forest")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try bytes.write(to: dir.appendingPathComponent("00000001.png"))
+            if gid == 42 {
+                let jpg = try #require(UIImage(data: bytes)?.jpegData(compressionQuality: 0.9))
+                try jpg.write(to: dir.appendingPathComponent("00000001.jpg"))
+                try bytes.write(to: dir.appendingPathComponent("00000002.png"))
+            }
+            let info = DownloadInfo(gid: gid, token: "0123456789", state: DownloadInfo.stateFinish)
+            try SpiderInfo(gid: gid, token: info.token, pages: 2).write(to: dir.appendingPathComponent(".ehviewer"))
+            try app.downloads.registerDirectory(info, dirname: dir.lastPathComponent)
+        }
+        let result = await app.cleanInvalidDownloads()
+        #expect(result.count == 1)
+        #expect(try DownloadManager.downloadedPages(in: root.appendingPathComponent("42-Forest"), total: 2) == 2)
+        #expect(app.downloads.downloadState(42) == DownloadInfo.stateFinish)
+        #expect(try DownloadManager.downloadedPages(in: root.appendingPathComponent("43-Forest"), total: 2) == 0)
+        #expect(app.downloads.downloadState(43) == DownloadInfo.stateNone)
+    }
+
+    @Test func unlistedAlbumKeepsFilesAndExplainsHowToImport() async throws {
+        defer { cleanup() }
+        let app = try fixture()
+        let local = try await album(app)
+        let dir = try #require(app.downloads.downloadDirectory(for: local.gid))
+        DownloadImporter.delete([local.gid], deleteFiles: false, model: app)
+        let checks = try await app.restoreDownloadItems()
+        #expect(checks.first?.detail.contains("重新导入原文件夹") == true)
+        #expect(app.downloads.downloadInfo(local.gid) == nil)
+        #expect(try DownloadManager.downloadedPages(in: dir, total: 5) == 5)
     }
 
     @Test func freshAccountMustNotInheritOldFavoriteOverride() async throws {

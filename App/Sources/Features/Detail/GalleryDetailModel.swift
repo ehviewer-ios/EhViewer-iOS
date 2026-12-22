@@ -183,16 +183,24 @@ final class GalleryDetailModel {
         defer { isModifyingFavorite = false }
         if slot == -1 {
             do {
+                guard app.startupError == nil else {
+                    throw EhError.other("本地数据库不可用，未保存收藏")
+                }
+                // 云端可能已删除但响应丢失，先保留本地副本。
+                try app.database.putLocalFavorite(gi)
+                isLocalFavorite = true
                 if cloudFavorited {
-                    try await app.api.addFavorites(gid: gid, token: token, dstCat: -1)
+                    do {
+                        try await app.api.addFavorites(gid: gid, token: token, dstCat: -1)
+                    } catch {
+                        throw EhError.other("已保存到本地收藏。云端状态待确认，请刷新云端收藏。")
+                    }
                     cloudFavorited = false
                     cloudSlot = nil
                     cloudFavName = nil
                     detail?.isFavorited = false
                     detail?.info.favoriteName = nil
                 }
-                try app.database.putLocalFavorite(gi)
-                isLocalFavorite = true
                 detail?.info.favoriteSlot = -1
                 app.recordFavoriteChange(gid: gid, slot: -1, name: nil)
                 Haptics.success()

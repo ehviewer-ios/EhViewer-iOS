@@ -72,7 +72,7 @@ struct GalleryListView: View {
             }
             .toolbar { toolbarContent }
             .sheet(item: $sheet) { kind in sheetView(kind) }
-            .task { vm.start(model) }
+            .task(id: model.accountSession) { vm.start(model) }
             .onChange(of: scope) { _, newScope in
                 if search.isPresented {
                     let cleaned = GalleryListModel.sanitizedText(search.text, for: newScope)

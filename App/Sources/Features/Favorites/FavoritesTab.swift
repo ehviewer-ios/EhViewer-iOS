@@ -93,7 +93,7 @@ struct FavoritesTab: View {
             showSignIn = false
         }
         .task { vm.start(model) }
-        .onChange(of: model.isSignedIn) { _, _ in
+        .onChange(of: model.accountSession) { _, _ in
             vm.syncAccountState()
         }
         .onChange(of: model.site) { _, _ in

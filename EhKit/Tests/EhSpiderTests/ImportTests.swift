@@ -202,6 +202,7 @@ final class FakeArchiveProvider: ArchiveProvider, @unchecked Sendable {
     var supportsRange = true
     private(set) var offsets: [Int64] = []
     var hangFirst = true
+    var afterWrite: (@Sendable (URL) async -> Void)?
 
     init(size: Int) {
         data = Data((0 ..< size).map { UInt8($0 % 251) })
@@ -238,11 +239,54 @@ final class FakeArchiveProvider: ArchiveProvider, @unchecked Sendable {
         }
         try data.write(to: fileURL)
         progress?(total, total)
+        await afterWrite?(fileURL)
         return ArchiveDownloadResponse(statusCode: 200, contentLength: total, receivedBytes: total)
     }
 }
 
 @Suite struct ArchiverDownloaderTests {
+    @Test func lateCancellationKeepsReplacementFiles() async throws {
+        let dirs = TestDirs()
+        defer { dirs.cleanup() }
+        let provider = FakeArchiveProvider(size: 1024)
+        provider.hangFirst = false
+        let old = AsyncGate(), new = AsyncGate()
+        let files = LockedBox<[URL]>([])
+        provider.afterWrite = { file in
+            let count = files.withLock { urls in urls.append(file); return urls.count }
+            await (count == 1 ? old : new).wait()
+        }
+        let received = LockedBox<Data?>(nil)
+        let dl = ArchiverDownloader(provider: provider, directory: dirs.root) { zip, _, _ in
+            received.withLock { $0 = try? Data(contentsOf: zip) }
+        }
+        let gallery = galleryInfo(42, title: "Forest")
+        await dl.start(gallery, url: "https://archive.example/old")
+        try #require(await eventuallyAsync { files.get.count == 1 })
+        await dl.start(gallery, url: "https://archive.example/new")
+        try #require(await eventuallyAsync { files.get.count == 2 })
+        let paths = files.get
+        #expect(paths[0] != paths[1])
+        await old.release()
+        #expect(await eventuallyAsync { !FileManager.default.fileExists(atPath: paths[0].path) })
+        #expect(FileManager.default.fileExists(atPath: paths[1].path))
+        await new.release()
+        #expect(await eventuallyAsync { await dl.activeGids.isEmpty })
+        #expect(received.get == provider.data)
+    }
+
+    @Test func longTitleFitsArchiveAndTemporaryFiles() async throws {
+        let dirs = TestDirs()
+        defer { dirs.cleanup() }
+        let provider = FakeArchiveProvider(size: 1024)
+        provider.hangFirst = false
+        let dl = ArchiverDownloader(provider: provider, directory: dirs.root)
+        let title = String(repeating: "a", count: 251)
+        await dl.start(galleryInfo(42, title: title), url: "https://archive.example/long")
+        #expect(await eventuallyAsync { await dl.activeGids.isEmpty })
+        #expect(try Data(contentsOf: dirs.root.appendingPathComponent(title + ".zip")) == provider.data)
+    }
+
     @Test(arguments: [false, true])
     func oldImportCannotFinishNewArchiveTask(firstFails: Bool) async throws {
         let dirs = TestDirs()

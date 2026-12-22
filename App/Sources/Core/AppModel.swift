@@ -514,11 +514,11 @@ final class AppModel {
 
     // MARK: 账号
 
-    /// 登录、退出或重新登录时，使之前发出的资料请求失效。同一账号再次登录也属于新会话。
-    @ObservationIgnored private var profileSession = UUID()
+    /// 登录、退出或重新登录后，使旧的资料、收藏和订阅请求失效。
+    private(set) var accountSession = UUID()
 
     func refreshSignInState() {
-        profileSession = UUID()
+        accountSession = UUID()
         displayName = nil
         avatarURL = nil
         settings.displayName = nil
@@ -528,15 +528,19 @@ final class AppModel {
         settingsDidChange()
     }
 
+    func isCurrentSession(_ session: UUID, memberID: String?) -> Bool {
+        !Task.isCancelled && session == accountSession && isSignedIn && cookieStore.hasSignedIn
+            && cookieStore.identityCookies().memberId == memberID
+    }
+
     /// 登录后获取昵称与头像；成功更新时返回 true
     @discardableResult
     func fetchProfile() async -> Bool {
         guard isSignedIn, cookieStore.hasSignedIn else { return false }
-        let session = profileSession
+        let session = accountSession
         let memberID = cookieStore.identityCookies().memberId
         func isCurrent() -> Bool {
-            !Task.isCancelled && session == profileSession && isSignedIn && cookieStore.hasSignedIn
-                && cookieStore.identityCookies().memberId == memberID
+            isCurrentSession(session, memberID: memberID)
         }
 
         var profile = try? await api.getProfile()
