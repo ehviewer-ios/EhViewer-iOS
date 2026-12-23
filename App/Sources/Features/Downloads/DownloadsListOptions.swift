@@ -156,14 +156,11 @@ enum DownloadDisplay {
     /// 是否是本地导入（压缩包 / 相册）
     static func isLocal(_ info: DownloadInfo) -> Bool { DownloadManager.isLocalOnly(info) }
 
-    /// 用于 GalleryRow / GalleryGridCell 显示的 GalleryInfo：本地相册封面直接指向下载目录中的 `.thumb`；
-    /// 普通下载由 `EhDataLoader` 按 `galleryID` 读写穿透目录 `.thumb`，页数取总页数
+    /// 用于 GalleryRow / GalleryGridCell 显示的 GalleryInfo：
+    /// 本地相册保持 `thumb == DownloadManager.localThumb`，交由 `ImageRequest.eh` 走 `eh-local-thumb://` 异步读盘，
+    /// 避免滚动时在主线程同步查库与检测目录；页数取总页数
     static func galleryInfo(for info: DownloadInfo, model: AppModel) -> GalleryInfo {
         var gi = info.galleryInfo
-        if info.thumb == DownloadManager.localThumb {
-            gi.thumb = model.downloads.downloadDirectory(for: info.gid)?
-                .appendingPathComponent(DownloadManager.thumbFilename).absoluteString
-        }
         if info.total > 0 { gi.pages = info.total }
         if info.rating < 0 { gi.rating = 0 }
         return gi
@@ -208,14 +205,27 @@ enum DownloadDisplay {
         byteText(bytesPerSecond) + "/s"
     }
 
+    private static let hourMinuteRemainingFormatter: DateComponentsFormatter = {
+        let f = DateComponentsFormatter()
+        f.allowedUnits = [.hour, .minute]
+        f.unitsStyle = .abbreviated
+        f.maximumUnitCount = 2
+        return f
+    }()
+
+    private static let minuteSecondRemainingFormatter: DateComponentsFormatter = {
+        let f = DateComponentsFormatter()
+        f.allowedUnits = [.minute, .second]
+        f.unitsStyle = .abbreviated
+        f.maximumUnitCount = 2
+        return f
+    }()
+
     /// 剩余时间（毫秒）→ 文本
     static func remainingText(_ ms: Int64) -> String? {
         guard ms > 0, ms < 100 * 24 * 3600 * 1000 else { return nil }
-        let f = DateComponentsFormatter()
-        f.allowedUnits = ms >= 3600_000 ? [.hour, .minute] : [.minute, .second]
-        f.unitsStyle = .abbreviated
-        f.maximumUnitCount = 2
-        return f.string(from: TimeInterval(ms) / 1000).map { "剩余 \($0)" }
+        let formatter = ms >= 3600_000 ? hourMinuteRemainingFormatter : minuteSecondRemainingFormatter
+        return formatter.string(from: TimeInterval(ms) / 1000).map { "剩余 \($0)" }
     }
 }
 

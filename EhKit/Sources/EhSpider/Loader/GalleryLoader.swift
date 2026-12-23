@@ -222,11 +222,15 @@ public actor GalleryLoader: ReaderPageSource {
 
     public nonisolated var events: AsyncStream<LoaderEvent> { broadcaster.subscribe() }
 
+    private var taskPriority: TaskPriority {
+        mode == .download ? .utility : .userInitiated
+    }
+
     /// 开始加载（幂等）。由注册表创建时自动调用
     public func start() {
         guard !started, !isStopped else { return }
         started = true
-        mainTask = Task { await self.runQueen() }
+        mainTask = Task(priority: taskPriority) { await self.runQueen() }
     }
 
     /// 获取页数失败后重试（对应重新打开阅读器）。下载模式进入时也会自动重试
@@ -234,7 +238,7 @@ public actor GalleryLoader: ReaderPageSource {
         guard !isStopped, _loadError != nil else { return }
         _loadError = nil
         started = true
-        mainTask = Task { await self.runQueen() }
+        mainTask = Task(priority: taskPriority) { await self.runQueen() }
     }
 
     /// 阅读器关闭：释放一个读引用（由注册表管理时）；独立使用时直接停止
@@ -466,11 +470,12 @@ public actor GalleryLoader: ReaderPageSource {
 
     private func ensureWorkers() {
         guard !isStopped else { return }
+        let priority = taskPriority
         while workerCount < workerMaxCount {
             workerCount += 1
             let id = nextWorkerID
             nextWorkerID += 1
-            workerTasks[id] = Task { await self.workerLoop(id) }
+            workerTasks[id] = Task(priority: priority) { await self.workerLoop(id) }
         }
     }
 
@@ -1115,6 +1120,7 @@ public actor GalleryLoader: ReaderPageSource {
             let temp = den.makeTempFileURL()
             let percents = pagePercents
             let broadcaster = self.broadcaster
+            let progressThrottle = LockedBox<(lastEmit: ContinuousClock.Instant?, emittedBytes: Int64, latestBytes: Int64, latestTotal: Int64?)>((nil, 0, 0, nil))
             let timeout: TimeInterval? = env.settings.downloadTimeout > 0 ? TimeInterval(env.settings.downloadTimeout) : nil
             do {
                 let result = try await pageRequest("图片", page: index, attempt: attempt) { [provider = env.provider] transfer in
@@ -1123,8 +1129,29 @@ public actor GalleryLoader: ReaderPageSource {
                         if let total, total > 0 {
                             percents.withLock { $0[index] = Float(Double(received) / Double(total)) }
                         }
-                        broadcaster.yield(.pageProgress(index: index, received: received, total: total))
+                        let completed = total.map { $0 > 0 && received >= $0 } ?? false
+                        let shouldEmit = progressThrottle.withLock { state -> Bool in
+                            state.latestBytes = received
+                            state.latestTotal = total
+                            let now = ContinuousClock.now
+                            if completed || state.lastEmit == nil || state.lastEmit!.duration(to: now) >= .milliseconds(120) {
+                                state.lastEmit = now
+                                state.emittedBytes = received
+                                return true
+                            }
+                            return false
+                        }
+                        if shouldEmit {
+                            broadcaster.yield(.pageProgress(index: index, received: received, total: total))
+                        }
                     }
+                }
+                if let pending = progressThrottle.withLock({ state -> (Int64, Int64?)? in
+                    guard state.latestBytes > state.emittedBytes else { return nil }
+                    state.emittedBytes = state.latestBytes
+                    return (state.latestBytes, state.latestTotal)
+                }) {
+                    broadcaster.yield(.pageProgress(index: index, received: pending.0, total: pending.1))
                 }
                 if !Self.sameURL(target, result.finalURL) {
                     if mode == .download { log("\(what)图片地址与请求不符") }

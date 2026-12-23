@@ -266,12 +266,10 @@ struct FavoritesTab: View {
                 .selectionDisabled()
             previousButton
                 .selectionDisabled()
-            ForEach(Array(items.enumerated()), id: \.element.gid) { index, info in
+            ForEach(items) { info in
                 NavigationLink(value: Route.gallery(info)) {
                     GalleryRow(info: info, thumbWidth: model.setting(\.detailSize) == .short ? 64 : 84) {
-                        if let state = model.downloadState(gid: info.gid) {
-                            HStack { Spacer(); GalleryDownloadBadge(state: state) }
-                        }
+                        GalleryDownloadBadgeSlot(gid: info.gid)
                     }
                 }
                 .tag(info.gid)
@@ -285,7 +283,9 @@ struct FavoritesTab: View {
                         Label("取消收藏", systemImage: "heart.slash")
                     }
                 }
-                .onAppear { if index >= items.count - 6 { vm.loadMore() } }
+                .onAppear {
+                    if items.suffix(6).contains(where: { $0.gid == info.gid }) { vm.loadMore() }
+                }
             }
             if !vm.isLocal {
                 LoadMoreFooter(state: vm.footer, onAppear: { vm.loadMore() }, retry: { vm.retryLoadMore() })
@@ -302,9 +302,11 @@ struct FavoritesTab: View {
             header(items.count).padding(.horizontal, 16)
             previousButton
             LazyVGrid(columns: [GridItem(.adaptive(minimum: minWidth), spacing: 10)], spacing: 14) {
-                ForEach(Array(items.enumerated()), id: \.element.gid) { index, info in
+                ForEach(items) { info in
                     gridCell(info)
-                        .onAppear { if index >= items.count - 6 { vm.loadMore() } }
+                        .onAppear {
+                            if items.suffix(6).contains(where: { $0.gid == info.gid }) { vm.loadMore() }
+                        }
                 }
             }
             .padding(.horizontal, 12)

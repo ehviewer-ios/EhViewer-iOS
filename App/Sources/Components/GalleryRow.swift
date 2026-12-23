@@ -7,22 +7,27 @@ enum GalleryCellStyle {
     /// 封面宽高比（宽 / 高），与站点缩略图大致一致
     static let coverAspect: CGFloat = 0.7
 
-    /// 收藏夹 0-9 的颜色（与站点一致）；-1 为本地收藏
-    static func favoriteColor(slot: Int) -> Color {
+    /// 收藏夹 0-9 的颜色缓存（与站点一致）；-1 为本地收藏
+    private static let favoriteColors: [Color] = {
         let table: [(Double, Double, Double)] = [
             (0, 0, 0), (240, 0, 0), (240, 160, 0), (208, 208, 0), (0, 128, 0),
             (144, 240, 64), (64, 176, 240), (0, 0, 240), (80, 0, 128), (224, 128, 224),
         ]
-        guard table.indices.contains(slot) else { return .pink }
-        // 0 号收藏夹为黑色，在深色模式下不可见，改用主前景色
-        if slot == 0 { return Color.primary }
-        let c = table[slot]
-        let light = UIColor(red: c.0 / 255, green: c.1 / 255, blue: c.2 / 255, alpha: 1)
-        // 深色模式下把过暗的颜色（7 蓝、8 紫等）提亮
-        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        light.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
-        let dark = UIColor(hue: h, saturation: max(s - 0.25, 0.35), brightness: max(b, 1.0), alpha: 1)
-        return Color(UIColor { $0.userInterfaceStyle == .dark ? dark : light })
+        return table.enumerated().map { slot, c in
+            // 0 号收藏夹为黑色，在深色模式下不可见，改用主前景色
+            if slot == 0 { return Color.primary }
+            let light = UIColor(red: c.0 / 255, green: c.1 / 255, blue: c.2 / 255, alpha: 1)
+            // 深色模式下把过暗的颜色（7 蓝、8 紫等）提亮
+            var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            light.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+            let dark = UIColor(hue: h, saturation: max(s - 0.25, 0.35), brightness: max(b, 1.0), alpha: 1)
+            return Color(UIColor { $0.userInterfaceStyle == .dark ? dark : light })
+        }
+    }()
+
+    /// 收藏夹 0-9 的颜色（与站点一致）；-1 为本地收藏
+    static func favoriteColor(slot: Int) -> Color {
+        favoriteColors.indices.contains(slot) ? favoriteColors[slot] : .pink
     }
 
     /// 是否已收藏（-1 本地，0..9 云端）
@@ -93,6 +98,23 @@ struct GalleryDownloadBadge: View {
     }
 }
 
+/// 独立订阅下载状态的角标插槽：将 Observation 依赖收窄到单个角标，避免整页列表随下载状态刷新
+struct GalleryDownloadBadgeSlot: View {
+    @Environment(AppModel.self) private var model
+    let gid: Int64
+    var alignedTrailing = true
+
+    var body: some View {
+        if let state = model.downloadState(gid: gid) {
+            if alignedTrailing {
+                HStack { Spacer(); GalleryDownloadBadge(state: state) }
+            } else {
+                GalleryDownloadBadge(state: state)
+            }
+        }
+    }
+}
+
 /// 画廊列表行：封面、标题、上传者、评分、分类、语言/页数、发布时间、收藏标记。
 /// 对应 Android `GalleryAdapter`（详情模式 list item）。
 /// `accessory` 为附加信息插槽（如下载进度条、阅读进度、历史时间），显示在行底部。
@@ -112,10 +134,16 @@ struct GalleryRow<Accessory: View>: View {
 
     var body: some View {
         let resolved = model.resolved(info)
+        let thumbHeight = thumbWidth / GalleryCellStyle.coverAspect
         HStack(alignment: .top, spacing: 12) {
-            ThumbnailImage(url: resolved.thumb, referer: model.site.referer, galleryID: resolved.gid)
-                .frame(width: thumbWidth, height: thumbWidth / GalleryCellStyle.coverAspect)
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            ThumbnailImage(
+                url: resolved.thumb,
+                referer: model.site.referer,
+                galleryID: resolved.gid,
+                targetSize: CGSize(width: thumbWidth, height: thumbHeight)
+            )
+            .frame(width: thumbWidth, height: thumbHeight)
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(model.title(of: resolved))

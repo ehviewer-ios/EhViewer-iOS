@@ -46,7 +46,6 @@ struct DownloadsTab: View {
 
     /// 开始 / 暂停触感
     @State private var controlTick = 0
-    @State private var displayedQueueSummary: DownloadQueueSummarySnapshot?
     @State private var queueToolbarAction: QueueToolbarAction?
     @State private var hasSyncedQueueUI = false
 
@@ -58,12 +57,10 @@ struct DownloadsTab: View {
     var body: some View {
         let request = searchRequest
         let visible = items
-        let currentSummary = currentQueueSummary
         let currentToolbarAction = currentQueueToolbarAction
-        let effectiveSummary = hasSyncedQueueUI ? displayedQueueSummary : currentSummary
         let effectiveToolbarAction = hasSyncedQueueUI ? queueToolbarAction : currentToolbarAction
         NavigationStack(path: $path) {
-            content(visible, queueSummary: effectiveSummary)
+            content(visible)
                 .safeAreaInset(edge: .top, spacing: 0) {
                     if search.isPresented, !tagSuggestions.isEmpty {
                         DownloadTagSuggestionList(suggestions: tagSuggestions) { s in
@@ -168,19 +165,8 @@ struct DownloadsTab: View {
         // 读取下载画廊的标签，缺少的用 gdata 补齐（标签搜索用）
         .task(id: downloads.order.count) { model.downloadTags.refresh(model) }
         .onAppear {
-            displayedQueueSummary = currentSummary
             queueToolbarAction = currentToolbarAction
             hasSyncedQueueUI = true
-        }
-        .onChange(of: currentSummary) { old, new in
-            guard hasSyncedQueueUI else { return }
-            if (old == nil) != (new == nil) {
-                withAnimation(.smooth(duration: 0.28)) {
-                    displayedQueueSummary = new
-                }
-            } else {
-                displayedQueueSummary = new
-            }
         }
         .onChange(of: currentToolbarAction) { _, new in
             guard hasSyncedQueueUI else { return }
@@ -231,14 +217,16 @@ struct DownloadsTab: View {
                      tags: text.isEmpty ? 0 : model.downloadTags.revision, sizes: sortOrder.needsFileSize ? sizes.revision : 0)
     }
 
+    /// 列表结构快照：只订阅 `order` 与 `listRevision`，不订阅下载页进度和速度刷新
     private var items: [DownloadInfo] {
         if let request = searchRequest {
             guard let result = searchResult, result.request.hasSameFilters(as: request) else { return [] }
-            return result.gids.compactMap { downloads.downloadInfo($0) }
+            return result.gids.compactMap { downloads.structuralInfo($0) }
         }
         let label = labelFilter
-        if label == .all && !hasNonTextFilters { return downloads.allInfoList }
-        return downloads.allInfoList.filter {
+        let all = downloads.order.compactMap { downloads.structuralInfo($0) }
+        if label == .all && !hasNonTextFilters { return all }
+        return all.filter {
             label.matches($0) && stateFilter.matches($0) && (categoryFilter == nil || $0.category == categoryFilter)
         }
     }
@@ -300,15 +288,15 @@ struct DownloadsTab: View {
     // MARK: 内容
 
     @ViewBuilder
-    private func content(_ list: [DownloadInfo], queueSummary: DownloadQueueSummarySnapshot?) -> some View {
+    private func content(_ list: [DownloadInfo]) -> some View {
         if let request = searchRequest, searchResult?.request.hasSameFilters(as: request) != true {
             ProgressView("正在筛选…").frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if list.isEmpty, archiveTasks.items.isEmpty {
             emptyView
         } else if model.setting(\.listMode) == .thumb {
-            gridView(list, queueSummary: queueSummary)
+            gridView(list)
         } else {
-            listView(list, queueSummary: queueSummary)
+            listView(list)
         }
     }
 
@@ -345,9 +333,11 @@ struct DownloadsTab: View {
         Binding(get: { selection }, set: { if isEditing { selection = $0 } })
     }
 
-    private func listView(_ list: [DownloadInfo], queueSummary: DownloadQueueSummarySnapshot?) -> some View {
+    private func listView(_ list: [DownloadInfo]) -> some View {
         List(selection: selectionBinding) {
-            queueSummaryRow(queueSummary)
+            Section {
+                DownloadQueueSummaryHost(archiveTasks: archiveTasks, isEditing: isEditing, isListRow: true)
+            }
             ArchiveTasksSection(tasks: archiveTasks)
             Section {
                 privacyMigrationBanner
@@ -359,9 +349,11 @@ struct DownloadsTab: View {
                         .listRowSeparator(.hidden)
                         .selectionDisabled()
                 } else {
-                    ForEach(list) { info in
-                        row(info)
-                            .tag(info.gid)
+                    ForEach(list) { snapshot in
+                        DownloadItemSlot(gid: snapshot.gid, fallback: snapshot) { info in
+                            row(info)
+                        }
+                        .tag(snapshot.gid)
                     }
                     .onMove(perform: moveAction)
                 }
@@ -401,15 +393,11 @@ struct DownloadsTab: View {
         }
     }
 
-    private func gridView(_ list: [DownloadInfo], queueSummary: DownloadQueueSummarySnapshot?) -> some View {
+    private func gridView(_ list: [DownloadInfo]) -> some View {
         let minWidth = GalleryCellStyle.gridMinimumWidth(for: model.setting(\.thumbSize).rawValue)
         return ScrollView {
             VStack(alignment: .leading, spacing: 8) {
-                if let summary = queueSummary {
-                    DownloadQueueSummaryCard(summary: summary)
-                        .padding(.top, 4)
-                        .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
-                }
+                DownloadQueueSummaryHost(archiveTasks: archiveTasks, isEditing: isEditing, isListRow: false)
                 if !archiveTasks.items.isEmpty {
                     Label("归档下载", systemImage: "archivebox").font(.footnote.weight(.semibold))
                         .foregroundStyle(.secondary)
@@ -428,8 +416,10 @@ struct DownloadsTab: View {
                     .padding(.vertical, 40)
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: minWidth), spacing: 10)], spacing: 14) {
-                    ForEach(list) { info in
-                        gridCell(info)
+                    ForEach(list) { snapshot in
+                        DownloadItemSlot(gid: snapshot.gid, fallback: snapshot) { info in
+                            gridCell(info)
+                        }
                     }
                 }
                 .padding(.horizontal, 12)
@@ -456,33 +446,10 @@ struct DownloadsTab: View {
         }
     }
 
-    private var currentQueueSummary: DownloadQueueSummarySnapshot? {
-        guard !isEditing else { return nil }
-        return DownloadQueueSummarySnapshot.make(downloads: downloads, archiveTasks: archiveTasks)
-    }
-
     private var currentQueueToolbarAction: QueueToolbarAction? {
         if !downloads.isIdle { return .pauseAll }
-        if hasStartableDownloads { return .startAll }
+        if downloads.hasStartableDownloads { return .startAll }
         return nil
-    }
-
-    @ViewBuilder
-    private func queueSummaryRow(_ summary: DownloadQueueSummarySnapshot?) -> some View {
-        Section {
-            if let summary {
-                DownloadQueueSummaryCard(summary: summary)
-                    .id("queue-summary-card")
-                    .listRowSeparator(.hidden)
-                    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 2, trailing: 16))
-                    .selectionDisabled()
-                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
-            }
-        }
-    }
-
-    private var hasStartableDownloads: Bool {
-        downloads.allInfoList.contains(where: DownloadDisplay.canStart)
     }
 
     private func startAllDownloads() {
@@ -624,7 +591,7 @@ struct DownloadsTab: View {
             } label: { Label("检查文件与重新关联", systemImage: "link") }
         }
         moveLabelMenu([info.gid])
-        if DownloadCBZExportHelper.canExport(info, model: model) {
+        if DownloadCBZExportHelper.isEligibleForExport(info) {
             Button {
                 exportSingle(info)
             } label: {
@@ -731,7 +698,7 @@ struct DownloadsTab: View {
                 let selected = selectedInfos.map(\.gid)
                 let canStartAny = selectedInfos.contains(where: DownloadDisplay.canStart)
                 let canStopAny = selectedInfos.contains(where: DownloadDisplay.canStop)
-                let canExportAny = selectedInfos.contains { DownloadCBZExportHelper.canExport($0, model: model) }
+                let canExportAny = selectedInfos.contains(where: DownloadCBZExportHelper.isEligibleForExport)
                 Button {
                     start(selected)
                     exitEditing()
@@ -799,7 +766,7 @@ struct DownloadsTab: View {
                 } label: {
                     Label("全部开始", systemImage: "play")
                 }
-                .disabled(!hasStartableDownloads)
+                .disabled(!downloads.hasStartableDownloads)
                 Button {
                     pauseAllDownloads()
                 } label: {
@@ -853,7 +820,7 @@ struct DownloadsTab: View {
                 } label: {
                     Label("导出当前列表为 CBZ", systemImage: "square.and.arrow.up")
                 }
-                .disabled(!items.contains { DownloadCBZExportHelper.canExport($0, model: model) })
+                .disabled(!items.contains(where: DownloadCBZExportHelper.isEligibleForExport))
                 Button {
                     confirmResetProgress = true
                 } label: {

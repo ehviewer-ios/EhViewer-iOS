@@ -192,12 +192,10 @@ struct GalleryListView: View {
                     .listRowSeparator(.hidden)
             }
             previousButton
-            ForEach(Array(vm.items.enumerated()), id: \.element.gid) { index, info in
+            ForEach(vm.items) { info in
                 NavigationLink(value: Route.gallery(info, origin: vm.listID)) {
                     GalleryRow(info: info, thumbWidth: model.setting(\.detailSize) == .short ? 64 : 84) {
-                        if let state = model.downloadState(gid: info.gid) {
-                            HStack { Spacer(); GalleryDownloadBadge(state: state) }
-                        }
+                        GalleryDownloadBadgeSlot(gid: info.gid)
                     }
                 }
                 .accessibilityIdentifier("gallery-item")
@@ -206,7 +204,7 @@ struct GalleryListView: View {
                 } preview: {
                     GalleryContextPreview(info: info).environment(model)
                 }
-                .onAppear { itemAppeared(index) }
+                .onAppear { itemAppeared(gid: info.gid) }
             }
             LoadMoreFooter(state: vm.footer, onAppear: { vm.loadMore() }, retry: { vm.retryLoadMore() })
         }
@@ -224,7 +222,7 @@ struct GalleryListView: View {
             previousButton
             let minWidth = GalleryCellStyle.gridMinimumWidth(for: model.setting(\.thumbSize).rawValue)
             LazyVGrid(columns: [GridItem(.adaptive(minimum: minWidth), spacing: 10)], spacing: 14) {
-                ForEach(Array(vm.items.enumerated()), id: \.element.gid) { index, info in
+                ForEach(vm.items) { info in
                     NavigationLink(value: Route.gallery(info, origin: vm.listID)) {
                         GalleryGridCell(info: info, downloadState: model.downloadState(gid: info.gid))
                     }
@@ -235,7 +233,7 @@ struct GalleryListView: View {
                     } preview: {
                         GalleryContextPreview(info: info).environment(model)
                     }
-                    .onAppear { itemAppeared(index) }
+                    .onAppear { itemAppeared(gid: info.gid) }
                 }
             }
             .padding(.horizontal, 12)
@@ -277,8 +275,8 @@ struct GalleryListView: View {
         })
     }
 
-    private func itemAppeared(_ index: Int) {
-        if index >= vm.items.count - 6 { vm.loadMore() }
+    private func itemAppeared(gid: Int64) {
+        if vm.items.suffix(6).contains(where: { $0.gid == gid }) { vm.loadMore() }
     }
 
     // MARK: 顶部筛选芯片与轻量结果摘要（不再重复抄写顶部搜索栏的关键词）

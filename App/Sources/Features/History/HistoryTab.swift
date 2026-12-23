@@ -212,7 +212,8 @@ struct HistoryTab: View {
             info.favoriteName = "本地收藏"
         }
         if info.rating < 0 { info.rating = 0 }
-        if info.pages == 0, let dl = model.downloads.downloadInfo(info.gid), dl.token == info.token, dl.total > 0 {
+        if info.pages == 0, model.downloadState(gid: info.gid) != nil,
+           let dl = model.downloads.structuralInfo(info.gid), dl.token == info.token, dl.total > 0 {
             info.pages = dl.total
         }
         let local = info.token.isEmpty || info.token == DownloadManager.localToken
@@ -315,6 +316,7 @@ struct HistoryTab: View {
 /// 点击行直接继续阅读，点击封面进入详情（与下载页对齐），进度只为可见行加载。
 private struct HistoryEntry: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let info: GalleryInfo
     let time: String
     var onOpen: () -> Void
@@ -357,15 +359,18 @@ private struct HistoryEntry: View {
         let pageText = (showProgress ? page : nil).map { "读到第 \($0 + 1) 页" }
         return HStack(spacing: 6) {
             if let pageText {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 4) {
-                        timeLabel
-                        Text("·").accessibilityHidden(true)
-                        Text(pageText)
-                    }
-                    VStack(alignment: .leading, spacing: 2) {
-                        timeLabel
-                        Text(pageText)
+                Group {
+                    if dynamicTypeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 2) {
+                            timeLabel
+                            Text(pageText)
+                        }
+                    } else {
+                        HStack(spacing: 4) {
+                            timeLabel
+                            Text("·").accessibilityHidden(true)
+                            Text(pageText)
+                        }
                     }
                 }
                 .font(.caption.monospacedDigit())
@@ -376,9 +381,7 @@ private struct HistoryEntry: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 4)
-            if let state = model.downloadState(gid: info.gid) {
-                GalleryDownloadBadge(state: state)
-            }
+            GalleryDownloadBadgeSlot(gid: info.gid, alignedTrailing: false)
         }
         .foregroundStyle(.secondary)
     }

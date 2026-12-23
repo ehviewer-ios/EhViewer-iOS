@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import Testing
 @testable import EhSpider
 
@@ -344,5 +345,52 @@ final class TestClock: @unchecked Sendable {
         #expect(await eventually { sawProgress })
         await gate.release()
         #expect(await eventually { m.downloadState(51) == DownloadInfo.stateFinish })
+    }
+
+    @Test func progressTicksDoNotInvalidateStatesOrListRevision() async throws {
+        let a = FakeProvider(gid: 61, pages: 4)
+        let gate = AsyncGate()
+        a.imageHook = { index, _, progress in
+            guard index == 3 else { return }
+            progress?(6, 12)
+            await gate.wait()
+        }
+        let f = try Fixture([a])
+        defer { f.dirs.cleanup() }
+        let m = f.manager
+        m.addDownload(galleryInfo(62), label: nil)
+        #expect(m.hasStartableDownloads)
+        #expect(m.hasDownloadedGallery(62))
+        #expect(!m.hasDownloadedGallery(999))
+
+        m.startDownload(galleryInfo(61), label: nil)
+        #expect(m.hasDownloadedGallery(61))
+        #expect(m.downloadState(61) == DownloadInfo.stateDownload)
+
+        let statesChanged = LockedBox(false)
+        let revisionBefore = m.listRevision
+        withObservationTracking {
+            _ = m.downloadState(61)
+            _ = m.containDownloadInfo(999)
+            _ = m.hasStartableDownloads
+            _ = m.structuralInfo(62)
+        } onChange: {
+            statesChanged.withLock { $0 = true }
+        }
+
+        // 等待前 3 页完成以及速度统计刷新：只应更新 infos，不得触发 states 或 listRevision 变更
+        #expect(await eventually { (m.downloadInfo(61)?.finished ?? 0) >= 3 && (m.downloadInfo(61)?.speed ?? -1) >= 0 })
+        #expect(!statesChanged.withLock { $0 })
+        #expect(m.listRevision == revisionBefore)
+
+        // 放行最后一页后状态转为 FINISH，states 正常触发更新
+        await gate.release()
+        #expect(await eventually { m.downloadState(61) == DownloadInfo.stateFinish })
+        #expect(statesChanged.withLock { $0 })
+
+        // 删除唯一未开始项后，hasStartableDownloads 与 knownGids 同步更新
+        m.deleteDownload(62)
+        #expect(!m.hasStartableDownloads)
+        #expect(!m.hasDownloadedGallery(62))
     }
 }

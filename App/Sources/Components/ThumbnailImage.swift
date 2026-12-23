@@ -10,9 +10,20 @@ struct ThumbnailImage: View {
     /// 所属画廊 gid；传入时对已下载画廊读写目录内 `.thumb`
     var galleryID: Int64? = nil
     var contentMode: ContentMode = .fill
+    /// 已知展示尺寸（pt）时按目标尺寸后台下采样（不放大），减轻大图封面解码与 GPU 纹理开销
+    var targetSize: CGSize? = nil
 
     var body: some View {
-        LazyImage(request: ImageRequest.eh(url, referer: referer, galleryID: galleryID)) { state in
+        let processors: [any ImageProcessing] = {
+            guard let targetSize, targetSize.width > 0, targetSize.height > 0 else { return [] }
+            return [ImageProcessors.Resize(
+                size: targetSize,
+                unit: .points,
+                contentMode: contentMode == .fit ? .aspectFit : .aspectFill,
+                upscale: false
+            )]
+        }()
+        LazyImage(request: ImageRequest.eh(url, referer: referer, galleryID: galleryID, processors: processors)) { state in
             if let image = state.image {
                 image.resizable().aspectRatio(contentMode: contentMode)
             } else if state.error != nil {

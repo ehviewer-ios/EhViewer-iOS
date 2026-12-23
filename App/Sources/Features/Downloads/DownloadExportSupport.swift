@@ -33,6 +33,11 @@ extension CBZExportNaming {
 /// 组装导出项与单本分享打包
 @MainActor
 enum DownloadCBZExportHelper {
+    /// 纯内存判断项是否具备导出资格（供列表与菜单渲染使用，避免滚动时同步查库与扫盘；点击导出时再校验文件存在）
+    static func isEligibleForExport(_ info: DownloadInfo) -> Bool {
+        DownloadManager.isLocalArchive(info) || DownloadDisplay.isLocal(info) || info.state == DownloadInfo.stateFinish
+    }
+
     /// 判断画廊是否具备可导出的本地文件
     static func canExport(_ info: DownloadInfo, model: AppModel) -> Bool {
         var archives = DownloadDisplay.archiveIndex(model)

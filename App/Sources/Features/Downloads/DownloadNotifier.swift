@@ -211,7 +211,7 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
     private func observeDownloadStates() {
         guard let model else { return }
         withObservationTracking {
-            _ = model.downloads.infos
+            _ = model.downloads.states
             _ = model.downloads.isSuspended
             _ = model.downloads.currentGid
             _ = model.downloads.waitList
@@ -234,13 +234,13 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
 
     private func makeObservationSignature(downloads: DownloadManager) -> ObservationSignature {
         var failed: Set<Int64> = []
-        for (gid, info) in downloads.infos where info.state == DownloadInfo.stateFailed {
+        for (gid, state) in downloads.states where state == DownloadInfo.stateFailed {
             failed.insert(gid)
         }
         var trackedStates: [Int64: Int] = [:]
         trackedStates.reserveCapacity(trackedGalleryGids.count)
         for gid in trackedGalleryGids {
-            if let state = downloads.infos[gid]?.state {
+            if let state = downloads.states[gid] {
                 trackedStates[gid] = state
             }
         }
@@ -249,7 +249,7 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
             trackedGalleryStates: trackedStates,
             isSuspended: downloads.isSuspended,
             hasActiveDownloads: downloads.hasActiveDownloads,
-            totalCount: downloads.infos.count
+            totalCount: downloads.states.count
         )
     }
 

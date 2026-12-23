@@ -41,14 +41,18 @@ final class EhDataLoader: DataLoading {
             completion(URLError(.badURL))
             return box
         }
-        // 本地文件直接读
+        // 本地文件放后台线程读取，避免阻塞主线程滚动
         if url.isFileURL {
-            do {
-                let data = try Data(contentsOf: url)
-                didReceiveData(data, URLResponse(url: url, mimeType: nil, expectedContentLength: data.count, textEncodingName: nil))
-                completion(nil)
-            } catch {
-                completion(error)
+            box.task = Task.detached(priority: .userInitiated) {
+                guard !Task.isCancelled else { return }
+                do {
+                    let data = try Data(contentsOf: url)
+                    guard !Task.isCancelled else { return }
+                    didReceiveData(data, URLResponse(url: url, mimeType: nil, expectedContentLength: data.count, textEncodingName: nil))
+                    completion(nil)
+                } catch {
+                    completion(error)
+                }
             }
             return box
         }
@@ -116,6 +120,7 @@ enum AppImagePipeline {
         var config = ImagePipeline.Configuration.withDataCache(name: "com.xjs.ehviewer.thumbs", sizeLimit: 300 * 1024 * 1024)
         config.dataLoader = loader
         config.isProgressiveDecodingEnabled = false
+        config.imageDecodingQueue.maxConcurrentOperationCount = 2
         ImagePipeline.shared = ImagePipeline(configuration: config)
     }
 

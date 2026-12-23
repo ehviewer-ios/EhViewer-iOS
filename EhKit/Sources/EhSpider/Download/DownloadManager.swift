@@ -40,6 +40,10 @@ public final class DownloadManager {
 
     /// gid → 下载项
     public private(set) var infos: [Int64: DownloadInfo] = [:]
+    /// gid → 下载状态（仅增删或 state 变化时更新；页进度与速度刷新不触发，避免浏览/收藏/历史页整表重绘）
+    public private(set) var states: [Int64: Int] = [:]
+    /// 是否存在可开始的下载项（仅随 states / 增删更新）
+    public private(set) var hasStartableDownloads = false
     /// 全部下载项的顺序（对应 mAllInfoList，默认 TIME 降序）
     public private(set) var order: [Int64] = [] {
         didSet { listRevision &+= 1 }
@@ -59,6 +63,11 @@ public final class DownloadManager {
     public var isImporting: Bool { activeImports > 0 }
 
     // MARK: 内部
+
+    /// 无 Observation 订阅的快照（供 `structuralInfo` 与 `labelCount` 配合 `listRevision` 读取）
+    @ObservationIgnored private var _infosSnapshot: [Int64: DownloadInfo] = [:]
+    /// 线程安全的已下载 gid 集合（供后台封面加载 O(1) 跳过未下载画廊的 SQLite 查询）
+    @ObservationIgnored private let knownGids = LockedBox<Set<Int64>>([])
 
     /// 当前任务获取加载器的 Task（释放时等待它完成后再 release，保证与后续 obtain 的顺序）
     @ObservationIgnored private var currentObtain: Task<(GalleryLoader, AsyncStream<LoaderEvent>), Never>?
@@ -134,7 +143,7 @@ public final class DownloadManager {
             mergedWait.append(gid)
         }
         labelList = labels
-        infos = map
+        replaceAllInfos(map)
         order = ids
         waitList = mergedWait
         if !mergedWait.isEmpty { ensureDownload() }
@@ -154,7 +163,8 @@ public final class DownloadManager {
     }
 
     public func labelCount(_ label: String?) -> Int {
-        infos.values.reduce(0) { $0 + ($1.label == label ? 1 : 0) }
+        _ = listRevision
+        return _infosSnapshot.values.reduce(0) { $0 + ($1.label == label ? 1 : 0) }
     }
 
     public func containLabel(_ label: String?) -> Bool {
@@ -162,11 +172,22 @@ public final class DownloadManager {
         return labelList.contains { $0.label == label }
     }
 
-    public func containDownloadInfo(_ gid: Int64) -> Bool { infos[gid] != nil }
+    public func containDownloadInfo(_ gid: Int64) -> Bool { states[gid] != nil }
     public func downloadInfo(_ gid: Int64) -> DownloadInfo? { infos[gid] }
 
-    /// 对应 `getDownloadState`：不存在时为 INVALID
-    public func downloadState(_ gid: Int64) -> Int { infos[gid]?.state ?? DownloadInfo.stateInvalid }
+    /// 仅订阅 `listRevision` 的下载项快照（不订阅页进度与速度刷新，供下载列表非活跃行与筛选使用）
+    public func structuralInfo(_ gid: Int64) -> DownloadInfo? {
+        _ = listRevision
+        return _infosSnapshot[gid]
+    }
+
+    /// 对应 `getDownloadState`：不存在时为 INVALID（仅订阅 `states`，不受页进度与速度刷新影响）
+    public func downloadState(_ gid: Int64) -> Int { states[gid] ?? DownloadInfo.stateInvalid }
+
+    /// 线程安全的 O(1) 存在性查询（供后台封面加载跳过未下载画廊的 SQLite 查询）
+    public nonisolated func hasDownloadedGallery(_ gid: Int64) -> Bool {
+        knownGids.withLock { $0.contains(gid) }
+    }
 
     /// 对应 `isIdle`
     public var isIdle: Bool { currentGid == nil && waitList.isEmpty }
@@ -182,6 +203,52 @@ public final class DownloadManager {
 
     // MARK: - 内部工具
 
+    private static func isStartable(_ info: DownloadInfo) -> Bool {
+        !isLocalOnly(info) && (info.state == DownloadInfo.stateNone || info.state == DownloadInfo.stateFailed)
+    }
+
+    private func recomputeHasStartable() {
+        let next = _infosSnapshot.values.contains(where: Self.isStartable)
+        if hasStartableDownloads != next { hasStartableDownloads = next }
+    }
+
+    private func storeInfo(_ info: DownloadInfo) {
+        let gid = info.gid
+        let previous = _infosSnapshot[gid]
+        infos[gid] = info
+        _infosSnapshot[gid] = info
+        if previous == nil {
+            knownGids.withLock { _ = $0.insert(gid) }
+        }
+        if states[gid] != info.state {
+            states[gid] = info.state
+            recomputeHasStartable()
+        } else if previous.map(Self.isStartable) != Self.isStartable(info) {
+            recomputeHasStartable()
+        }
+    }
+
+    private func removeInfo(_ gid: Int64) {
+        let hadStartable = _infosSnapshot[gid].map(Self.isStartable) ?? false
+        infos.removeValue(forKey: gid)
+        _infosSnapshot.removeValue(forKey: gid)
+        knownGids.withLock { _ = $0.remove(gid) }
+        if states.removeValue(forKey: gid) != nil, hadStartable {
+            recomputeHasStartable()
+        }
+    }
+
+    private func replaceAllInfos(_ map: [Int64: DownloadInfo]) {
+        infos = map
+        _infosSnapshot = map
+        knownGids.withLock { $0 = Set(map.keys) }
+        var nextStates: [Int64: Int] = [:]
+        nextStates.reserveCapacity(map.count)
+        for (gid, info) in map { nextStates[gid] = info.state }
+        if states != nextStates { states = nextStates }
+        recomputeHasStartable()
+    }
+
     private func persist(_ gid: Int64) {
         guard let info = infos[gid] else { return }
         try? database.putDownloadInfo(info)
@@ -196,7 +263,7 @@ public final class DownloadManager {
             || previous.rating != info.rating || previous.category != info.category || previous.time != info.time {
             listRevision &+= 1
         }
-        infos[gid] = info
+        storeInfo(info)
         if shouldPersist { try? database.putDownloadInfo(info) }
     }
 
@@ -250,7 +317,7 @@ public final class DownloadManager {
         currentGid = gid
         let generation = UUID()
         currentGeneration = generation
-        startSpeedReminder()
+        startSpeedReminder(generation: generation)
         broadcaster.yield(.started(info))
 
         let galleryInfo = info.galleryInfo
@@ -267,21 +334,33 @@ public final class DownloadManager {
         }
         // obtain 也走串行链；await Task.value 不受取消影响，保证拿到的加载器一定会被释放
         let previous = registryChain
-        let obtainTask = Task {
+        let obtainTask = Task(priority: .utility) {
             await previous?.value
             return await registry.obtainWithEvents(galleryInfo, mode: .download, download: download)
         }
-        registryChain = Task { _ = await obtainTask.value }
+        registryChain = Task(priority: .utility) { _ = await obtainTask.value }
         currentObtain = obtainTask
-        eventTask = Task { [weak self] in
+        let speed = self.speed
+        eventTask = Task.detached(priority: .utility) { [weak self] in
             let (_, events) = await obtainTask.value
-            guard let self, self.currentGeneration == generation, !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return }
             for await event in events {
-                guard self.currentGeneration == generation else { break }
-                self.handle(event, gid: gid)
+                guard !Task.isCancelled else { break }
+                // 高频字节进度完全在后台线程累加速率，不唤醒主线程
+                if case let .pageProgress(index, received, total) = event {
+                    speed.onDownload(generation: generation, index: index, contentLength: total ?? -1, receivedSize: received)
+                    continue
+                }
+                let shouldContinue = await MainActor.run { [weak self] () -> Bool in
+                    guard let self, self.currentGeneration == generation else { return false }
+                    self.handle(event, gid: gid)
+                    return true
+                }
+                if !shouldContinue { break }
             }
             // 若事件流在未发 .finished 的情况下提前结束，兜底清理并推进队列，避免死锁
-            if self.currentGeneration == generation, self.currentGid == gid {
+            await MainActor.run { [weak self] in
+                guard let self, self.currentGeneration == generation, self.currentGid == gid else { return }
                 self.yieldedPages[gid] = nil
                 self.stopSpeedReminder()
                 self.releaseCurrentLoader()
@@ -392,7 +471,7 @@ public final class DownloadManager {
         ensureLabelExists(label)
         var info = DownloadInfo(galleryInfo, state: DownloadInfo.stateWait, time: now(), label: label)
         info.total = pages
-        infos[info.gid] = info
+        storeInfo(info)
         order.insert(info.gid, at: 0)
         waitList.append(info.gid)
         try? database.putDownloadInfo(info)
@@ -439,7 +518,7 @@ public final class DownloadManager {
                 info.state = DownloadInfo.stateNone
             }
             ensureLabelExists(info.label)
-            infos[info.gid] = info
+            storeInfo(info)
             order.append(info.gid)
             try? database.putDownloadInfo(info)
         }
@@ -460,7 +539,7 @@ public final class DownloadManager {
         ensureLabelExists(label)
         var info = DownloadInfo(galleryInfo, state: state, time: now(), label: label)
         if state == DownloadInfo.stateWait || state == DownloadInfo.stateDownload { info.state = DownloadInfo.stateNone }
-        infos[info.gid] = info
+        storeInfo(info)
         order.insert(info.gid, at: 0)
         try? database.putDownloadInfo(info)
     }
@@ -472,7 +551,7 @@ public final class DownloadManager {
                     || infos[info.gid]?.archiveUri != info.archiveUri {
             try database.putDownloadInfo(info)
         }
-        infos[info.gid] = info
+        storeInfo(info)
         listRevision &+= 1
     }
 
@@ -497,7 +576,7 @@ public final class DownloadManager {
         try database.saveDownload(info, dirname: dirname)
         ensureLabelExists(info.label)
         if infos[info.gid] == nil { order.append(info.gid) }
-        infos[info.gid] = info
+        storeInfo(info)
         sortOrderByTimeDesc()
         return info
     }
@@ -599,7 +678,7 @@ public final class DownloadManager {
             let gid = info.gid
             yieldedPages[gid] = nil
             try? database.removeDownloadInfo(gid: gid)
-            infos.removeValue(forKey: gid)
+            removeInfo(gid)
             if deleteFiles || Self.isLocalArchive(info) { spiderInfoCache?.remove(gid: gid) }
             guard deleteFiles else { continue }
             if Self.isLocalArchive(info) {
@@ -716,8 +795,8 @@ public final class DownloadManager {
 
     // MARK: - 速度（对应 SpeedReminder）
 
-    private func startSpeedReminder() {
-        speed.reset()
+    private func startSpeedReminder(generation: UUID) {
+        speed.reset(generation: generation)
         speedTask?.cancel()
         let interval = speedInterval
         speedTask = Task { [weak self] in
@@ -732,7 +811,7 @@ public final class DownloadManager {
     private func stopSpeedReminder() {
         speedTask?.cancel()
         speedTask = nil
-        speed.reset()
+        speed.reset(generation: nil)
     }
 
     private func tickSpeed(interval: Duration) {
@@ -803,80 +882,104 @@ public final class DownloadManager {
     }
 }
 
-/// 速度与剩余时间估算。对应 `DownloadManager.SpeedReminder`
-final class SpeedReminder {
+/// 速度与剩余时间估算（线程安全，供下载事件在后台直接累计字节，不唤醒主线程）。对应 `DownloadManager.SpeedReminder`
+final class SpeedReminder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var generation: UUID?
     private var bytesRead: Int64 = 0
-    private(set) var receivedBytes: Int64 = 0
-
-    /// 各个并发页分别计算，不把未知大小、重传字节或计时器滴答算成新的完成页。
-    var partialPageProgress: Double {
-        receivedSize.reduce(0) { sum, entry in
-            guard let length = contentLength[entry.key], length > 0 else { return sum }
-            return sum + min(Double(entry.value) / Double(length), 0.9999)
-        }
-    }
+    private var _receivedBytes: Int64 = 0
     private var oldSpeed: Int64 = -1
     private var contentLength: [Int: Int64] = [:]
     private var receivedSize: [Int: Int64] = [:]
 
-    func reset() {
-        receivedBytes = 0
-        bytesRead = 0
-        oldSpeed = -1
-        contentLength.removeAll()
-        receivedSize.removeAll()
+    var receivedBytes: Int64 {
+        lock.withLock { _receivedBytes }
     }
 
-    func onDownload(index: Int, contentLength length: Int64, receivedSize received: Int64) {
-        guard received > 0 else { onDone(index: index); return }
-        let last = receivedSize[index] ?? 0
-        let delta = received >= last ? received - last : received
-        bytesRead += delta
-        receivedBytes += delta
-        contentLength[index] = length
-        receivedSize[index] = received
+    /// 各个并发页分别计算，不把未知大小、重传字节或计时器滴答算成新的完成页。
+    var partialPageProgress: Double {
+        lock.withLock {
+            receivedSize.reduce(0) { sum, entry in
+                guard let length = contentLength[entry.key], length > 0 else { return sum }
+                return sum + min(Double(entry.value) / Double(length), 0.9999)
+            }
+        }
+    }
+
+    func reset(generation: UUID? = nil) {
+        lock.withLock {
+            self.generation = generation
+            _receivedBytes = 0
+            bytesRead = 0
+            oldSpeed = -1
+            contentLength.removeAll()
+            receivedSize.removeAll()
+        }
+    }
+
+    func onDownload(generation: UUID? = nil, index: Int, contentLength length: Int64, receivedSize received: Int64) {
+        lock.withLock {
+            if let generation, self.generation != generation { return }
+            guard received > 0 else {
+                contentLength.removeValue(forKey: index)
+                receivedSize.removeValue(forKey: index)
+                return
+            }
+            let last = receivedSize[index] ?? 0
+            let delta = received >= last ? received - last : received
+            bytesRead += delta
+            _receivedBytes += delta
+            contentLength[index] = length
+            receivedSize[index] = received
+        }
     }
 
     func onDone(index: Int) {
-        contentLength.removeValue(forKey: index)
-        receivedSize.removeValue(forKey: index)
+        lock.withLock {
+            contentLength.removeValue(forKey: index)
+            receivedSize.removeValue(forKey: index)
+        }
     }
 
     func onFinish() {
-        contentLength.removeAll()
-        receivedSize.removeAll()
+        lock.withLock {
+            contentLength.removeAll()
+            receivedSize.removeAll()
+        }
     }
 
     /// 返回 (速度 B/s, 剩余毫秒；-1 未知)
     func tick(seconds: Double, total: Int, downloaded: Int) -> (Int64, Int64) {
-        var newSpeed = Int64(Double(bytesRead) / seconds)
-        if oldSpeed != -1 {
-            newSpeed = Int64(Double(oldSpeed) + (Double(newSpeed) - Double(oldSpeed)) * 0.75)
-        }
-        oldSpeed = newSpeed
-        bytesRead = 0
+        lock.withLock {
+            var newSpeed = Int64(Double(bytesRead) / seconds)
+            if oldSpeed != -1 {
+                newSpeed = Int64(Double(oldSpeed) + (Double(newSpeed) - Double(oldSpeed)) * 0.75)
+            }
+            oldSpeed = newSpeed
+            bytesRead = 0
 
-        var remaining: Int64 = -1
-        if total <= 0 {
-            remaining = -1
-        } else if newSpeed == 0 {
-            remaining = 300 * 24 * 60 * 60 * 1000
-        } else {
-            var downloadingCount: Int64 = 0
-            var lengthSum: Int64 = 0
-            var totalSize: Int64 = 0
-            for (index, length) in contentLength where length > 0 {
-                let received = min(receivedSize[index] ?? 0, length)
-                downloadingCount += 1
-                lengthSum += length
-                totalSize += length - received
+            var remaining: Int64 = -1
+            if total <= 0 {
+                remaining = -1
+            } else if newSpeed == 0 {
+                remaining = 300 * 24 * 60 * 60 * 1000
+            } else {
+                var downloadingCount: Int64 = 0
+                var lengthSum: Int64 = 0
+                var totalSize: Int64 = 0
+                for (index, length) in contentLength where length > 0 {
+                    let received = min(receivedSize[index] ?? 0, length)
+                    downloadingCount += 1
+                    lengthSum += length
+                    totalSize += length - received
+                }
+                if downloadingCount != 0 {
+                    let pendingPages = max(Int64(total) - Int64(downloaded) - downloadingCount, 0)
+                    totalSize += lengthSum * pendingPages / downloadingCount
+                    remaining = max(totalSize, 0) / newSpeed * 1000
+                }
             }
-            if downloadingCount != 0 {
-                let pendingPages = max(Int64(total) - Int64(downloaded) - downloadingCount, 0)
-                totalSize += lengthSum * pendingPages / downloadingCount
-                remaining = max(totalSize, 0) / newSpeed * 1000
-            }
+            return (newSpeed, remaining)
         }
-        return (newSpeed, remaining)
     }
 }

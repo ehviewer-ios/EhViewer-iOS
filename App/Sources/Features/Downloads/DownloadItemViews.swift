@@ -91,16 +91,18 @@ struct DownloadControlButton: View {
 
 /// 状态文本 + 进度条 + 速度
 struct DownloadProgressAccessory: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let info: DownloadInfo
     var showsSize: Bool
     var fileSize: Int64?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            // 大字号时状态与详情换行显示
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 6) { stateLabel; detailLabel }
+            // 仅在辅助功能大字号下换行，常规字号避免 ViewThatFits 双遍测量开销
+            if dynamicTypeSize.isAccessibilitySize {
                 VStack(alignment: .leading, spacing: 2) { stateLabel; detailLabel }
+            } else {
+                HStack(spacing: 6) { stateLabel; detailLabel }
             }
             if showsProgress {
                 if info.total > 0 {
@@ -318,5 +320,71 @@ struct DownloadQueueSummaryCard: View {
         .padding(.vertical, 8)
         .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// 独立订阅活跃下载进度的总览卡宿主：把高频进度与速度依赖隔离开，避免驱动整个 `DownloadsTab` 重绘
+struct DownloadQueueSummaryHost: View {
+    @Environment(AppModel.self) private var model
+    let archiveTasks: ArchiveTasksModel
+    var isEditing: Bool
+    var isListRow: Bool
+    @State private var displayedSummary: DownloadQueueSummarySnapshot?
+    @State private var hasSynced = false
+
+    private var currentSummary: DownloadQueueSummarySnapshot? {
+        guard !isEditing else { return nil }
+        return DownloadQueueSummarySnapshot.make(downloads: model.downloads, archiveTasks: archiveTasks)
+    }
+
+    var body: some View {
+        let current = currentSummary
+        let effective = hasSynced ? displayedSummary : current
+        Group {
+            if let summary = effective {
+                if isListRow {
+                    DownloadQueueSummaryCard(summary: summary)
+                        .id("queue-summary-card")
+                        .listRowSeparator(.hidden)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 2, trailing: 16))
+                        .selectionDisabled()
+                        .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
+                } else {
+                    DownloadQueueSummaryCard(summary: summary)
+                        .padding(.top, 4)
+                        .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
+                }
+            }
+        }
+        .onAppear {
+            displayedSummary = current
+            hasSynced = true
+        }
+        .onChange(of: current) { old, new in
+            guard hasSynced else { return }
+            if (old == nil) != (new == nil) {
+                withAnimation(.smooth(duration: 0.28)) {
+                    displayedSummary = new
+                }
+            } else {
+                displayedSummary = new
+            }
+        }
+    }
+}
+
+/// 下载行进度隔离容器：仅当前活跃下载的 1 行订阅 `downloads.infos`，其余行直接使用结构快照，
+/// 避免单页完成或速率刷新驱动下载页其余所有行重绘。
+struct DownloadItemSlot<Content: View>: View {
+    @Environment(AppModel.self) private var model
+    let gid: Int64
+    let fallback: DownloadInfo
+    @ViewBuilder let content: (DownloadInfo) -> Content
+
+    var body: some View {
+        let info = model.downloads.currentGid == gid
+            ? (model.downloads.downloadInfo(gid) ?? fallback)
+            : fallback
+        content(info)
     }
 }

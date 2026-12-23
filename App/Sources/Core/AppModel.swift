@@ -117,12 +117,6 @@ final class AppModel {
         let dirsRef = dirs
         let toastRef = toast
         let migratingRef = migratingDownloadsFlag
-        AppImagePipeline.configure(client: http) { gid in
-            guard !migratingRef.value else { return nil }
-            let root = settingsRef.hideDownloadFiles ? dirsRef.privateDownloadDirURL : dirsRef.publicDownloadDirURL
-            let location = DownloadLocation(root: root, database: dbRef, preferJapaneseTitle: settingsRef.showJpnTitle)
-            return DownloadThumbStore.resolveThumbURL(gid: gid, location: location, database: dbRef)
-        }
         let hooks = EhAPIHooks(
             galleryFilter: filterRef,
             isLocalFavorite: { gid in (try? dbRef.containLocalFavorites(gid: gid)) ?? false },
@@ -164,6 +158,13 @@ final class AppModel {
                                       spiderInfoCache: spiderEnv.spiderInfoCache,
                                       downloadOrderAsc: settings.downloadOrderAsc, restorePending: true)
         downloads = manager
+        // 先用内存已下载集合 O(1) 过滤，避免浏览页大量未下载封面在加载时争用 SQLite 读锁
+        AppImagePipeline.configure(client: http) { [weak manager] gid in
+            guard !migratingRef.value, manager?.hasDownloadedGallery(gid) == true else { return nil }
+            let root = settingsRef.hideDownloadFiles ? dirsRef.privateDownloadDirURL : dirsRef.publicDownloadDirURL
+            let location = DownloadLocation(root: root, database: dbRef, preferJapaneseTitle: settingsRef.showJpnTitle)
+            return DownloadThumbStore.resolveThumbURL(gid: gid, location: location, database: dbRef)
+        }
         let tagIndex = DownloadTagIndex(database: db)
         downloadTags = tagIndex
         let tempDir = dirs.tempDir ?? FileManager.default.temporaryDirectory
