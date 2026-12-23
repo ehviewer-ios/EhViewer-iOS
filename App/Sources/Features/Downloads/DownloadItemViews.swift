@@ -205,151 +205,118 @@ struct DownloadGridItem: View {
     }
 }
 
-/// 下载页顶部活跃队列总览卡：展示本轮加权总进度、合并速率与剩余时间
-struct DownloadQueueSummaryCard: View {
-    @Environment(AppModel.self) private var model
-    let archiveTasks: ArchiveTasksModel
-    var onPauseAll: () -> Void
-    var onResumeAll: () -> Void
+/// 下载页顶部活跃队列总览数据快照（不可变值，避免收起动画期间文本闪变）
+struct DownloadQueueSummarySnapshot: Equatable {
+    let title: String
+    let metric: String
+    let progress: Double?
 
-    private var downloads: DownloadManager { model.downloads }
-    private var bgStatus: BackgroundDownloadStatus { BackgroundDownloads.status }
+    @MainActor
+    static func make(downloads: DownloadManager, archiveTasks: ArchiveTasksModel) -> DownloadQueueSummarySnapshot? {
+        let activeArchives = archiveTasks.items.filter { $0.error == nil }
+        let remainingGalleries = (downloads.currentGid == nil ? 0 : 1) + downloads.waitList.count
+        let remainingTotal = remainingGalleries + activeArchives.count
+        guard remainingTotal > 0 || downloads.isSuspended else { return nil }
 
-    private var activeArchives: [ArchiveTasksModel.Item] {
-        archiveTasks.items.filter { $0.error == nil }
-    }
+        let currentGallery = downloads.currentGid.flatMap { downloads.downloadInfo($0) }
+        let bgStatus = BackgroundDownloads.status
 
-    private var currentGallery: DownloadInfo? {
-        downloads.currentGid.flatMap { downloads.downloadInfo($0) }
-    }
-
-    private var remainingGalleries: Int {
-        (downloads.currentGid == nil ? 0 : 1) + downloads.waitList.count
-    }
-
-    private var remainingTotal: Int {
-        remainingGalleries + activeArchives.count
-    }
-
-    private var isVisible: Bool {
-        remainingTotal > 0 || downloads.isSuspended
-    }
-
-    private var totalSpeed: Int64 {
-        var bytes: Int64 = 0
+        var totalSpeed: Int64 = 0
         if let g = currentGallery, g.state == DownloadInfo.stateDownload, g.speed > 0 {
-            bytes += g.speed
+            totalSpeed += g.speed
         }
         for item in activeArchives where !item.importing {
             if let p = item.progress, !p.paused, p.speed > 0 {
-                bytes += p.speed
+                totalSpeed += p.speed
             }
         }
-        return bytes
-    }
 
-    /// 优先采用持续任务计算的跨画廊加权进度；未启用持续任务时按当前活动项即时计算
-    private var progressFraction: Double? {
+        // 优先采用持续任务计算的跨画廊加权进度；未启用持续任务时按当前活动项即时计算
+        let progress: Double?
         if bgStatus.batchTotal > 0, bgStatus.state == .continuedRunning {
-            return min(max(bgStatus.overallFraction, 0), 1)
-        }
-        if let g = currentGallery, g.total > 0 {
-            return Double(min(g.finished, g.total)) / Double(g.total)
-        }
-        if let a = activeArchives.first {
-            if a.importing { return 0.95 }
-            if let p = a.progress, p.total > 0 {
-                return Double(min(p.downloaded, p.total)) / Double(p.total)
+            progress = min(max(bgStatus.overallFraction, 0), 1)
+        } else if let g = currentGallery, g.total > 0 {
+            progress = Double(min(g.finished, g.total)) / Double(g.total)
+        } else if let a = activeArchives.first {
+            if a.importing {
+                progress = 0.95
+            } else if let p = a.progress, p.total > 0 {
+                progress = Double(min(p.downloaded, p.total)) / Double(p.total)
+            } else {
+                progress = nil
             }
+        } else {
+            progress = nil
         }
-        return nil
-    }
 
-    private var headerTitle: String {
-        if downloads.isSuspended { return "后台暂停中，正在恢复" }
-        if remainingGalleries > 0 && !activeArchives.isEmpty {
-            return "正在下载（\(remainingGalleries) 画廊 · \(activeArchives.count) 归档）"
+        let title: String
+        if downloads.isSuspended {
+            title = "后台恢复中"
+        } else if remainingGalleries > 0 && !activeArchives.isEmpty {
+            title = "下载中 · \(remainingGalleries) 画廊 \(activeArchives.count) 归档"
+        } else if remainingGalleries > 1 {
+            title = "下载中 · 剩余 \(remainingGalleries) 项"
+        } else if remainingGalleries == 1 {
+            title = "正在下载"
+        } else {
+            title = activeArchives.count > 1 ? "归档下载 · \(activeArchives.count) 项" : "归档下载中"
         }
-        if remainingGalleries > 0 {
-            return remainingGalleries > 1 ? "正在下载（剩余 \(remainingGalleries) 个画廊）" : "正在下载画廊"
-        }
-        return activeArchives.count > 1 ? "归档下载中（\(activeArchives.count) 个）" : "归档下载中"
-    }
 
-    private var metricSummary: String {
         var parts: [String] = []
         if totalSpeed > 0 {
             parts.append(DownloadDisplay.speedText(totalSpeed))
         }
-        if let g = currentGallery {
-            if g.total > 0 { parts.append("当前 \(g.finished)/\(g.total) 页") }
-            if let eta = DownloadDisplay.remainingText(g.remaining) { parts.append(eta) }
-        } else if let a = activeArchives.first {
-            if a.importing {
-                parts.append("正在解压导入")
-            } else if let p = a.progress {
-                if p.total > 0 {
-                    parts.append("\(DownloadDisplay.byteText(p.downloaded))/\(DownloadDisplay.byteText(p.total))")
-                }
-                if !p.paused, let eta = DownloadDisplay.remainingText(p.remaining) {
-                    parts.append(eta)
-                }
+        if currentGallery == nil, activeArchives.first?.importing == true {
+            parts.append("解压中")
+        } else if remainingTotal == 1 {
+            if let g = currentGallery, let eta = DownloadDisplay.remainingText(g.remaining) {
+                parts.append(eta)
+            } else if let p = activeArchives.first?.progress, !p.paused,
+                      let eta = DownloadDisplay.remainingText(p.remaining) {
+                parts.append(eta)
             }
         }
-        if downloads.waitList.count > 0 {
-            parts.append("队列等待 \(downloads.waitList.count)")
+        if let progress {
+            parts.append("\(Int((progress * 100).rounded()))%")
         }
-        if bgStatus.batchTotal > 1 {
-            parts.append("本轮完成 \(bgStatus.batchCompleted)/\(bgStatus.batchTotal)")
-        }
-        if bgStatus.batchFailed > 0 {
-            parts.append("\(bgStatus.batchFailed) 项失败")
-        }
-        return parts.isEmpty ? "正在准备连接…" : parts.joined(separator: " · ")
+        let metric = parts.isEmpty ? "准备中…" : parts.joined(separator: " · ")
+
+        return DownloadQueueSummarySnapshot(title: title, metric: metric, progress: progress)
     }
+}
+
+/// 下载页顶部活跃队列精简总览卡：单行状态指标 + 线性进度条
+struct DownloadQueueSummaryCard: View {
+    let summary: DownloadQueueSummarySnapshot
 
     var body: some View {
-        if isVisible {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Image(systemName: "arrow.down.circle.fill")
-                        .foregroundStyle(Color.accentColor)
-                        .accessibilityHidden(true)
-                    Text(headerTitle)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    if let fraction = progressFraction {
-                        Text("\(Int((fraction * 100).rounded()))%")
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    if !downloads.isIdle {
-                        Button("暂停全部", action: onPauseAll)
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                    } else if downloads.allInfoList.contains(where: DownloadDisplay.canStart) {
-                        Button("继续全部", action: onResumeAll)
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.mini)
-                    }
-                }
-
-                if let fraction = progressFraction {
-                    ProgressView(value: fraction, total: 1)
-                } else {
-                    ProgressView().progressViewStyle(.linear)
-                }
-
-                Text(metricSummary)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(Color.accentColor)
+                    .accessibilityHidden(true)
+                Text(summary.title)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                Text(summary.metric)
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
-                    .lineLimit(2)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .accessibilityElement(children: .contain)
+
+            if let progress = summary.progress {
+                ProgressView(value: progress, total: 1)
+                    .animation(.easeOut(duration: 0.2), value: progress)
+            } else {
+                ProgressView().progressViewStyle(.linear)
+            }
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .accessibilityElement(children: .combine)
     }
 }

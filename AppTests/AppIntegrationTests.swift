@@ -506,6 +506,38 @@ private struct LoginPageTransport: HTTPTransport {
         let unlocked = await authTask.value
         #expect(!unlocked)
         #expect(lock.isLocked)
+        #expect(!lock.suppressInactiveShield)
+
+        // 正常解锁后，Face ID 弹窗收起前短暂的 inactive 不再覆盖隐私遮罩，但进入后台必须立即遮罩
+        let freshUnlocked = await lock.authenticate(reason: "test") { _ in .success }
+        #expect(freshUnlocked)
+        #expect(!lock.isLocked)
+        #expect(lock.suppressInactiveShield)
+        #expect(!OverlayWindowController.shouldShowPrivacyShield(
+            shieldEnabled: true, isLocked: lock.isLocked, phase: .inactive,
+            suppressInactiveShield: lock.suppressInactiveShield
+        ))
+        #expect(OverlayWindowController.shouldShowPrivacyShield(
+            shieldEnabled: true, isLocked: lock.isLocked, phase: .background,
+            suppressInactiveShield: lock.suppressInactiveShield
+        ))
+
+        // 回到 active 后清除抑制，后续切入多任务切换器（inactive）恢复遮罩
+        lock.clearInactiveShieldSuppression()
+        #expect(!lock.suppressInactiveShield)
+        #expect(OverlayWindowController.shouldShowPrivacyShield(
+            shieldEnabled: true, isLocked: lock.isLocked, phase: .inactive,
+            suppressInactiveShield: lock.suppressInactiveShield
+        ))
+
+        // 重新锁屏时锁屏页本身覆盖全屏，不重复叠加隐私遮罩
+        lock.lock()
+        #expect(lock.isLocked)
+        #expect(!lock.suppressInactiveShield)
+        #expect(!OverlayWindowController.shouldShowPrivacyShield(
+            shieldEnabled: true, isLocked: lock.isLocked, phase: .inactive,
+            suppressInactiveShield: lock.suppressInactiveShield
+        ))
 
         // 锁屏状态下外部链接被暂存
         let validURL = try #require(URL(string: "ehviewer://g/42/0123456789"))

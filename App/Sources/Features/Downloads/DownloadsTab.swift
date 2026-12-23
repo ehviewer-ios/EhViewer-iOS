@@ -39,8 +39,16 @@ struct DownloadsTab: View {
     @State private var sharedCBZ: SharedCBZFile?
     @State private var isPreparingShare = false
     @State private var isMigratingPrivacy = false
+    private enum QueueToolbarAction: Equatable {
+        case pauseAll
+        case startAll
+    }
+
     /// 开始 / 暂停触感
     @State private var controlTick = 0
+    @State private var displayedQueueSummary: DownloadQueueSummarySnapshot?
+    @State private var queueToolbarAction: QueueToolbarAction?
+    @State private var hasSyncedQueueUI = false
 
     @State private var archiveTasks = ArchiveTasksModel()
     @State private var sizes = DownloadSizeCache()
@@ -50,8 +58,12 @@ struct DownloadsTab: View {
     var body: some View {
         let request = searchRequest
         let visible = items
+        let currentSummary = currentQueueSummary
+        let currentToolbarAction = currentQueueToolbarAction
+        let effectiveSummary = hasSyncedQueueUI ? displayedQueueSummary : currentSummary
+        let effectiveToolbarAction = hasSyncedQueueUI ? queueToolbarAction : currentToolbarAction
         NavigationStack(path: $path) {
-            content(visible)
+            content(visible, queueSummary: effectiveSummary)
                 .safeAreaInset(edge: .top, spacing: 0) {
                     if search.isPresented, !tagSuggestions.isEmpty {
                         DownloadTagSuggestionList(suggestions: tagSuggestions) { s in
@@ -64,7 +76,7 @@ struct DownloadsTab: View {
                 .toolbarTitleMenu {
                     if !isEditing { labelMenu }
                 }
-                .toolbar { toolbarContent(visible) }
+                .toolbar { toolbarContent(visible, queueAction: effectiveToolbarAction) }
                 .toolbar(isEditing ? .hidden : .automatic, for: .tabBar)
                 .submittedSearch(search, committed: { committedQuery }, prompt: "搜索标题或标签",
                                  resultText: visible.isEmpty ? nil : "\(visible.count) 项",
@@ -155,6 +167,27 @@ struct DownloadsTab: View {
         }
         // 读取下载画廊的标签，缺少的用 gdata 补齐（标签搜索用）
         .task(id: downloads.order.count) { model.downloadTags.refresh(model) }
+        .onAppear {
+            displayedQueueSummary = currentSummary
+            queueToolbarAction = currentToolbarAction
+            hasSyncedQueueUI = true
+        }
+        .onChange(of: currentSummary) { old, new in
+            guard hasSyncedQueueUI else { return }
+            if (old == nil) != (new == nil) {
+                withAnimation(.smooth(duration: 0.28)) {
+                    displayedQueueSummary = new
+                }
+            } else {
+                displayedQueueSummary = new
+            }
+        }
+        .onChange(of: currentToolbarAction) { _, new in
+            guard hasSyncedQueueUI else { return }
+            withAnimation(.smooth(duration: 0.25)) {
+                queueToolbarAction = new
+            }
+        }
         .onChange(of: labelFilterRaw) { _, _ in exitEditing() }
     }
 
@@ -267,15 +300,15 @@ struct DownloadsTab: View {
     // MARK: 内容
 
     @ViewBuilder
-    private func content(_ list: [DownloadInfo]) -> some View {
+    private func content(_ list: [DownloadInfo], queueSummary: DownloadQueueSummarySnapshot?) -> some View {
         if let request = searchRequest, searchResult?.request.hasSameFilters(as: request) != true {
             ProgressView("正在筛选…").frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if list.isEmpty, archiveTasks.items.isEmpty {
             emptyView
         } else if model.setting(\.listMode) == .thumb {
-            gridView(list)
+            gridView(list, queueSummary: queueSummary)
         } else {
-            listView(list)
+            listView(list, queueSummary: queueSummary)
         }
     }
 
@@ -312,9 +345,9 @@ struct DownloadsTab: View {
         Binding(get: { selection }, set: { if isEditing { selection = $0 } })
     }
 
-    private func listView(_ list: [DownloadInfo]) -> some View {
+    private func listView(_ list: [DownloadInfo], queueSummary: DownloadQueueSummarySnapshot?) -> some View {
         List(selection: selectionBinding) {
-            queueSummaryRow
+            queueSummaryRow(queueSummary)
             ArchiveTasksSection(tasks: archiveTasks)
             Section {
                 privacyMigrationBanner
@@ -368,17 +401,14 @@ struct DownloadsTab: View {
         }
     }
 
-    private func gridView(_ list: [DownloadInfo]) -> some View {
+    private func gridView(_ list: [DownloadInfo], queueSummary: DownloadQueueSummarySnapshot?) -> some View {
         let minWidth = GalleryCellStyle.gridMinimumWidth(for: model.setting(\.thumbSize).rawValue)
         return ScrollView {
             VStack(alignment: .leading, spacing: 8) {
-                if !isEditing, hasActiveQueue {
-                    DownloadQueueSummaryCard(
-                        archiveTasks: archiveTasks,
-                        onPauseAll: pauseAllDownloads,
-                        onResumeAll: startAllDownloads
-                    )
-                    .padding(.top, 4)
+                if let summary = queueSummary {
+                    DownloadQueueSummaryCard(summary: summary)
+                        .padding(.top, 4)
+                        .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
                 }
                 if !archiveTasks.items.isEmpty {
                     Label("归档下载", systemImage: "archivebox").font(.footnote.weight(.semibold))
@@ -426,26 +456,33 @@ struct DownloadsTab: View {
         }
     }
 
-    private var hasActiveQueue: Bool {
-        downloads.hasActiveDownloads
-            || downloads.isSuspended
-            || archiveTasks.items.contains { $0.error == nil }
+    private var currentQueueSummary: DownloadQueueSummarySnapshot? {
+        guard !isEditing else { return nil }
+        return DownloadQueueSummarySnapshot.make(downloads: downloads, archiveTasks: archiveTasks)
+    }
+
+    private var currentQueueToolbarAction: QueueToolbarAction? {
+        if !downloads.isIdle { return .pauseAll }
+        if hasStartableDownloads { return .startAll }
+        return nil
     }
 
     @ViewBuilder
-    private var queueSummaryRow: some View {
-        if !isEditing, hasActiveQueue {
-            Section {
-                DownloadQueueSummaryCard(
-                    archiveTasks: archiveTasks,
-                    onPauseAll: pauseAllDownloads,
-                    onResumeAll: startAllDownloads
-                )
-                .listRowSeparator(.hidden)
-                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 4, trailing: 16))
-                .selectionDisabled()
+    private func queueSummaryRow(_ summary: DownloadQueueSummarySnapshot?) -> some View {
+        Section {
+            if let summary {
+                DownloadQueueSummaryCard(summary: summary)
+                    .id("queue-summary-card")
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 2, trailing: 16))
+                    .selectionDisabled()
+                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
             }
         }
+    }
+
+    private var hasStartableDownloads: Bool {
+        downloads.allInfoList.contains(where: DownloadDisplay.canStart)
     }
 
     private func startAllDownloads() {
@@ -640,7 +677,7 @@ struct DownloadsTab: View {
     // MARK: 工具栏
 
     @ToolbarContentBuilder
-    private func toolbarContent(_ items: [DownloadInfo]) -> some ToolbarContent {
+    private func toolbarContent(_ items: [DownloadInfo], queueAction: QueueToolbarAction?) -> some ToolbarContent {
         ToolbarItem(placement: .topBarLeading) {
             if isEditing {
                 let visible = items
@@ -665,8 +702,22 @@ struct DownloadsTab: View {
                 if isImporting || isPreparingShare {
                     ProgressView()
                         .accessibilityLabel(Text(isImporting ? "正在导入" : "正在打包 CBZ"))
-                } else {
-                    importMenu(label: Label("导入", systemImage: "square.and.arrow.down"))
+                        .transition(.opacity)
+                } else if let action = queueAction {
+                    Button {
+                        switch action {
+                        case .pauseAll: pauseAllDownloads()
+                        case .startAll: startAllDownloads()
+                        }
+                    } label: {
+                        Label(
+                            action == .pauseAll ? "全部暂停" : "全部开始",
+                            systemImage: action == .pauseAll ? "pause" : "play"
+                        )
+                        .contentTransition(.symbolEffect(.replace))
+                        .animation(.smooth(duration: 0.25), value: action)
+                    }
+                    .transition(.opacity.combined(with: .scale(scale: 0.85)))
                 }
                 moreMenu(items)
                 ListSearchButton { search.present() }
@@ -748,7 +799,7 @@ struct DownloadsTab: View {
                 } label: {
                     Label("全部开始", systemImage: "play")
                 }
-                .disabled(!downloads.allInfoList.contains(where: DownloadDisplay.canStart))
+                .disabled(!hasStartableDownloads)
                 Button {
                     pauseAllDownloads()
                 } label: {
@@ -795,6 +846,8 @@ struct DownloadsTab: View {
                 }
             }
             Section {
+                importMenu(label: Label("导入", systemImage: "square.and.arrow.down"))
+                    .disabled(isImporting)
                 Button {
                     beginBatchExport(items)
                 } label: {
@@ -920,6 +973,7 @@ struct DownloadsTab: View {
     // MARK: 导入
 
     private func beginImport(_ kind: DownloadImportKind) {
+        guard !isImporting else { return }
         importKind = kind
         showImporter = true
     }

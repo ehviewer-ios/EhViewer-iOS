@@ -12,6 +12,27 @@ final class OverlayWindowController {
     private static var windows: [ObjectIdentifier: OverlayWindow] = [:]
     private static var disconnectObservers: [ObjectIdentifier: NSObjectProtocol] = [:]
 
+    /// 隐私遮罩可见性：
+    /// - 锁屏已不透明覆盖全屏时不再叠加第二层遮罩，避免解锁淡出叠透明度变慢；
+    /// - 后台（`.background`）始终遮罩，确保多任务快照不泄露；
+    /// - 非活跃（`.inactive`）默认遮罩；仅在认证刚成功解锁、系统正收起 Face ID 弹窗尚未派发 `didActivate` 时暂不遮罩。
+    static func shouldShowPrivacyShield(
+        shieldEnabled: Bool,
+        isLocked: Bool,
+        phase: SceneActivity.Phase,
+        suppressInactiveShield: Bool
+    ) -> Bool {
+        guard shieldEnabled, !isLocked else { return false }
+        switch phase {
+        case .active:
+            return false
+        case .background:
+            return true
+        case .inactive:
+            return !suppressInactiveShield
+        }
+    }
+
     static func install(in scene: UIWindowScene, model: AppModel) {
         let key = ObjectIdentifier(scene)
         guard windows[key] == nil else { return }
@@ -132,7 +153,14 @@ private struct OverlayRoot: View {
 
     private var lockEnabled: Bool { model.setting(\.enableFingerprint) }
     private var shieldEnabled: Bool { model.setting(\.enabledSecurity) || lockEnabled }
-    private var shieldVisible: Bool { shieldEnabled && activity.phase != .active }
+    private var shieldVisible: Bool {
+        OverlayWindowController.shouldShowPrivacyShield(
+            shieldEnabled: shieldEnabled,
+            isLocked: lock.isLocked,
+            phase: activity.phase,
+            suppressInactiveShield: lock.suppressInactiveShield
+        )
+    }
     private var blocksAllTouches: Bool { lock.isLocked || shieldVisible }
 
     private var activeToastRect: CGRect {
@@ -151,7 +179,6 @@ private struct OverlayRoot: View {
 
     var body: some View {
         ZStack {
-            // 锁屏与隐私遮罩叠加保持不透明，避免进入后台切换锁屏时交叉淡出透出底层内容
             if shieldVisible {
                 PrivacyShieldView()
             }
@@ -170,7 +197,8 @@ private struct OverlayRoot: View {
             }
         }
         .preferredColorScheme(model.preferredColorScheme)
-        .animation(reduceMotion || shieldVisible ? nil : .easeInOut(duration: 0.2), value: lock.isLocked)
+        // 锁屏出现始终即时（0ms），仅解锁淡出使用短过渡，直接露出软件界面
+        .animation(reduceMotion || lock.isLocked ? nil : .easeOut(duration: 0.12), value: lock.isLocked)
         .onChange(of: interaction, initial: true) { _, v in updateInteraction(v) }
         .onChange(of: toast.current?.id) { _, id in
             if id == nil { toastHitFrame = nil }
@@ -190,8 +218,10 @@ private struct OverlayRoot: View {
             switch phase {
             case .background:
                 lock.lock()
+                lock.clearInactiveShieldSuppression()
                 returningFromBackground = true
             case .active:
+                lock.clearInactiveShieldSuppression()
                 // 只在从后台回来时认证（认证弹窗本身会让场景在 inactive/active 间切换，避免循环弹出）
                 if returningFromBackground {
                     returningFromBackground = false
@@ -199,6 +229,13 @@ private struct OverlayRoot: View {
                 }
             case .inactive:
                 break
+            }
+        }
+        .task(id: lock.suppressInactiveShield) {
+            // 若解锁完成时场景已是 active（如密码/触控 ID），立刻清除抑制；
+            // 若仍处于 Face ID 收起期的 inactive，则等待系统派发 didActivate 或进入后台时清除，避免定时误触闪现遮罩。
+            if lock.suppressInactiveShield, activity.phase != .inactive {
+                lock.clearInactiveShieldSuppression()
             }
         }
         .task {

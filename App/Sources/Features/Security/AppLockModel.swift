@@ -12,10 +12,18 @@ import EhStorage
 final class AppLockModel {
     /// 是否启用应用锁。关闭时自动视为已解锁
     var isEnabled: Bool {
-        didSet { if !isEnabled { isUnlocked = true } }
+        didSet {
+            if !isEnabled {
+                isUnlocked = true
+                suppressInactiveShield = false
+            }
+        }
     }
     /// 是否已解锁
     private(set) var isUnlocked: Bool
+    /// Face ID 等系统认证刚成功解锁时，系统收起认证弹窗前场景仍短暂处于 `.inactive`；
+    /// 此期间暂不显示后台隐私遮罩，避免解锁后还要多等系统派发 `didActivate`。
+    private(set) var suppressInactiveShield = false
     private(set) var isAuthenticating = false
     /// 最近一次认证失败的原因
     private(set) var lastError: String?
@@ -84,6 +92,7 @@ final class AppLockModel {
     func lock() {
         guard isEnabled else { return }
         lockGeneration &+= 1
+        suppressInactiveShield = false
         let grace = graceSeconds
         if grace <= 0 || !isUnlocked {
             isUnlocked = false
@@ -93,6 +102,11 @@ final class AppLockModel {
             backgroundDate = Date()
             backgroundUptime = ProcessInfo.processInfo.systemUptime
         }
+    }
+
+    /// 场景回到 `.active`、进入后台或兜底超时后，恢复非活跃状态下的隐私遮罩
+    func clearInactiveShieldSuppression() {
+        suppressInactiveShield = false
     }
 
     /// 回到前台或处理外部入口前同步核对宽限期，超时即刻锁定（墙上时钟被调回时也锁定）
@@ -107,6 +121,7 @@ final class AppLockModel {
         let elapsedUptime = uptime.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0
         if elapsed < 0 || elapsed >= grace || elapsedUptime >= grace {
             lockGeneration &+= 1
+            suppressInactiveShield = false
             isUnlocked = false
         }
     }
@@ -121,7 +136,6 @@ final class AppLockModel {
     func authenticate(reason: String = "解锁 EhViewer",
                       evaluator: (String) async -> EvaluateResult) async -> Bool {
         guard !isAuthenticating else { return false }
-        refreshBiometry()
         isAuthenticating = true
         let generation = lockGeneration
         defer { isAuthenticating = false }
@@ -130,14 +144,17 @@ final class AppLockModel {
         switch ok {
         case .success:
             isUnlocked = true
+            suppressInactiveShield = true
             lastError = nil
             return true
         case .unavailable:
             // 设备未设置密码：无法锁定，直接放行（与系统行为一致）
             isUnlocked = true
+            suppressInactiveShield = true
             lastError = nil
             return true
         case let .failure(message):
+            refreshBiometry()
             lastError = message
             return false
         }
