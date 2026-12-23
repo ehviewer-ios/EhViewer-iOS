@@ -325,7 +325,10 @@ extension DownloadManager {
                 guard meta.sidecar?.hasValidEhIdentity != true, meta.comicInfo?.ehIdentity == nil else {
                     throw DownloadConflict("本地相册不能关联到其他画廊")
                 }
-                let images = files.filter { ImageFiles.isSupportedImageName($0.lastPathComponent) && ImageFiles.isFile($0) }
+                let images = files.filter {
+                    let name = $0.lastPathComponent
+                    return !name.hasPrefix(".") && ImageFiles.isSupportedImageName(name) && ImageFiles.isFile($0)
+                }
                     .sorted { NaturalComparator.compare($0.lastPathComponent, $1.lastPathComponent) < 0 }
                 guard !images.isEmpty else { throw SpiderImportError.noImages }
                 try fm.createDirectory(at: dest, withIntermediateDirectories: false)

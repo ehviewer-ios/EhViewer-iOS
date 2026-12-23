@@ -16,11 +16,17 @@ import EhStorage
 /// 这里改为先新建标签再插入（与 `importDB` 的处理一致）。
 public struct EhDatabaseTransferStore: TransferStore {
     public let database: EhDatabase
-    public let downloadRoot: URL?
+    private let downloadRootProvider: @Sendable () -> URL?
+    public var downloadRoot: URL? { downloadRootProvider() }
 
     public init(database: EhDatabase, downloadRoot: URL?) {
         self.database = database
-        self.downloadRoot = downloadRoot
+        self.downloadRootProvider = { downloadRoot }
+    }
+
+    public init(database: EhDatabase, downloadRootProvider: @escaping @Sendable () -> URL?) {
+        self.database = database
+        self.downloadRootProvider = downloadRootProvider
     }
 
     // MARK: 读取
@@ -110,6 +116,11 @@ public struct EhDatabaseTransferStore: TransferStore {
     public func downloadDirname(gid: Int64) throws -> String? {
         try database.downloadDirname(gid: gid)
     }
+
+    public func ownerGid(forDirname dirname: String) throws -> Int64? {
+        let lower = dirname.lowercased()
+        return try database.allDownloadDirnames().first { $0.dirname?.lowercased() == lower }?.gid
+    }
 }
 
 /// WiFi 互传业务会话：协议引擎 + 数据库存储。由 `TransferServer` / `TransferClient` 驱动。
@@ -132,6 +143,11 @@ public final class TransferSession: Sendable {
     /// - Parameter downloadRoot: 下载根目录（nil = 未设置，下载目录迁移不可用）
     public convenience init(database: EhDatabase, downloadRoot: URL?) {
         self.init(store: EhDatabaseTransferStore(database: database, downloadRoot: downloadRoot))
+    }
+
+    /// 动态解析下载根目录，避免存储迁移后仍写入旧目录
+    public convenience init(database: EhDatabase, downloadRootProvider: @escaping @Sendable () -> URL?) {
+        self.init(store: EhDatabaseTransferStore(database: database, downloadRootProvider: downloadRootProvider))
     }
 
     /// 下载根目录取 `AppDirectories.defaultDownloadDir`（Documents/download）

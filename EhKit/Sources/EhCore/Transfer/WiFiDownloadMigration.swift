@@ -78,13 +78,18 @@ public enum WiFiDownloadMigration {
 
     // MARK: - 扫描（发送端）
 
-    /// 对应 `scanGalleryDirs`：下载根目录下名为 "{gid}-…" 的子目录（按名称排序，Android 为文件系统顺序）
+    public static func isSymbolicLink(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+    }
+
+    /// 对应 `scanGalleryDirs`：下载根目录下名为 "{gid}-…" 的子目录（按名称排序，跳过隐藏目录与符号链接）
     public static func scanGalleryDirs(root: URL, fileManager: FileManager = .default) -> [GalleryDirEntry] {
-        guard let names = try? fileManager.contentsOfDirectory(atPath: root.path) else { return [] }
+        guard !isSymbolicLink(root), let names = try? fileManager.contentsOfDirectory(atPath: root.path) else { return [] }
         var result: [GalleryDirEntry] = []
         for name in names.sorted() {
+            if name.hasPrefix(".") { continue }
             let url = root.appendingPathComponent(name, isDirectory: true)
-            guard isDirectory(url, fileManager) else { continue }
+            guard !isSymbolicLink(url), isDirectory(url, fileManager) else { continue }
             let gid = parseGidFromDirname(name)
             if gid < 0 { continue }
             result.append(GalleryDirEntry(gid: gid, dirname: name, url: url))
@@ -107,9 +112,10 @@ public enum WiFiDownloadMigration {
 
     private static func collectFiles(_ dir: URL, prefix: String, into out: inout [FileMeta],
                                      fileManager: FileManager) {
-        guard let names = try? fileManager.contentsOfDirectory(atPath: dir.path) else { return }
+        guard !isSymbolicLink(dir), let names = try? fileManager.contentsOfDirectory(atPath: dir.path) else { return }
         for name in names.sorted() {
             let url = dir.appendingPathComponent(name)
+            guard !isSymbolicLink(url) else { continue }
             let rel = prefix.isEmpty ? name : prefix + "/" + name
             var isDir: ObjCBool = false
             guard fileManager.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
@@ -124,9 +130,9 @@ public enum WiFiDownloadMigration {
 
     // MARK: - 路径（双方）
 
-    /// 目录名是否可安全地作为下载根目录下的一级子目录
+    /// 目录名是否可安全地作为下载根目录下的一级子目录（拒绝隐藏目录）
     public static func isSafeDirname(_ dirname: String) -> Bool {
-        !dirname.isEmpty && dirname != "." && dirname != ".." && !dirname.contains("/")
+        !dirname.isEmpty && !dirname.hasPrefix(".") && dirname != "." && dirname != ".." && !dirname.contains("/")
             && !dirname.contains("\0")
     }
 
@@ -149,7 +155,7 @@ public enum WiFiDownloadMigration {
     /// （Android 仅在新建时写 `EhDB.putDownloadDirname`）
     public static func ensureGalleryDir(root: URL, dirname: String,
                                         fileManager: FileManager = .default) -> (url: URL, created: Bool)? {
-        guard let dir = resolveGalleryDir(root: root, dirname: dirname) else { return nil }
+        guard let dir = resolveGalleryDir(root: root, dirname: dirname), !isSymbolicLink(dir) else { return nil }
         if isDirectory(dir, fileManager) { return (dir, false) }
         do {
             try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -159,11 +165,14 @@ public enum WiFiDownloadMigration {
         }
     }
 
-    /// 对应 `resolveFileInGallery`（路径不安全时为 nil；不检查是否存在）
+    /// 对应 `resolveFileInGallery`（路径不安全或沿途存在符号链接时为 nil）
     public static func resolveFileInGallery(_ galleryDir: URL, _ relPath: String) -> URL? {
-        guard let parts = safeComponents(relPath) else { return nil }
+        guard !isSymbolicLink(galleryDir), let parts = safeComponents(relPath) else { return nil }
         var url = galleryDir
-        for p in parts { url.appendPathComponent(p) }
+        for p in parts {
+            url.appendPathComponent(p)
+            if isSymbolicLink(url) { return nil }
+        }
         return url
     }
 

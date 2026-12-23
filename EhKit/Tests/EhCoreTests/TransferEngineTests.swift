@@ -52,6 +52,10 @@ final class MemoryTransferStore: TransferStore, @unchecked Sendable {
 
     func putDownloadDirname(gid: Int64, dirname: String) throws { sync { dirnames[gid] = dirname } }
     func downloadDirname(gid: Int64) throws -> String? { sync { dirnames[gid] } }
+    func ownerGid(forDirname dirname: String) throws -> Int64? {
+        let lower = dirname.lowercased()
+        return sync { dirnames.first { $0.value.lowercased() == lower }?.key }
+    }
 }
 
 /// 事件收集
@@ -459,6 +463,55 @@ struct Loopback {
         task.cancel()
         await #expect(throws: TransferError.cancelled) { try await task.value }
         #expect(await engine.isSending == false)
+    }
+
+    @Test func sendOnlyEngineRejectsIncomingWrites() async throws {
+        let sender = MemoryTransferStore(root: nil)
+        let receiver = MemoryTransferStore(root: nil)
+        sender.favorites = [GalleryInfo(gid: 99, token: "0123456789", title: "Secret")]
+        let lb = await Loopback(senderStore: sender, receiverStore: receiver)
+        defer { lb.close() }
+        await lb.receiver.setAllowReceiving(false)
+        await #expect(throws: TransferError.peerRejected) {
+            try await lb.sender.send(.favorite)
+        }
+        #expect(receiver.favorites.isEmpty)
+
+        await lb.receiver.setAllowReceiving(true)
+        _ = try await lb.sender.send(.favorite)
+        #expect(receiver.favorites.map(\.gid) == [99])
+    }
+
+    @Test func manifestRejectsCrossGidOverwriteAndSymlinks() async throws {
+        let root = try makeTransferTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = MemoryTransferStore(root: root)
+        store.dirnames[100] = "100-Owner"
+        let receiver = TransferEngine(store: store)
+        let ackBox = FrameBox()
+        await receiver.attach(sender: { ackBox.set($0) })
+
+        // 目录名 gid 前缀与 manifest.gid 不一致
+        let mismatch = try WiFiFrameCodec.encodeManifest(gid: 200, dirname: "100-Owner", files: [], pageIndex: 1, pageSize: 1)
+        await receiver.handle(mismatch)
+        #expect(store.dirnames[200] == nil)
+
+        // 隐藏目录名被拒绝
+        #expect(!WiFiDownloadMigration.isSafeDirname(".hidden"))
+
+        // 符号链接目录与文件不被扫描
+        let realTarget = try makeTransferTempDir()
+        defer { try? FileManager.default.removeItem(at: realTarget) }
+        try Data("secret".utf8).write(to: realTarget.appendingPathComponent("00000001.jpg"))
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("300-Link"), withDestinationURL: realTarget)
+        let normalDir = root.appendingPathComponent("301-Real")
+        try FileManager.default.createDirectory(at: normalDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: normalDir.appendingPathComponent("00000001.jpg"),
+                                                   withDestinationURL: realTarget.appendingPathComponent("00000001.jpg"))
+        try Data("ok".utf8).write(to: normalDir.appendingPathComponent("00000002.jpg"))
+        let scanned = WiFiDownloadMigration.scanGalleryDirs(root: root)
+        #expect(scanned.map(\.gid) == [301])
+        #expect(WiFiDownloadMigration.scanGalleryDir(normalDir).map(\.name) == ["00000002.jpg"])
     }
 }
 

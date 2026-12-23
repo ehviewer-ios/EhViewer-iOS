@@ -14,6 +14,7 @@ struct MyTagsView: View {
     @State private var showAdd = false
     @State private var showSignIn = false
     @State private var filter: TagFilter = .all
+    @State private var generation = 0
 
     enum TagFilter: String, CaseIterable, Hashable {
         case all, watched, hidden
@@ -61,14 +62,19 @@ struct MyTagsView: View {
                 AddUserTagSheet { param in await add(param) }
             }
             .sheet(isPresented: $showSignIn) { SignInSheet() }
-            .onChange(of: model.isSignedIn) { _, signedIn in
-                if signedIn { Task { await load() } }
+            .onChange(of: model.accountSession) { _, _ in
+                generation += 1
+                tags = []
+                error = nil
+                loaded = false
+                loading = false
+                showAdd = false
             }
             .onChange(of: model.router.dismissSheetsTick) { _, _ in
                 showAdd = false
                 showSignIn = false
             }
-            .task(id: model.site) { await load() }
+            .task(id: "\(model.accountSession)-\(model.site)") { await load() }
     }
 
     @ViewBuilder private var content: some View {
@@ -205,42 +211,82 @@ struct MyTagsView: View {
     // MARK: 网络
 
     private func load() async {
-        guard model.isSignedIn else { return }
+        guard model.isSignedIn else {
+            tags = []
+            error = nil
+            loaded = false
+            loading = false
+            return
+        }
+        generation += 1
+        let gen = generation
+        let session = model.accountSession
+        let memberID = model.cookieStore.identityCookies().memberId
+        let requestSite = model.site
         loading = true
-        defer { loading = false; loaded = true }
+        defer {
+            if gen == generation {
+                loading = false
+                loaded = true
+            }
+        }
         do {
-            tags = try await model.api.getWatchedList(url: url)?.userTags ?? []
+            let fetched = try await model.api.getWatchedList(url: EhURL.myTags(requestSite))?.userTags ?? []
+            guard gen == generation, requestSite == model.site,
+                  model.isCurrentSession(session, memberID: memberID) else { return }
+            tags = fetched
             error = nil
         } catch {
+            guard gen == generation, requestSite == model.site,
+                  model.isCurrentSession(session, memberID: memberID) else { return }
+            if error is CancellationError || (error as? EhError) == .cancelled { return }
             self.error = error
             if !tags.isEmpty { model.toast.error(error) }
         }
     }
 
     private func add(_ param: TagPushParam) async -> String? {
+        guard model.isSignedIn else { return "需要登录后才能添加标签。" }
+        let gen = generation
+        let session = model.accountSession
+        let memberID = model.cookieStore.identityCookies().memberId
+        let requestSite = model.site
         do {
-            if let list = try await model.api.addTag(url: url, param: param) {
-                tags = list.userTags
-            }
+            let list = try await model.api.addTag(url: EhURL.myTags(requestSite), param: param)
+            guard gen == generation, requestSite == model.site,
+                  model.isCurrentSession(session, memberID: memberID) else { return nil }
+            if let list { tags = list.userTags }
             Haptics.success()
             model.toast.show("已添加", systemImage: "checkmark.circle")
             return nil
         } catch {
+            if error is CancellationError || (error as? EhError) == .cancelled { return nil }
+            guard model.isCurrentSession(session, memberID: memberID) else { return nil }
             Haptics.error()
             return error.localizedDescription
         }
     }
 
     private func delete(_ tag: UserTag) async {
+        guard model.isSignedIn else { return }
+        let gen = generation
+        let session = model.accountSession
+        let memberID = model.cookieStore.identityCookies().memberId
+        let requestSite = model.site
         let backup = tags
         tags.removeAll { $0.userTagId == tag.userTagId }
         do {
-            if let list = try await model.api.deleteWatchedTag(url: url, tag: tag) {
-                tags = list.userTags
-            }
+            let list = try await model.api.deleteWatchedTag(url: EhURL.myTags(requestSite), tag: tag)
+            guard gen == generation, requestSite == model.site,
+                  model.isCurrentSession(session, memberID: memberID) else { return }
+            if let list { tags = list.userTags }
         } catch {
+            guard gen == generation, requestSite == model.site,
+                  model.isCurrentSession(session, memberID: memberID) else { return }
             tags = backup
-            model.toast.error(error)
+            if !(error is CancellationError), (error as? EhError) != .cancelled {
+                model.toast.error(error)
+            }
         }
     }
 }

@@ -3,7 +3,14 @@ import EhCore
 
 /// 外部打开链接：ehviewer://、站点链接、从“文件”App 打开的 zip
 extension AppModel {
+    static func isValidGalleryToken(_ token: String) -> Bool {
+        token.count == 10 && token.unicodeScalars.allSatisfy { scalar in
+            (scalar >= "0" && scalar <= "9") || (scalar >= "a" && scalar <= "f") || (scalar >= "A" && scalar <= "F")
+        }
+    }
+
     func handleOpenURL(_ url: URL) {
+        lock.enforceGracePeriodIfNeeded()
         if lock.isLocked {
             pendingOpenURL = url
             return
@@ -19,9 +26,9 @@ extension AppModel {
                 target = q
             } else if url.host?.lowercased() == "g" {
                 let parts = url.pathComponents.filter { $0 != "/" }
-                if parts.count >= 2, let gid = Int64(parts[0]) {
+                if parts.count >= 2, let gid = Int64(parts[0]), gid > 0, Self.isValidGalleryToken(parts[1]) {
                     readerRequest = nil
-                    router.pendingRoute = .galleryToken(gid: gid, token: parts[1])
+                    router.pendingRoute = .galleryToken(gid: gid, token: parts[1].lowercased())
                 } else {
                     toast.showError("无法识别的链接")
                 }
@@ -46,6 +53,11 @@ extension AppModel {
                 defer { resolvingPageURL = false }
                 do {
                     let token = try await api.getGalleryToken(gid: gid, gtoken: pToken, page: page)
+                    lock.enforceGracePeriodIfNeeded()
+                    if lock.isLocked {
+                        pendingOpenURL = url
+                        return
+                    }
                     readerRequest = nil
                     router.pendingRoute = .galleryToken(gid: gid, token: token)
                 } catch {
@@ -67,6 +79,11 @@ extension AppModel {
         let title = url.deletingPathExtension().lastPathComponent
         let baseDir = (directories.tempDir ?? FileManager.default.temporaryDirectory)
             .appendingPathComponent("external-open", isDirectory: true)
+        if url.standardizedFileURL.path.hasPrefix(baseDir.standardizedFileURL.path + "/"),
+           FileManager.default.fileExists(atPath: url.path) {
+            openReader(ReaderRequest(source: .archive(url, title: title)))
+            return
+        }
         toast.show("正在准备文件…", systemImage: "doc.zipper")
         Task {
             do {
@@ -85,10 +102,20 @@ extension AppModel {
                     }
                     let subDir = baseDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
                     try fm.createDirectory(at: subDir, withIntermediateDirectories: true)
-                    let dst = subDir.appendingPathComponent(UUID().uuidString + "." + ext)
+                    let safeTitle = title
+                        .replacingOccurrences(of: "/", with: "_")
+                        .replacingOccurrences(of: "\0", with: "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let stem = safeTitle.isEmpty || safeTitle == "." || safeTitle == ".." ? UUID().uuidString : safeTitle
+                    let dst = subDir.appendingPathComponent(stem + "." + ext)
                     try fm.copyItem(at: url, to: dst)
                     return dst
                 }.value
+                lock.enforceGracePeriodIfNeeded()
+                if lock.isLocked {
+                    pendingOpenURL = dest
+                    return
+                }
                 openReader(ReaderRequest(source: .archive(dest, title: title)))
             } catch {
                 toast.error(error)

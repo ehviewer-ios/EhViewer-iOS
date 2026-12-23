@@ -31,12 +31,11 @@ struct MeTab: View {
             showSignIn = false
         }
         .sheet(isPresented: $showSignIn) { SignInSheet() }
-        .task(id: "\(model.isSignedIn)-\(model.setting(\.showEhLimits))") {
+        .task(id: "\(model.accountSession)-\(model.isSignedIn)-\(model.setting(\.showEhLimits))") {
+            limits.resetForAccountChange(session: model.accountSession)
             if model.isSignedIn {
-                if model.displayName == nil { await model.fetchProfile() }
+                if model.displayName == nil { _ = await model.fetchProfile() }
                 if model.setting(\.showEhLimits) { await limits.load(model: model) }
-            } else {
-                limits = LimitsState()
             }
         }
     }
@@ -171,27 +170,57 @@ final class LimitsState {
     var error: String?
     var loading = false
     var resetting = false
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var loadedSession: UUID?
+
+    func resetForAccountChange(session: UUID) {
+        guard loadedSession != session else { return }
+        loadedSession = session
+        generation += 1
+        detail = nil
+        error = nil
+        loading = false
+        resetting = false
+    }
 
     func load(model: AppModel) async {
-        guard !loading else { return }
+        guard model.isSignedIn, !loading else { return }
+        generation += 1
+        let gen = generation
+        let session = model.accountSession
+        let memberID = model.cookieStore.identityCookies().memberId
+        loadedSession = session
         loading = true
-        defer { loading = false }
+        defer { if gen == generation { loading = false } }
         do {
-            detail = try await model.api.getHomeDetail()
+            let result = try await model.api.getHomeDetail()
+            guard gen == generation, model.isCurrentSession(session, memberID: memberID) else { return }
+            detail = result
             error = nil
         } catch {
+            guard gen == generation, model.isCurrentSession(session, memberID: memberID) else { return }
+            if error is CancellationError || (error as? EhError) == .cancelled { return }
             self.error = error.localizedDescription
         }
     }
 
     func reset(model: AppModel) async {
+        guard model.isSignedIn, !resetting else { return }
+        let gen = generation
+        let session = model.accountSession
+        let memberID = model.cookieStore.identityCookies().memberId
         resetting = true
-        defer { resetting = false }
+        defer { if gen == generation { resetting = false } }
         do {
-            detail = try await model.api.resetLimit()
+            let result = try await model.api.resetLimit()
+            guard gen == generation, model.isCurrentSession(session, memberID: memberID) else { return }
+            detail = result
+            error = nil
             DownloadNotifier.shared.quotaDidReset()
             model.toast.show("额度已重置", systemImage: "checkmark.circle")
         } catch {
+            guard gen == generation, model.isCurrentSession(session, memberID: memberID) else { return }
+            if error is CancellationError || (error as? EhError) == .cancelled { return }
             model.toast.error(error)
         }
     }

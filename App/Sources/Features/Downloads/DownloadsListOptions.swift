@@ -78,7 +78,7 @@ enum DownloadStateFilter: String, CaseIterable, Hashable, Sendable {
         case .waiting: return info.state == DownloadInfo.stateWait
         case .downloading: return info.state == DownloadInfo.stateDownload
         case .failed: return info.state == DownloadInfo.stateFailed
-        case .localImport: return info.archiveUri != nil
+        case .localImport: return DownloadManager.isLocalOnly(info)
         }
     }
 }
@@ -154,7 +154,7 @@ enum DownloadDisplay {
     }
 
     /// 是否是本地导入（压缩包 / 相册）
-    static func isLocal(_ info: DownloadInfo) -> Bool { info.archiveUri != nil }
+    static func isLocal(_ info: DownloadInfo) -> Bool { DownloadManager.isLocalOnly(info) }
 
     /// 用于 GalleryRow / GalleryGridCell 显示的 GalleryInfo：本地相册封面直接指向下载目录中的 `.thumb`；
     /// 普通下载由 `EhDataLoader` 按 `galleryID` 读写穿透目录 `.thumb`，页数取总页数

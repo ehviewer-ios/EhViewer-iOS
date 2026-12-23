@@ -63,6 +63,9 @@ public actor ArchiverDownloader {
     private let stateFile: URL
     private var completion: Completion?
     private var active: [Int64: ActiveTask] = [:]
+    private var importingGids: Set<Int64> = []
+    private var suspendedGids: Set<Int64> = []
+    private let runningFlag = LockedBox<Bool>(false)
     private var nextTaskId: Int64
     private let broadcaster = EventBroadcaster<ArchiverEvent>()
 
@@ -90,7 +93,16 @@ public actor ArchiverDownloader {
 
     public var activeGids: [Int64] { Array(active.keys) }
     /// 手动暂停的归档仍显示在列表中，但不占用后台运行时间。
-    public var hasRunningTasks: Bool { active.values.contains { !$0.record.paused } }
+    public var hasRunningTasks: Bool { active.values.contains { !$0.record.paused && !suspendedGids.contains($0.record.galleryInfo.gid) } || !importingGids.isEmpty }
+    /// 无 actor 跳转的运行态快照，供 `didEnterBackground()` 同步判断是否需要立即申请后台时间。
+    public nonisolated var hasRunningTasksSnapshot: Bool { runningFlag.get }
+    /// 是否正处于解压导入阶段
+    public func isImporting(gid: Int64) -> Bool { importingGids.contains(gid) }
+
+    private func refreshRunningFlag() {
+        let running = hasRunningTasks
+        runningFlag.withLock { $0 = running }
+    }
 
     // MARK: - 持久化（对应 Settings.putArchiverDownload*）
 
@@ -127,7 +139,9 @@ public actor ArchiverDownloader {
         }
         let record = TaskRecord(taskId: nextTaskId, galleryInfo: info, url: url, fileName: name, paused: false, total: 0)
         let t = ActiveTask(record: record)
+        suspendedGids.remove(info.gid)
         active[info.gid] = t
+        refreshRunningFlag()
         saveRecords()
         run(t, resume: false)
         return record.taskId
@@ -135,9 +149,11 @@ public actor ArchiverDownloader {
 
     /// 对应 `pause`
     public func pause(gid: Int64) {
-        guard let t = active[gid], !t.record.paused else { return }
+        guard !importingGids.contains(gid), let t = active[gid], !t.record.paused else { return }
+        suspendedGids.remove(gid)
         t.record.paused = true
         t.speed = 0
+        refreshRunningFlag()
         saveRecords()
         t.task?.cancel()
         publish(t, force: true)
@@ -145,20 +161,52 @@ public actor ArchiverDownloader {
 
     /// 对应 `resume`
     public func resume(gid: Int64) {
-        guard let t = active[gid], t.record.paused else { return }
+        guard !importingGids.contains(gid), let t = active[gid], t.record.paused else { return }
+        suspendedGids.remove(gid)
         t.record.paused = false
+        refreshRunningFlag()
         saveRecords()
         run(t, resume: true)
     }
 
-    /// 对应 `cancel`：停止并删除 zip
+    /// 对应 `cancel`：停止并删除 zip（正在解压导入时禁止中途删除 zip）
     public func cancel(gid: Int64) {
-        guard let t = active.removeValue(forKey: gid) else { return }
+        guard !importingGids.contains(gid), let t = active.removeValue(forKey: gid) else { return }
+        suspendedGids.remove(gid)
+        refreshRunningFlag()
         t.task?.cancel()
         t.task = nil
         try? FileManager.default.removeItem(at: zipURL(fileName: t.record.fileName))
         saveRecords()
         broadcaster.yield(.cancelled(gid: gid, taskId: t.record.taskId))
+    }
+
+    /// 系统后台时间耗尽时挂起活动中的归档下载，保留已下载片段并在回到前台/后台续传时自动恢复。
+    public func backgroundTimeWillExpire() async {
+        var tasksToAwait: [Task<Void, Never>] = []
+        for (gid, t) in active where !t.record.paused && !importingGids.contains(gid) {
+            suspendedGids.insert(gid)
+            t.speed = 0
+            if let task = t.task {
+                task.cancel()
+                tasksToAwait.append(task)
+            }
+            publish(t, force: true)
+        }
+        refreshRunningFlag()
+        for task in tasksToAwait { await task.value }
+    }
+
+    /// 回到前台或系统唤醒后台续传时恢复此前因后台时间耗尽被挂起的归档任务。
+    public func enterForeground() {
+        guard !suspendedGids.isEmpty else { return }
+        let pending = suspendedGids
+        suspendedGids.removeAll()
+        for gid in pending {
+            guard let t = active[gid], !t.record.paused, !importingGids.contains(gid) else { continue }
+            run(t, resume: true)
+        }
+        refreshRunningFlag()
     }
 
     /// 对应 `resumePending`：App 启动后恢复未完成任务（暂停的保持暂停）
@@ -188,6 +236,7 @@ public actor ArchiverDownloader {
                 }
             }
         }
+        refreshRunningFlag()
         saveRecords()
         for r in toFail {
             broadcaster.yield(.failure(gid: r.galleryInfo.gid, taskId: r.taskId, error: SpiderMessages.unknown))
@@ -224,15 +273,18 @@ public actor ArchiverDownloader {
         broadcaster.yield(.progress(makeProgress(t)))
     }
 
-    private func onBytes(_ gid: Int64, taskId: Int64, downloaded: Int64, expectedTotal: Int64? = nil) {
+    private func onBytes(_ gid: Int64, taskId: Int64, downloaded: Int64, expectedTotal: Int64? = nil, offset: Int64 = 0) {
         guard let t = active[gid], t.record.taskId == taskId else { return }
-        if let expectedTotal, expectedTotal > 0, t.record.total != expectedTotal {
+        // 续传（offset > 0）时服务器可能忽略 Range 返回 HTTP 200（完整 Content-Length），
+        // 不得用 offset + total 覆盖已知的 record.total，否则中断时无法识别 200 并会拼坏 .zip。
+        if let expectedTotal, expectedTotal > 0, (offset == 0 || t.record.total == 0), t.record.total != expectedTotal {
             t.record.total = expectedTotal
             saveRecords()
         }
-        if downloaded > t.downloaded {
-            t.bytesSinceSpeed += downloaded - t.downloaded
-            t.downloaded = downloaded
+        let clamped = t.record.total > 0 ? min(downloaded, t.record.total) : downloaded
+        if clamped > t.downloaded {
+            t.bytesSinceSpeed += clamped - t.downloaded
+            t.downloaded = clamped
         }
         publish(t, force: false)
     }
@@ -258,7 +310,7 @@ public actor ArchiverDownloader {
     }
 
     private func begin(gid: Int64, taskId: Int64, resume: Bool) async {
-        guard let t = active[gid], t.record.taskId == taskId, !t.record.paused, !Task.isCancelled else { return }
+        guard let t = active[gid], t.record.taskId == taskId, !t.record.paused, !suspendedGids.contains(gid), !Task.isCancelled else { return }
         let zip = zipURL(fileName: t.record.fileName)
         let fm = FileManager.default
         if !resume { try? fm.removeItem(at: zip) }
@@ -320,7 +372,7 @@ public actor ArchiverDownloader {
                     } else {
                         expectedTotal = nil
                     }
-                    Task { await self.onBytes(gid, taskId: taskId, downloaded: offset + received, expectedTotal: expectedTotal) }
+                    Task { await self.onBytes(gid, taskId: taskId, downloaded: offset + received, expectedTotal: expectedTotal, offset: offset) }
                 }
             }
         } catch {
@@ -351,7 +403,7 @@ public actor ArchiverDownloader {
             }
             try? fm.removeItem(at: chunk)
             try? fm.removeItem(at: keep)
-            if t.record.paused {
+            if t.record.paused || suspendedGids.contains(gid) {
                 t.downloaded = ImageFiles.fileSize(zip)
                 publish(t, force: true)
                 return
@@ -448,6 +500,9 @@ public actor ArchiverDownloader {
     private func fail(_ t: ActiveTask, _ message: String) {
         let gid = t.record.galleryInfo.gid
         active.removeValue(forKey: gid)
+        suspendedGids.remove(gid)
+        importingGids.remove(gid)
+        refreshRunningFlag()
         try? FileManager.default.removeItem(at: zipURL(fileName: t.record.fileName))
         saveRecords()
         broadcaster.yield(.failure(gid: gid, taskId: t.record.taskId, error: message))
@@ -462,23 +517,39 @@ public actor ArchiverDownloader {
     private func complete(_ record: TaskRecord, zip: URL) async {
         let gid = record.galleryInfo.gid
         guard active[gid]?.record.taskId == record.taskId else { return }
+        importingGids.insert(gid)
+        refreshRunningFlag()
         broadcaster.yield(.success(gid: gid, taskId: record.taskId, zip: zip))
         guard let completion else {
+            importingGids.remove(gid)
             active.removeValue(forKey: gid)
+            refreshRunningFlag()
             saveRecords()
             return
         }
         do {
             try await completion(zip, record.galleryInfo, record.taskId)
+            importingGids.remove(gid)
             // 导入期间同一画廊可能已经重启，旧任务不能清理新任务或它的同名文件。
-            guard active[gid]?.record.taskId == record.taskId else { return }
+            guard active[gid]?.record.taskId == record.taskId else {
+                refreshRunningFlag()
+                return
+            }
             active.removeValue(forKey: gid)
+            suspendedGids.remove(gid)
+            refreshRunningFlag()
             try? FileManager.default.removeItem(at: zip)
             saveRecords()
             broadcaster.yield(.imported(gid: gid, taskId: record.taskId))
         } catch {
-            guard active[gid]?.record.taskId == record.taskId else { return }
+            importingGids.remove(gid)
+            guard active[gid]?.record.taskId == record.taskId else {
+                refreshRunningFlag()
+                return
+            }
             active.removeValue(forKey: gid)
+            suspendedGids.remove(gid)
+            refreshRunningFlag()
             try? FileManager.default.removeItem(at: zip)
             saveRecords()
             broadcaster.yield(.failure(gid: gid, taskId: record.taskId, error: SpiderMessages.readable(error)))

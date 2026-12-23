@@ -10,7 +10,9 @@ extension AppModel {
 
     private nonisolated static func subdirectories(of root: URL) -> [URL] {
         let fm = FileManager.default
-        let items = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+        let items = (try? fm.contentsOfDirectory(at: root,
+                                                 includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                                                 options: [.skipsHiddenFiles])) ?? []
         return items.filter {
             let values = try? $0.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
             return values?.isDirectory == true && values?.isSymbolicLink != true
@@ -23,6 +25,8 @@ extension AppModel {
         guard startupError == nil, !isMigratingDownloads, !downloads.isImporting, let root = downloadRoot else {
             throw SpiderImportError.downloadLocationUnavailable
         }
+        beginStorageOperation()
+        defer { endStorageOperation() }
         let db = database
         let index = try await Task.detached { try DownloadDirectoryIndex(root: root, database: db) }.value
         guard root == downloadRoot, !isMigratingDownloads else { throw SpiderImportError.downloadLocationUnavailable }
@@ -190,6 +194,8 @@ extension AppModel {
         guard startupError == nil, !isMigratingDownloads, !downloads.isImporting, let root = downloadRoot else {
             throw SpiderImportError.downloadLocationUnavailable
         }
+        beginStorageOperation()
+        defer { endStorageOperation() }
         let db = database
         let known = Set(downloads.order)
         return try await Task.detached {
@@ -197,14 +203,26 @@ extension AppModel {
         }.value
     }
 
-    /// 清理空目录和明确缺页的下载。跳过活动任务、重复页及无法核对的图片，保留附属文件。
+    /// 清理空目录和明确缺页的下载。跳过活动任务、本地导入相册、重复页及无法核对的图片，保留附属文件。
     func cleanInvalidDownloads() async -> (count: Int, logs: [String]) {
-        guard startupError == nil, !isMigratingDownloads, !downloads.isImporting, let root = downloadRoot,
+        guard startupError == nil, !isMigratingDownloads, !downloads.isImporting,
+              !TransferViewModel.shared.isActive, !(await archiver.hasRunningTasks),
+              let root = downloadRoot,
               (try? database.allDownloadInfo()) != nil else { return (0, []) }
+        beginStorageOperation()
+        defer { endStorageOperation() }
+        let db = database
+        let infos = downloads.infos
         let activeGids = Set([downloads.currentGid].compactMap { $0 } + downloads.waitList)
         let activeDirnames: Set<String> = Set(activeGids.compactMap { downloads.location.findDownloadDirname(gid: $0) })
         let result: (Int, [String], [Int64]) = await Task.detached {
             let fm = FileManager.default
+            let index = try? DownloadDirectoryIndex(root: root, database: db)
+            func isMappedDirectory(_ dir: URL, for gid: Int64) -> Bool {
+                guard let index else { return true }
+                guard let mapped = try? index.directory(for: gid) else { return true }
+                return mapped.standardizedFileURL == dir.standardizedFileURL
+            }
             var invalid = 0
             var logs: [String] = []
             var resetGids: [Int64] = []
@@ -214,12 +232,15 @@ extension AppModel {
                 if activeDirnames.contains(name) || (dirGid.map { activeGids.contains($0) } ?? false) {
                     continue
                 }
+                if let dirGid, let info = infos[dirGid], DownloadManager.isLocalOnly(info) {
+                    continue
+                }
                 guard let sub = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
                 if sub.isEmpty {
                     logs.append("空目录：\(name)")
                     invalid += 1
                     try? fm.removeItem(at: dir)
-                    if let dirGid { resetGids.append(dirGid) }
+                    if let dirGid, isMappedDirectory(dir, for: dirGid) { resetGids.append(dirGid) }
                     continue
                 }
                 let siURL = dir.appendingPathComponent(SpiderNaming.spiderInfoFilename)
@@ -231,10 +252,13 @@ extension AppModel {
                 guard let si = SpiderInfo.read(contentsOf: siURL, includePTokens: false), si.pages > 0 else {
                     logs.append("无效的 .ehviewer：\(name)")
                     invalid += 1
-                    if let dirGid { resetGids.append(dirGid) }
+                    if let dirGid, isMappedDirectory(dir, for: dirGid) { resetGids.append(dirGid) }
                     continue
                 }
                 if activeGids.contains(si.gid) { continue }
+                if si.token == DownloadManager.localToken || (infos[si.gid].map(DownloadManager.isLocalOnly) ?? false) {
+                    continue
+                }
                 // 只统计规范命名的图片文件（%08d.ext），避免把 ComicInfo.xml 等附属文件计入页数导致误删
                 let images = sub.filter { SpiderNaming.imageIndex(fromFilename: $0.lastPathComponent) != nil }
                 // 只有每个待删文件都对应唯一有效页，才按缺页处理。
@@ -245,19 +269,22 @@ extension AppModel {
                     for f in images {
                         try? fm.removeItem(at: f)
                     }
-                    resetGids.append(si.gid)
+                    if isMappedDirectory(dir, for: si.gid) { resetGids.append(si.gid) }
                 }
             }
             return (invalid, logs, resetGids)
         }.value
+        guard downloadRoot == root, !isMigratingDownloads else { return (result.0, result.1) }
+        var changed = false
         for gid in result.2 {
-            if var info = downloads.downloadInfo(gid) {
-                downloads.stopDownload(gid)
+            guard downloads.currentGid != gid, !downloads.waitList.contains(gid) else { continue }
+            if var info = downloads.downloadInfo(gid), !DownloadManager.isLocalOnly(info) {
                 info.state = DownloadInfo.stateNone
                 try? database.putDownloadInfo(info)
+                changed = true
             }
         }
-        if !result.2.isEmpty { downloads.reloadFromDatabase() }
+        if changed { downloads.reloadFromDatabase() }
         return (result.0, result.1)
     }
 }

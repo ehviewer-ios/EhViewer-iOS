@@ -19,11 +19,19 @@ final class WebProfileFetcher: NSObject, WKNavigationDelegate {
     }
 
     private func run(cookies: [HTTPCookie], timeout: Int) async -> ProfileParser.Result? {
+        guard !Task.isCancelled else { return nil }
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
+        // 先清除旧账号的身份 Cookie（保留 cf_clearance 以复用 Cloudflare 放行）
+        await WebSiteData.clearEhIdentityCookies()
+        guard !Task.isCancelled else { return nil }
+        for c in cookies {
+            guard !Task.isCancelled else { return nil }
+            await config.websiteDataStore.httpCookieStore.setCookie(c)
+        }
+        guard !Task.isCancelled else { return nil }
         let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
         webView = wv
-        for c in cookies { await config.websiteDataStore.httpCookieStore.setCookie(c) }
         wv.load(URLRequest(url: URL(string: EhURL.forums)!))
         defer {
             wv.stopLoading()
@@ -42,12 +50,26 @@ final class WebProfileFetcher: NSObject, WKNavigationDelegate {
     }
 }
 
-/// 网页数据存储中的站点 Cookie 管理（退出登录时清除）
+/// 网页数据存储中的站点 Cookie 管理（退出登录与换号时清除）
 @MainActor
 enum WebSiteData {
+    private static let identityNames: Set<String> = [
+        EhCookieStore.keyMemberId, EhCookieStore.keyPassHash, EhCookieStore.keyIgneous,
+        "ipb_session_id", "ipb_coppa", "sk", EhCookieStore.keyUConfig,
+    ]
+
     static func clearEhCookies() async {
         let store = WKWebsiteDataStore.default().httpCookieStore
         for c in await store.allCookies() where c.domain.contains("e-hentai.org") || c.domain.contains("exhentai.org") {
+            await store.deleteCookie(c)
+        }
+    }
+
+    static func clearEhIdentityCookies() async {
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        for c in await store.allCookies()
+        where (c.domain.contains("e-hentai.org") || c.domain.contains("exhentai.org"))
+            && identityNames.contains(c.name) {
             await store.deleteCookie(c)
         }
     }

@@ -94,9 +94,15 @@ struct FavoritesTab: View {
         }
         .task { vm.start(model) }
         .onChange(of: model.accountSession) { _, _ in
+            exitEditing()
+            pendingSingleDelete = nil
+            confirmDelete = false
             vm.syncAccountState()
         }
         .onChange(of: model.site) { _, _ in
+            exitEditing()
+            pendingSingleDelete = nil
+            confirmDelete = false
             vm.reloadForSiteChange()
         }
         .onChange(of: vm.favCat) { _, _ in
@@ -545,10 +551,9 @@ struct FavoritesTab: View {
         guard !targets.isEmpty else { return }
         DownloadNotifier.shared.requestAuthorizationIfNeeded()
         model.warnCellularIfNeeded()
-        let s = model.settings
-        let label = s.hasDefaultDownloadLabel ? s.defaultDownloadLabel : s.recentDownloadLabel
+        let label = model.resolvedDefaultDownloadLabel()
         for info in targets { model.downloads.startDownload(info, label: label) }
-        if let label { s.recentDownloadLabel = label }
+        if let label { model.settings.recentDownloadLabel = label }
         Haptics.success()
         model.toast.show("已加入下载：\(targets.count) 个画廊", systemImage: "arrow.down.circle")
     }

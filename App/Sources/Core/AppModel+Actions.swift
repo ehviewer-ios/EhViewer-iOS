@@ -74,22 +74,26 @@ extension AppModel {
         openReader(ReaderRequest(source: .gallery(info), startPage: page))
     }
 
+    /// 解析未指定标签时应采用的默认/最近下载标签（自动忽略已删除的标签）
+    func resolvedDefaultDownloadLabel() -> String? {
+        if settings.hasDefaultDownloadLabel {
+            let def = settings.defaultDownloadLabel
+            if let def, downloads.containLabel(def) { return def }
+            return nil
+        }
+        if let recent = settings.recentDownloadLabel, downloads.containLabel(recent) {
+            return recent
+        }
+        return nil
+    }
+
     /// 开始下载画廊。label 为 nil 时：若设置了默认标签则用它，否则沿用最近使用的标签（若仍存在）
     func startDownload(_ info: GalleryInfo, label: String? = nil) {
         guard !isMigratingDownloads else {
             toast.showError("正在迁移下载，请稍后重试")
             return
         }
-        let resolved: String?
-        if let label {
-            resolved = label
-        } else if settings.hasDefaultDownloadLabel {
-            resolved = settings.defaultDownloadLabel
-        } else if let recent = settings.recentDownloadLabel, downloads.containLabel(recent) {
-            resolved = recent
-        } else {
-            resolved = nil
-        }
+        let resolved = label ?? resolvedDefaultDownloadLabel()
         downloads.startDownload(info, label: resolved)
         if let resolved { settings.recentDownloadLabel = resolved }
         Haptics.success()

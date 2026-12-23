@@ -25,7 +25,9 @@ final class AppLockModel {
     /// 进入后台的时间（仅在有宽限时间且当前已解锁时记录）
     @ObservationIgnored private var backgroundDate: Date?
     @ObservationIgnored private var backgroundUptime: TimeInterval?
-    @ObservationIgnored private var foregroundObserver: NSObjectProtocol?
+    /// 锁屏代数：每次锁定递增，防止后台前的在途认证结果覆盖新一轮锁屏
+    @ObservationIgnored private var lockGeneration: UInt64 = 0
+    @ObservationIgnored private var lifecycleObservers: [NotificationObservation] = []
 
     /// “自动锁定”宽限时间（秒）的 UserDefaults key。0 为立即锁定
     static let graceSecondsKey = "app_lock_grace_seconds"
@@ -42,15 +44,29 @@ final class AppLockModel {
     init(isEnabled: Bool) {
         self.isEnabled = isEnabled
         isUnlocked = !isEnabled
-        // 回到前台时（早于场景 didActivate）检查宽限时间并刷新生物识别可用状态
-        foregroundObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.refreshBiometry()
-                self?.checkGracePeriod()
-            }
-        }
+        // 同步监听前后台切换：避免异步 queue: .main 排队晚于冷恢复的 onOpenURL 或多任务快照
+        lifecycleObservers = [
+            NotificationObservation(UIApplication.willEnterForegroundNotification, object: nil, synchronous: true) { [weak self] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.refreshBiometry()
+                        self?.enforceGracePeriodIfNeeded()
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.refreshBiometry()
+                        self?.enforceGracePeriodIfNeeded()
+                    }
+                }
+            },
+            NotificationObservation(UIApplication.didEnterBackgroundNotification, object: nil, synchronous: true) { [weak self] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { self?.lock() }
+                } else {
+                    Task { @MainActor [weak self] in self?.lock() }
+                }
+            },
+        ]
     }
 
     func refreshBiometry() {
@@ -67,6 +83,7 @@ final class AppLockModel {
     /// 进入后台时调用。宽限时间为 0 时立即锁定，否则记录进入后台的时间
     func lock() {
         guard isEnabled else { return }
+        lockGeneration &+= 1
         let grace = graceSeconds
         if grace <= 0 || !isUnlocked {
             isUnlocked = false
@@ -78,8 +95,8 @@ final class AppLockModel {
         }
     }
 
-    /// 回到前台：离开时间超过宽限时间则锁定（墙上时钟被调回时也锁定）
-    private func checkGracePeriod() {
+    /// 回到前台或处理外部入口前同步核对宽限期，超时即刻锁定（墙上时钟被调回时也锁定）
+    func enforceGracePeriodIfNeeded() {
         guard let date = backgroundDate else { return }
         let uptime = backgroundUptime
         backgroundDate = nil
@@ -89,18 +106,27 @@ final class AppLockModel {
         let elapsed = Date().timeIntervalSince(date)
         let elapsedUptime = uptime.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0
         if elapsed < 0 || elapsed >= grace || elapsedUptime >= grace {
+            lockGeneration &+= 1
             isUnlocked = false
         }
     }
 
-    /// 发起认证。成功后解锁
+    /// 发起认证。成功后解锁；若期间再次进入后台并锁定，则丢弃过期的认证结果
     @discardableResult
     func authenticate(reason: String = "解锁 EhViewer") async -> Bool {
+        await authenticate(reason: reason, evaluator: Self.evaluate)
+    }
+
+    @discardableResult
+    func authenticate(reason: String = "解锁 EhViewer",
+                      evaluator: (String) async -> EvaluateResult) async -> Bool {
         guard !isAuthenticating else { return false }
         refreshBiometry()
         isAuthenticating = true
+        let generation = lockGeneration
         defer { isAuthenticating = false }
-        let ok = await Self.evaluate(reason: reason)
+        let ok = await evaluator(reason)
+        guard generation == lockGeneration else { return false }
         switch ok {
         case .success:
             isUnlocked = true

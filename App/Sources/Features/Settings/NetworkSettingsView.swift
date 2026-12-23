@@ -190,6 +190,10 @@ struct CustomHostsView: View {
         .sheet(item: $editing) { h in
             HostEditSheet(original: h, existingHosts: Set(hosts.map(\.host))) { upsert($0, replacing: h) }
         }
+        .onChange(of: model.router.dismissSheetsTick) { _, _ in
+            adding = false
+            editing = nil
+        }
         .onAppear { hosts = CustomHostsStore.load() }
     }
 

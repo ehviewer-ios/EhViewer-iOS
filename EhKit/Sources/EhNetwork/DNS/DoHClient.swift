@@ -38,42 +38,85 @@ public struct DoHClient: Sendable {
         return URLSession(configuration: cfg)
     }()
 
-    static let urlSessionFetch: Fetch = { req in
-        try Task.checkCancellation()
-        let lock = NSLock()
-        var cancelled = false
-        var task: URLSessionDataTask?
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<(Int, Data), Error>) in
-                let t = session.dataTask(with: req) { data, resp, err in
-                    if let err {
-                        if (err as? URLError)?.code == .cancelled {
-                            cont.resume(throwing: CancellationError())
-                        } else {
-                            cont.resume(throwing: err)
-                        }
-                        return
-                    }
-                    cont.resume(returning: ((resp as? HTTPURLResponse)?.statusCode ?? 0, data ?? Data()))
+    private final class URLSessionFetchState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        private var resumed = false
+        private var task: URLSessionDataTask?
+        private var continuation: CheckedContinuation<(Int, Data), Error>?
+
+        func installContinuation(_ cont: CheckedContinuation<(Int, Data), Error>) -> Bool {
+            lock.withLock {
+                if cancelled {
+                    resumed = true
+                    return false
                 }
-                let shouldResume = lock.withLock { () -> Bool in
-                    if cancelled { return false }
-                    task = t
-                    return true
-                }
-                if shouldResume {
-                    t.resume()
-                } else {
-                    t.cancel()
-                    cont.resume(throwing: CancellationError())
-                }
+                continuation = cont
+                return true
             }
-        } onCancel: {
-            let t = lock.withLock { () -> URLSessionDataTask? in
+        }
+
+        func installTask(_ t: URLSessionDataTask) -> Bool {
+            lock.withLock {
+                if cancelled { return false }
+                task = t
+                return true
+            }
+        }
+
+        func finish(_ result: Result<(Int, Data), Error>) {
+            let cont: CheckedContinuation<(Int, Data), Error>? = lock.withLock {
+                guard !resumed else { return nil }
+                resumed = true
+                let c = continuation
+                continuation = nil
+                return c
+            }
+            switch result {
+            case let .success(v): cont?.resume(returning: v)
+            case let .failure(e): cont?.resume(throwing: e)
+            }
+        }
+
+        func cancel() {
+            let t: URLSessionDataTask? = lock.withLock {
                 cancelled = true
                 return task
             }
             t?.cancel()
+            finish(.failure(CancellationError()))
+        }
+    }
+
+    static let urlSessionFetch: Fetch = { req in
+        try Task.checkCancellation()
+        let state = URLSessionFetchState()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<(Int, Data), Error>) in
+                guard state.installContinuation(cont) else {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                let t = session.dataTask(with: req) { data, resp, err in
+                    if let err {
+                        if (err as? URLError)?.code == .cancelled {
+                            state.finish(.failure(CancellationError()))
+                        } else {
+                            state.finish(.failure(err))
+                        }
+                        return
+                    }
+                    state.finish(.success(((resp as? HTTPURLResponse)?.statusCode ?? 0, data ?? Data())))
+                }
+                if state.installTask(t) {
+                    t.resume()
+                } else {
+                    t.cancel()
+                    state.finish(.failure(CancellationError()))
+                }
+            }
+        } onCancel: {
+            state.cancel()
         }
     }
 

@@ -367,12 +367,17 @@ public final class DownloadManager {
 
     // MARK: - 开始
 
+    /// 是否为仅本地来源（压缩包或本地相册），不可发往 E-Hentai 下载队列
+    public nonisolated static func isLocalOnly(_ info: DownloadInfo) -> Bool {
+        info.archiveUri != nil || info.token == Self.localToken
+    }
+
     /// 对应 `startDownload(GalleryInfo, label)`
     public func startDownload(_ galleryInfo: GalleryInfo, label: String?) {
-        if currentGid == galleryInfo.gid { return }
+        if currentGid == galleryInfo.gid || galleryInfo.token == Self.localToken { return }
         let pages = (1...SpiderInfo.maxPages).contains(galleryInfo.pages) ? galleryInfo.pages : 0
         if let info = infos[galleryInfo.gid] {
-            if info.archiveUri != nil { return }
+            if Self.isLocalOnly(info) { return }
             if info.state != DownloadInfo.stateWait {
                 update(info.gid, persist: true) {
                     $0.state = DownloadInfo.stateWait
@@ -400,7 +405,7 @@ public final class DownloadManager {
         var changed = false
         let seq: [Int64] = downloadOrderAsc ? gids : gids.reversed()
         for gid in seq {
-            guard let info = infos[gid], info.archiveUri == nil else { continue }
+            guard let info = infos[gid], !Self.isLocalOnly(info) else { continue }
             if info.state == DownloadInfo.stateNone || info.state == DownloadInfo.stateFailed
                 || info.state == DownloadInfo.stateFinish {
                 changed = true
@@ -415,7 +420,7 @@ public final class DownloadManager {
     public func startAllDownload() {
         var changed = false
         for gid in order {
-            guard let info = infos[gid], info.archiveUri == nil else { continue }
+            guard let info = infos[gid], !Self.isLocalOnly(info) else { continue }
             if info.state == DownloadInfo.stateNone || info.state == DownloadInfo.stateFailed {
                 changed = true
                 update(gid, persist: true) { $0.state = DownloadInfo.stateWait }

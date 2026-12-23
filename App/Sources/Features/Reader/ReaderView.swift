@@ -140,12 +140,19 @@ private struct ReaderPageActions: View {
     let page: Int
 
     var body: some View {
-        let loaded = vm.state(of: page).fileURL != nil
-        if let cell = vm.controller?.currentPageCell, cell.page == page {
-            if cell.canPlayAnimation {
-                Button { cell.playAnimation() } label: { Label("播放动图", systemImage: "play.circle") }
-            } else if cell.isAnimating {
-                Button { cell.pauseAnimation() } label: { Label("暂停动图", systemImage: "pause.circle") }
+        let loaded = page == vm.currentPage ? vm.currentPageLoaded : vm.state(of: page).fileURL != nil
+        if page == vm.currentPage {
+            switch vm.currentPageAnimation {
+            case .playable:
+                Button {
+                    vm.controller?.currentPageCell?.playAnimation()
+                } label: { Label("播放动图", systemImage: "play.circle") }
+            case .playing:
+                Button {
+                    vm.controller?.currentPageCell?.pauseAnimation()
+                } label: { Label("暂停动图", systemImage: "pause.circle") }
+            case .none:
+                EmptyView()
             }
         }
         Button { vm.share(page, sourceRect: vm.moreButtonFrame) } label: { Label("分享", systemImage: "square.and.arrow.up") }

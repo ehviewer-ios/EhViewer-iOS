@@ -449,4 +449,128 @@ private struct LoginPageTransport: HTTPTransport {
         #expect(inputs.isSuperset(of: [UIKeyCommand.inputPageUp, UIKeyCommand.inputPageDown,
                                       UIKeyCommand.inputHome, UIKeyCommand.inputEnd, " "]))
     }
+
+    @Test func cleanupPreservesLocalAlbumHiddenDirsAndMappedGalleries() async throws {
+        defer { cleanup() }
+        let app = try fixture()
+        let dlRoot = try #require(app.activeDownloadDir)
+        let local = try await album(app)
+        let localDir = try #require(app.downloads.downloadDirectory(for: local.gid))
+        // 故意删除本地相册其中一张图片并确认 cleanInvalidDownloads 不清空本地相册
+        try FileManager.default.removeItem(at: localDir.appendingPathComponent("00000005.png"))
+        // 隐藏目录不被扫描或删除
+        let hiddenDir = dlRoot.appendingPathComponent(".keep")
+        try FileManager.default.createDirectory(at: hiddenDir, withIntermediateDirectories: true)
+        // 为画廊 88 建立正常映射目录与孤立空目录
+        let validDir = dlRoot.appendingPathComponent("88-Valid")
+        let orphanEmpty = dlRoot.appendingPathComponent("88-OldEmpty")
+        try FileManager.default.createDirectory(at: validDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: orphanEmpty, withIntermediateDirectories: true)
+        let png = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).pngData { ctx in
+            ctx.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+        }
+        try png.write(to: validDir.appendingPathComponent("00000001.png"))
+        try SpiderInfo(gid: 88, token: "0123456789", pages: 1).write(to: validDir.appendingPathComponent(".ehviewer"))
+        try app.downloads.registerDirectory(DownloadInfo(gid: 88, token: "0123456789", state: DownloadInfo.stateFinish),
+                                            dirname: "88-Valid")
+
+        _ = await app.cleanInvalidDownloads()
+        #expect(FileManager.default.fileExists(atPath: hiddenDir.path))
+        #expect(try DownloadManager.downloadedPages(in: localDir, total: 5) == 4)
+        #expect(app.downloads.downloadState(local.gid) == DownloadInfo.stateFinish)
+        #expect(!FileManager.default.fileExists(atPath: orphanEmpty.path))
+        // 删除孤立空目录不能把已映射画廊 88 重置为未下载
+        #expect(app.downloads.downloadState(88) == DownloadInfo.stateFinish)
+        // 仅含 localToken 的本地相册仍被识别为本地项
+        let legacyLocalAlbum = DownloadInfo(gid: 89, token: DownloadManager.localToken, state: DownloadInfo.stateFinish)
+        #expect(DownloadDisplay.isLocal(legacyLocalAlbum))
+        #expect(DownloadStateFilter.localImport.matches(legacyLocalAlbum))
+    }
+
+    @Test func appLockGenerationPreventsStaleUnlockAndDeepLinkValidatesToken() async throws {
+        defer { cleanup() }
+        let app = try fixture(locked: true)
+        let lock = app.lock
+        let gate = AsyncStream<Void>.makeStream()
+        let authTask = Task {
+            await lock.authenticate(reason: "test") { _ in
+                for await _ in gate.stream { break }
+                return .success
+            }
+        }
+        try await Task.sleep(for: .milliseconds(20))
+        // 认证进行中重新进入后台并锁定：旧认证结果必须被丢弃
+        lock.lock()
+        gate.continuation.yield(())
+        gate.continuation.finish()
+        let unlocked = await authTask.value
+        #expect(!unlocked)
+        #expect(lock.isLocked)
+
+        // 锁屏状态下外部链接被暂存
+        let validURL = try #require(URL(string: "ehviewer://g/42/0123456789"))
+        app.handleOpenURL(validURL)
+        #expect(app.pendingOpenURL == validURL)
+        #expect(app.router.pendingRoute == nil)
+
+        // 解锁后校验 token：非法 token 与非正 gid 拒绝，合法 token 正常路由
+        lock.isEnabled = false
+        app.pendingOpenURL = nil
+        app.handleOpenURL(try #require(URL(string: "ehviewer://g/42/not-a-token")))
+        #expect(app.router.pendingRoute == nil)
+        app.handleOpenURL(try #require(URL(string: "ehviewer://g/0/0123456789")))
+        #expect(app.router.pendingRoute == nil)
+        app.handleOpenURL(validURL)
+        #expect(app.router.pendingRoute == .galleryToken(gid: 42, token: "0123456789"))
+    }
+
+    @Test func directAccountSwitchClearsAccountStateAndMasksSignedOutPatches() throws {
+        defer { cleanup() }
+        let app = try fixture()
+        app.cookieStore.setLoginCookies(memberId: "9", passHash: "a")
+        app.refreshSignInState()
+        app.settings.favCat = (0..<10).map { "A-\($0)" }
+        app.settings.favCount = Array(repeating: 7, count: 10)
+        app.recordFavoriteChange(gid: 42, slot: 1, name: "A-1")
+        app.recordRatingChange(gid: 42, rating: 4.5, rated: true)
+        app.recordFavoriteChange(gid: 43, slot: -1, name: nil)
+
+        // 直接换号 B（未调用 signOut）也必须清掉 A 的收藏夹名/计数与云端补丁
+        app.cookieStore.setLoginCookies(memberId: "10", passHash: "b")
+        app.refreshSignInState()
+        #expect(app.settings.favCat[1] == "Favorites 1")
+        #expect(app.settings.favCount[1] == 0)
+        let resolved42 = app.resolved(GalleryInfo(gid: 42, token: "0123456789", favoriteSlot: 4, favoriteName: "B-4"))
+        #expect(resolved42.favoriteSlot == 4 && !resolved42.rated)
+        #expect(app.resolved(GalleryInfo(gid: 43, token: "1234567890")).favoriteSlot == -1)
+
+        // 退出登录后即使有残余状态也不得露出云端收藏或已评分标记
+        app.signOut()
+        let signedOutResolved = app.resolved(GalleryInfo(gid: 42, token: "0123456789", rated: true, favoriteSlot: 2, favoriteName: "X"))
+        #expect(signedOutResolved.favoriteSlot == -2 && signedOutResolved.favoriteName == nil && !signedOutResolved.rated)
+
+        // 搜索短前缀标签展开为完整命名空间
+        #expect(GalleryListModel.sanitizedText("f:\"sole female$\"", for: .tag) == "female:sole female")
+    }
+
+    @Test func readerDecoderInvalidationDropsStaleDecodedImage() async throws {
+        defer { cleanup() }
+        let imgURL = root.appendingPathComponent("page.png")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let red = UIGraphicsImageRenderer(size: CGSize(width: 16, height: 16)).pngData { ctx in
+            UIColor.red.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+        }
+        try red.write(to: imgURL)
+        let decoder = ReaderImageDecoder()
+        let policy: ReaderImageDecoder.Policy = .page(maxDimension: 256)
+        var called = false
+        let op = decoder.decode(imgURL, policy: policy) { _ in called = true }
+        // 在解码完成前失效该路径
+        decoder.invalidate(imgURL)
+        op.waitUntilFinished()
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(!called)
+        #expect(decoder.cached(imgURL, policy: policy) == nil)
+    }
 }

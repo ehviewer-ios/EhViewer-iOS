@@ -89,7 +89,7 @@ enum SignInFlow {
         }
         Haptics.success()
         model.toast.show("登录成功" + (model.displayName.map { "：\($0)" } ?? ""), systemImage: "person.crop.circle.badge.checkmark")
-        Task { await model.fetchProfile() }
+        model.startProfileFetch()
     }
 
     /// 就地显示错误，同时让 VoiceOver 播报
@@ -342,8 +342,8 @@ private struct CookieSignInForm: View {
         .onDisappear {
             if verifying {
                 verifyTask?.cancel()
-                model.cookieStore.signOut()
                 verifying = false
+                loading = false
             }
         }
     }
@@ -379,29 +379,33 @@ private struct CookieSignInForm: View {
                            igneous: draft.igneous.trimmed.isEmpty ? nil : draft.igneous, in: model.cookieStore)
     }
 
-    /// 写入 Cookie 后读取一次个人资料，成功才算登录；失败或取消时撤销写入并就地显示错误
+    /// 使用独立临时 CookieStore 校验，通过后再写入全局 cookieStore，避免验证失败或中途取消破坏当前登录态
     private func verifyAndStore() {
         focus = nil
         loading = true
         verifying = true
         error = nil
         canSkipVerification = false
-        store()
+        let memberId = draft.memberId
+        let passHash = draft.passHash
+        let igneous = draft.igneous.trimmed.isEmpty ? nil : draft.igneous
+        let tempStore = EhCookieStore(persistence: InMemoryCookiePersistence())
+        CookieSignIn.store(memberId: memberId, passHash: passHash, igneous: igneous, in: tempStore)
+        let tempAPI = EhAPI(client: model.http.makeEphemeralClient(cookieStore: tempStore))
         verifyTask?.cancel()
         verifyTask = Task {
             do {
                 // 论坛被 Cloudflare 拦截，改用主站 home.php 校验登录状态；显示名之后由 fetchProfile 获取
-                guard try await model.api.checkSignedIn() else { throw EhError.notSignedIn }
+                guard try await tempAPI.checkSignedIn() else { throw EhError.notSignedIn }
                 guard !Task.isCancelled else {
-                    model.cookieStore.signOut()
                     verifying = false
                     loading = false
                     return
                 }
+                CookieSignIn.store(memberId: memberId, passHash: passHash, igneous: igneous, in: model.cookieStore)
                 verifying = false
                 onSuccess(nil)
             } catch {
-                model.cookieStore.signOut()
                 verifying = false
                 loading = false
                 if error is CancellationError || (error as? EhError) == .cancelled { return }

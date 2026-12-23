@@ -279,4 +279,35 @@ final class RecordingPersistence: EhCookiePersistence, @unchecked Sendable {
         let n3 = EhCookieStore.newCookie(p, domain: "exhentai.org", forcePersistent: true, forceLongLive: false, forceNotHostOnly: false)
         #expect(n3.expiresAt == 5_000_000_000_000)
     }
+
+    @Test func webViewImportRejectsExpiredOrDeletedAuthCookies() {
+        let store = EhCookieStore()
+        let past: Int64 = 1_000
+        #expect(!store.importWebViewLoginCookies([
+            EhCookie(name: "ipb_member_id", value: "7", domain: "e-hentai.org", expiresAt: past, persistent: true, hostOnly: false),
+            EhCookie(name: "ipb_pass_hash", value: "hash", domain: "e-hentai.org", expiresAt: past, persistent: true, hostOnly: false),
+        ]))
+        #expect(!store.hasSignedIn)
+
+        #expect(!store.importWebViewLoginCookies([
+            EhCookie(name: "ipb_member_id", value: "0", domain: "e-hentai.org", hostOnly: false),
+            EhCookie(name: "ipb_pass_hash", value: "deleted", domain: "e-hentai.org", hostOnly: false),
+        ]))
+        #expect(!store.hasSignedIn)
+    }
+
+    @Test func staleEpochDropsInFlightSetCookie() {
+        let store = EhCookieStore()
+        store.setLoginCookies(memberId: "1", passHash: "a")
+        let oldEpoch = store.epoch
+        store.signOut()
+        #expect(store.epoch != oldEpoch)
+        let applied = store.store(
+            setCookieHeaders: ["ipb_member_id=1; domain=.e-hentai.org; path=/; max-age=1000"],
+            for: e,
+            expectedEpoch: oldEpoch
+        )
+        #expect(!applied)
+        #expect(!store.contains(e, name: "ipb_member_id"))
+    }
 }

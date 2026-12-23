@@ -67,6 +67,14 @@ struct AdvancedSettingsView: View {
             }
             .ignoresSafeArea()
         }
+        .onChange(of: model.router.dismissSheetsTick) { _, _ in
+            showImporter = false
+            downloadReport = nil
+            if let file = exportedFile {
+                if file.cleanupAfterShare { try? FileManager.default.removeItem(at: file.url) }
+                exportedFile = nil
+            }
+        }
         .confirmationDialog("清除缓存？", isPresented: $confirmClearCache, titleVisibility: .visible) {
             Button("清除缓存", role: .destructive) { clearCache() }
         } message: {
@@ -139,14 +147,17 @@ struct AdvancedSettingsView: View {
         AppImagePipeline.clearCaches()
         URLCache.shared.removeAllCachedResponses()
         let imageCache = model.imageCache
-        let dirs = [
-            model.directories.thumbCacheDir,
-            model.directories.tempDir,
-            model.directories.httpCacheDir,
-        ].compactMap { $0 }
+        let thumbCacheDir = model.directories.thumbCacheDir
+        let tempDir = model.directories.tempDir
+        let httpCacheDir = model.directories.httpCacheDir
         let nukeDir = model.directories.caches.appendingPathComponent("com.xjs.ehviewer.thumbs", isDirectory: true)
         cacheSize = nil
         Task {
+            // 有活跃导入、导出、归档解压或下载时跳过 tempDir，避免删掉正在使用的暂存文件
+            let archiveBusy = await model.archiver.hasRunningTasks
+            let tempBusy = model.downloads.hasActiveDownloads || model.downloads.isImporting
+                || model.isStorageBusy || model.isMigratingDownloads || archiveBusy
+            let dirs = [thumbCacheDir, tempBusy ? nil : tempDir, httpCacheDir].compactMap { $0 }
             await Task.detached {
                 imageCache?.clear()
                 let fm = FileManager.default
@@ -159,7 +170,7 @@ struct AdvancedSettingsView: View {
             await refreshCacheSize()
             clearingCache = false
             Haptics.success()
-            model.toast.show("缓存已清除", systemImage: "trash")
+            model.toast.show(tempBusy ? "缓存已清除（已保留正在使用的临时文件）" : "缓存已清除", systemImage: "trash")
         }
     }
 
@@ -240,12 +251,19 @@ struct AdvancedSettingsView: View {
     }
 
     private func importDatabase(_ url: URL) {
+        guard model.startupError == nil, !model.isMigratingDownloads, !model.downloads.isImporting else {
+            Haptics.error()
+            importResult = ImportResult(title: "暂无法导入", message: "当前有存储迁移或导入任务正在进行，请稍后再试。")
+            return
+        }
         importingKind = .database
         let db = model.database
         Task {
+            model.beginStorageOperation()
             let access = url.startAccessingSecurityScopedResource()
             defer {
                 if access { url.stopAccessingSecurityScopedResource() }
+                model.endStorageOperation()
                 importingKind = nil
             }
             do {
@@ -253,6 +271,7 @@ struct AdvancedSettingsView: View {
                 let s = try await Task.detached { try db.importDatabase(from: url) }.value
                 try? model.filter.reload()
                 model.downloads.reloadFromDatabase()
+                model.downloadTags.refresh(model)
                 let added = Set(model.downloads.order).subtracting(previous)
                 let files = await model.downloads.checkDownloadFiles(added, archiveDirectory: model.activeArchiveDir)
                 var checks = files.filter { $0.gid.flatMap { s.downloadIssues[$0] } == nil }
@@ -296,10 +315,13 @@ struct AdvancedSettingsView: View {
                     return try Data(contentsOf: url)
                 }.value
                 let previousLock = model.settings.enableFingerprint
-                let n = try model.settings.importAndroidPreferences(xml: data)
+                let n = try model.settings.importAndroidPreferences(xml: data, keys: EhSettings.portableAndroidKeys)
                 // 不静默更改本机应用锁开关，避免无认证开启锁屏导致困扰
                 model.settings.enableFingerprint = previousLock
                 model.lock.isEnabled = previousLock
+                if !model.isSignedIn, model.settings.gallerySite == .ex {
+                    model.settings.gallerySite = .e
+                }
                 model.settingsDidChange(network: true)
                 Haptics.success()
                 importResult = ImportResult(title: "导入完成", message: "已导入 \(n) 项设置。部分设置需要重启应用后生效。")

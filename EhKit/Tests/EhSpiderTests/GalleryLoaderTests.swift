@@ -37,6 +37,37 @@ import Testing
         #expect(after == previous)
     }
 
+    @Test func successfulRefreshOverwritesDownloadedPage() async throws {
+        let dirs = TestDirs()
+        defer { dirs.cleanup() }
+        let dir = dirs.download.appendingPathComponent("101-Forest")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let page = dir.appendingPathComponent("00000001.jpg")
+        let oldBytes = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x01])
+        try oldBytes.write(to: page)
+        var si = SpiderInfo(gid: 101, token: "tok101", pages: 1)
+        si.pTokenMap = [0: FakeProvider.pToken(0)]
+        try si.write(to: dir.appendingPathComponent(".ehviewer"))
+
+        let provider = FakeProvider(gid: 101, pages: 1)
+        let loader = makeLoader(provider, dirs, settings: LoaderSettings(workerCount: 1, preloadCount: 0, syncDownloadWhileReading: false))
+        let events = loader.events
+        await loader.start()
+        await loader.request(0)
+        _ = await collect(events) { e, _ in if case .pageLoaded(0, _, _) = e { return true }; return false }
+        let refreshEvents = loader.events
+        await loader.request(0, force: true)
+        let refreshed = await collect(refreshEvents) { e, _ in if case .pageLoaded(0, _, _) = e { return true }; return false }
+        await loader.stop()
+        try #require(refreshed != nil)
+        #expect(try Data(contentsOf: page) == FakeProvider.imageData(0))
+        // 重新打开后 fileURL 读到的仍是刷新后的图片而非旧图
+        let reopened = SpiderDen(galleryInfo: galleryInfo(101), location: DownloadLocation(root: dirs.download, database: nil),
+                                 cache: nil, tempDirectory: dirs.temp)
+        let url = try #require(reopened.fileURL(for: 0))
+        #expect(try Data(contentsOf: url) == FakeProvider.imageData(0))
+    }
+
     @Test func loadsPageCountAndImage() async throws {
         let dirs = TestDirs()
         defer { dirs.cleanup() }

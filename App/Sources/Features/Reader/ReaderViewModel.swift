@@ -52,10 +52,18 @@ struct ReaderConfig: Equatable {
 /// 阅读器状态与业务逻辑。对应 Android `GalleryActivity` 中与 UI 无关的部分（provider 生命周期、进度、保存/分享、亮度、常亮、自动翻页）
 @MainActor @Observable
 final class ReaderViewModel {
+    enum AnimationControlState: Equatable {
+        case none, playable, playing
+    }
+
     let request: ReaderRequest
     private(set) var title: String
     private(set) var pageCount = 0
     private(set) var currentPage = 0
+    /// 当前页是否已加载完成（供顶部工具栏菜单响应式启用保存/分享/复制）
+    private(set) var currentPageLoaded = false
+    /// 当前页动图播放状态（供顶部工具栏菜单响应式切换播放/暂停动图）
+    private(set) var currentPageAnimation: AnimationControlState = .none
     var showingSpread = false
     var pageLabel: String { ReaderSpread.pageLabel(currentPage, pages: pageCount, paired: showingSpread) }
     private(set) var isPreparing = true
@@ -94,6 +102,8 @@ final class ReaderViewModel {
     @ObservationIgnored private var terminateObserver: NSObjectProtocol?
     @ObservationIgnored private var brightnessObserver: NSObjectProtocol?
     @ObservationIgnored private var isApplyingBrightness = false
+    @ObservationIgnored private var lastAppliedBrightness: CGFloat?
+    @ObservationIgnored private var lastAppliedBrightnessAt: Date?
     /// 关闭阅读器（由 ReaderView 提供：保存进度并 dismiss）
     @ObservationIgnored var closeAction: (() -> Void)?
     /// 工具栏“更多”按钮在窗口中的位置（iPad 分享弹出框锚点）
@@ -136,8 +146,18 @@ final class ReaderViewModel {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, !self.isApplyingBrightness else { return }
+                // UIScreen.brightnessDidChangeNotification 异步投递，忽略由我们自身设置亮度触发的通知
+                if let applied = self.lastAppliedBrightness,
+                   let at = self.lastAppliedBrightnessAt,
+                   Date().timeIntervalSince(at) < 1.0,
+                   let screen = self.screen,
+                   abs(screen.brightness - applied) < 0.02 {
+                    return
+                }
                 // 用户通过控制中心等手动调整了系统亮度，不再用旧值覆盖
                 self.originalBrightness = nil
+                self.lastAppliedBrightness = nil
+                self.lastAppliedBrightnessAt = nil
             }
         }
         if let config { applySystem(config) }
@@ -294,6 +314,7 @@ final class ReaderViewModel {
         } else {
             currentPage = min(currentPage, max(n - 1, 0))
         }
+        syncCurrentPageState()
         controller?.reloadPages()
         if n > 0 { requestAround(currentPage) }
     }
@@ -302,7 +323,23 @@ final class ReaderViewModel {
         guard index >= 0, index < states.count else { return }
         guard states[index] != state else { return }
         states[index] = state
+        if index == currentPage { syncCurrentPageState() }
         controller?.pageStateChanged(index)
+    }
+
+    func syncCurrentPageState() {
+        currentPageLoaded = state(of: currentPage).fileURL != nil
+        if let cell = controller?.currentPageCell, cell.page == currentPage {
+            if cell.canPlayAnimation {
+                currentPageAnimation = .playable
+            } else if cell.isAnimating {
+                currentPageAnimation = .playing
+            } else {
+                currentPageAnimation = .none
+            }
+        } else {
+            currentPageAnimation = .none
+        }
     }
 
     // MARK: - 请求
@@ -321,6 +358,7 @@ final class ReaderViewModel {
             let oldURL = states[page].fileURL
             controller?.invalidatePageCache(page, url: oldURL)
             states[page] = .none
+            if page == currentPage { syncCurrentPageState() }
             controller?.pageStateChanged(page)
         }
         Task {
@@ -362,6 +400,7 @@ final class ReaderViewModel {
     func currentPageChanged(_ page: Int) {
         guard page != currentPage, page >= 0, page < pageCount else { return }
         currentPage = page
+        syncCurrentPageState()
         requestAround(page)
         scheduleProgressSave()
     }
@@ -480,8 +519,11 @@ final class ReaderViewModel {
     }
 
     private func setScreenBrightness(_ screen: UIScreen, _ value: CGFloat) {
+        let clamped = min(max(value, 0), 1)
+        lastAppliedBrightness = clamped
+        lastAppliedBrightnessAt = Date()
         isApplyingBrightness = true
-        screen.brightness = value
+        screen.brightness = clamped
         isApplyingBrightness = false
     }
 
@@ -607,29 +649,46 @@ final class ReaderViewModel {
         request(page, force: true)
     }
 
-    /// 保存到相册（仅请求「添加照片」权限，流式写入避免主线程阻塞与内存翻倍）
+    /// 保存到相册（仅请求「添加照片」权限，先拷贝至独立临时文件，避免中途关闭阅读器导致归档/安全域文件被回收）
     func saveToPhotos(_ page: Int) {
         guard let url = loadedURL(page) else { return }
+        let toast = model?.toast
         Task {
+            let name = await filename(for: page, url: url)
+            let tempFile: URL
+            do {
+                tempFile = try await Task.detached(priority: .userInitiated) {
+                    let fm = FileManager.default
+                    let dir = fm.temporaryDirectory.appendingPathComponent("reader-save", isDirectory: true)
+                    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                    let ext = (name as NSString).pathExtension
+                    let dst = dir.appendingPathComponent(UUID().uuidString + (ext.isEmpty ? "" : "." + ext))
+                    try fm.copyItem(at: url, to: dst)
+                    return dst
+                }.value
+            } catch {
+                toast?.showError("保存失败：\(error.localizedDescription)")
+                return
+            }
+            defer { try? FileManager.default.removeItem(at: tempFile) }
             let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
             guard status == .authorized || status == .limited else {
                 Haptics.error()
-                showPhotoPermissionAlert = true
+                if !closed { showPhotoPermissionAlert = true }
                 return
             }
-            let name = await filename(for: page, url: url)
             do {
                 try await PHPhotoLibrary.shared().performChanges {
                     let req = PHAssetCreationRequest.forAsset()
                     let options = PHAssetResourceCreationOptions()
                     options.originalFilename = name
                     options.shouldMoveFile = false
-                    req.addResource(with: .photo, fileURL: url, options: options)
+                    req.addResource(with: .photo, fileURL: tempFile, options: options)
                 }
                 Haptics.success()
-                model?.toast.show("已保存到相册", systemImage: "checkmark.circle")
+                toast?.show("已保存到相册", systemImage: "checkmark.circle")
             } catch {
-                model?.toast.showError("保存失败：\(error.localizedDescription)")
+                toast?.showError("保存失败：\(error.localizedDescription)")
             }
         }
     }

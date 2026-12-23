@@ -73,6 +73,11 @@ public final class EhHTTPClient: @unchecked Sendable {
 
     private var transport: HTTPTransport { lock.lock(); defer { lock.unlock() }; return _transport }
 
+    /// 创建复用当前配置与传输层、但使用独立 CookieStore 的临时客户端（如 Cookie 登录校验）
+    public func makeEphemeralClient(cookieStore: EhCookieStore) -> EhHTTPClient {
+        EhHTTPClient(config: config, cookieStore: cookieStore, resolver: resolver, transport: transport)
+    }
+
     // MARK: - 请求构造
 
     /// 对应 `EhRequestBuilder(url, referer, origin)`：加统一 header
@@ -165,12 +170,14 @@ public final class EhHTTPClient: @unchecked Sendable {
             } else if let explicit = req.headers["Cookie"] {
                 hopReq.headers.set("Cookie", explicit)
             }
+            let cookieEpoch = cookieStore.epoch
             var resp = try await op(tr, hopReq)
             resp.url = hopReq.url
             let setCookies = resp.setCookieHeaders
-            if !setCookies.isEmpty {
-                cookieStore.store(setCookieHeaders: setCookies, for: hopReq.url)
-                onSetCookies?(hopReq.url, setCookies)
+            if !setCookies.isEmpty, !Task.isCancelled {
+                if cookieStore.store(setCookieHeaders: setCookies, for: hopReq.url, expectedEpoch: cookieEpoch) {
+                    onSetCookies?(hopReq.url, setCookies)
+                }
             }
             guard original.followRedirects, let next = Self.redirectRequest(from: req, response: resp) else {
                 return resp

@@ -76,11 +76,10 @@ public actor ArchiveSource: ReaderPageSource {
     public static func imageEntryPaths(of archive: Archive) -> [Entry] {
         archive.filter { entry in
             guard entry.type == .file else { return false }
-            let path = entry.path
-            if path.hasPrefix("__MACOSX/") { return false }
-            let base = path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? path
-            if base.hasPrefix("._") { return false }
-            return ImageFiles.isSupportedImageName(path)
+            let components = entry.path.split(whereSeparator: { $0 == "/" || $0 == "\\" })
+            if components.contains("..") || components.contains("__MACOSX") { return false }
+            guard let base = components.last, !base.isEmpty, !base.hasPrefix("._") else { return false }
+            return ImageFiles.isSupportedImageName(String(base))
         }.sorted { NaturalComparator.compare($0.path, $1.path) < 0 }
     }
 

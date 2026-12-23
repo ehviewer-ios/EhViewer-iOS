@@ -30,6 +30,9 @@ final class GalleryDetailModel {
     private(set) var isSearchingCover = false
     /// 已同步到的全局评论更新版本号（防止下拉刷新详情后被旧评论覆盖）
     @ObservationIgnored private var appliedCommentRevision = 0
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var loadedSession: UUID?
+    @ObservationIgnored private var loadedSite: EhSite?
 
     private var historyWritten = false
     private var didSetup = false
@@ -70,6 +73,11 @@ final class GalleryDetailModel {
     /// 首次出现时调用：写历史、读取本地状态、加载详情
     func setup(_ app: AppModel) async {
         refreshLocalState(app)
+        loadedSession = app.accountSession
+        loadedSite = app.site
+        if !app.isSignedIn {
+            clearCloudState()
+        }
         if !didSetup {
             didSetup = true
             if let info = listInfo { writeHistory(info, app) }
@@ -79,16 +87,60 @@ final class GalleryDetailModel {
         }
     }
 
+    /// 账号切换、退出登录或切换站点时同步状态并按需重载
+    func syncAccountAndSite(_ app: AppModel) {
+        guard loadedSession != app.accountSession || loadedSite != app.site else { return }
+        loadedSession = app.accountSession
+        loadedSite = app.site
+        generation += 1
+        isLoading = false
+        clearCloudState()
+        Task { await load(app) }
+    }
+
+    private func clearCloudState() {
+        cloudFavorited = false
+        cloudSlot = nil
+        cloudFavName = nil
+        detail?.isFavorited = false
+        detail?.info.favoriteName = nil
+        detail?.info.favoriteSlot = isLocalFavorite ? -1 : -2
+        detail?.info.rated = false
+        detail?.apiUid = -1
+        detail?.apiKey = nil
+        listInfo?.favoriteSlot = isLocalFavorite ? -1 : -2
+        listInfo?.favoriteName = nil
+        listInfo?.rated = false
+    }
+
     func load(_ app: AppModel) async {
         guard !isLoading else { return }
+        generation += 1
+        let gen = generation
+        let session = app.accountSession
+        let site = app.site
+        loadedSession = session
+        loadedSite = site
         isLoading = true
-        defer { isLoading = false }
-        var url = galleryURL(site: app.site)
+        defer { if gen == generation { isLoading = false } }
+        var url = galleryURL(site: site)
         if allowOffensive { url += (url.contains("?") ? "&" : "?") + "nw=session" }
         do {
             var d = try await app.api.getGalleryDetail(url: url)
-            merge(&d)
-            applyFavorite(from: d, favCat: app.settings.favCat)
+            guard gen == generation, session == app.accountSession, site == app.site else { return }
+            merge(&d, app: app)
+            if app.isSignedIn {
+                applyFavorite(from: d, favCat: app.settings.favCat)
+            } else {
+                cloudFavorited = false
+                cloudSlot = nil
+                cloudFavName = nil
+                d.isFavorited = false
+                d.info.favoriteName = nil
+                d.info.rated = false
+                d.apiUid = -1
+                d.apiKey = nil
+            }
             isLocalFavorite = (try? app.database.containLocalFavorites(gid: gid)) ?? false
             d.info.favoriteSlot = cloudFavorited ? (cloudSlot ?? -2) : (isLocalFavorite ? -1 : -2)
             detail = d
@@ -99,6 +151,7 @@ final class GalleryDetailModel {
             app.downloadTags.record(gid: d.gid, groups: d.tags, isDownloaded: app.downloads.containDownloadInfo(d.gid))
             refreshLocalState(app)
         } catch {
+            guard gen == generation, session == app.accountSession, site == app.site else { return }
             if Self.isCancellation(error) { return }
             if detail == nil {
                 self.error = error
@@ -114,8 +167,8 @@ final class GalleryDetailModel {
         await load(app)
     }
 
-    /// 详情缺少而列表有的字段补回；生成 simpleTags/simpleLanguage 便于写历史
-    private func merge(_ d: inout GalleryDetail) {
+    /// 详情缺少而列表有的字段补回；生成 simpleTags/simpleLanguage 便于写历史；合并运行时评分补丁
+    private func merge(_ d: inout GalleryDetail, app: AppModel) {
         if (d.info.thumb ?? "").isEmpty { d.info.thumb = listInfo?.thumb }
         if d.info.thumbWidth == 0, let l = listInfo {
             d.info.thumbWidth = l.thumbWidth
@@ -126,7 +179,13 @@ final class GalleryDetailModel {
         }
         if d.info.simpleLanguage == nil { d.info.generateSimpleLanguage() }
         if d.info.simpleLanguage == nil { d.info.simpleLanguage = listInfo?.simpleLanguage }
-        if !d.info.rated, let l = listInfo { d.info.rated = l.rated }
+        if app.isSignedIn {
+            if !d.info.rated, let l = listInfo { d.info.rated = l.rated }
+            if let patch = app.galleryPatches[gid] {
+                if let rating = patch.rating { d.info.rating = rating }
+                if let rated = patch.rated { d.info.rated = rated }
+            }
+        }
         d.info.disowned = d.info.disowned || (listInfo?.disowned ?? false)
     }
 
@@ -181,6 +240,9 @@ final class GalleryDetailModel {
         guard let gi = info, !isModifyingFavorite else { return CancellationError() }
         isModifyingFavorite = true
         defer { isModifyingFavorite = false }
+        let session = app.accountSession
+        let memberID = app.cookieStore.identityCookies().memberId
+        let gen = generation
         if slot == -1 {
             do {
                 guard app.startupError == nil else {
@@ -194,6 +256,9 @@ final class GalleryDetailModel {
                         try await app.api.addFavorites(gid: gid, token: token, dstCat: -1)
                     } catch {
                         throw EhError.other("已保存到本地收藏。云端状态待确认，请刷新云端收藏。")
+                    }
+                    guard app.isCurrentSession(session, memberID: memberID), gen == generation else {
+                        return CancellationError()
                     }
                     cloudFavorited = false
                     cloudSlot = nil
@@ -212,10 +277,13 @@ final class GalleryDetailModel {
                 return error
             }
         }
-        guard (0...9).contains(slot) else { return CancellationError() }
+        guard (0...9).contains(slot), app.isSignedIn else { return CancellationError() }
         do {
             let trimmed = note.map { String($0.prefix(250)) }
             try await app.api.addFavorites(gid: gid, token: token, dstCat: slot, note: trimmed)
+            guard app.isCurrentSession(session, memberID: memberID), gen == generation else {
+                return CancellationError()
+            }
             if isLocalFavorite {
                 try? app.database.removeLocalFavorites(gid: gid)
                 isLocalFavorite = false
@@ -245,9 +313,15 @@ final class GalleryDetailModel {
         guard !isModifyingFavorite else { return CancellationError() }
         isModifyingFavorite = true
         defer { isModifyingFavorite = false }
+        let session = app.accountSession
+        let memberID = app.cookieStore.identityCookies().memberId
+        let gen = generation
         if cloudFavorited {
             do {
                 try await app.api.addFavorites(gid: gid, token: token, dstCat: -1)
+                guard app.isCurrentSession(session, memberID: memberID), gen == generation else {
+                    return CancellationError()
+                }
                 cloudFavorited = false
                 cloudSlot = nil
                 cloudFavName = nil
@@ -287,8 +361,12 @@ final class GalleryDetailModel {
 
     /// 评分。成功只给触感（评分区即结果）；失败抛出，由评分 sheet 就地呈现
     func rate(_ rating: Float, _ app: AppModel) async throws {
-        guard let d = detail, canUseAPI else { throw DetailActionError.signInRequired }
+        guard app.isSignedIn, let d = detail, canUseAPI else { throw DetailActionError.signInRequired }
+        let session = app.accountSession
+        let memberID = app.cookieStore.identityCookies().memberId
+        let gen = generation
         let r = try await app.api.rateGallery(apiUid: d.apiUid, apiKey: d.apiKey ?? "", gid: gid, token: token, rating: rating)
+        guard app.isCurrentSession(session, memberID: memberID), gen == generation else { throw CancellationError() }
         detail?.info.rating = r.rating
         detail?.ratingCount = r.ratingCount
         detail?.info.rated = true

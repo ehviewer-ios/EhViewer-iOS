@@ -78,8 +78,16 @@ public final class EhCookieStore: @unchecked Sendable {
     private let lock = NSLock()
     /// domain → (name, domain, path) → cookie
     private var map: [String: [Key: EhCookie]] = [:]
+    /// 单调递增会话纪元：退出登录或换号写入时递增，防止旧在途请求的 Set-Cookie 回写污染新会话
+    private var _epoch: UInt64 = 0
     private let persistence: EhCookiePersistence
     private let now: @Sendable () -> Date
+
+    public var epoch: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _epoch
+    }
 
     public init(persistence: EhCookiePersistence = InMemoryCookiePersistence(), now: @escaping @Sendable () -> Date = { Date() }) {
         self.persistence = persistence
@@ -125,10 +133,21 @@ public final class EhCookieStore: @unchecked Sendable {
 
     /// 对应 OkHttp `CookieJar.saveFromResponse`
     public func store(setCookieHeaders headers: [String], for url: URL) {
+        _ = store(setCookieHeaders: headers, for: url, expectedEpoch: nil)
+    }
+
+    /// 带会话纪元校验的响应写回：若请求在途期间发生登出或换号，则丢弃旧响应的 Set-Cookie
+    @discardableResult
+    public func store(setCookieHeaders headers: [String], for url: URL, expectedEpoch: UInt64?) -> Bool {
         let d = now()
         let cookies = headers.compactMap { EhCookie.parse($0, url: url, now: d) }
-        guard !cookies.isEmpty else { return }
-        add(cookies)
+        guard !cookies.isEmpty else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        if let expectedEpoch, _epoch != expectedEpoch { return false }
+        for c in cookies { addLocked(c) }
+        persistLocked()
+        return true
     }
 
     /// 对应 `getCookies(HttpUrl)`：匹配的 cookie，按 path 长度降序；顺带清理过期项
@@ -185,6 +204,7 @@ public final class EhCookieStore: @unchecked Sendable {
     public func clear() {
         lock.lock()
         defer { lock.unlock() }
+        _epoch &+= 1
         map.removeAll()
         persistence.save([])
     }
@@ -199,10 +219,21 @@ public final class EhCookieStore: @unchecked Sendable {
 
     // MARK: 登录相关（对应 EhCookieStore / EhUtils / 各登录页）
 
-    /// 对应 `hasSignedIn`：e-hentai.org 上同时有 ipb_member_id 与 ipb_pass_hash
+    /// 校验身份 Cookie 值是否有效（过滤空值、0、deleted、none 等登出占位值）
+    private static func isValidAuthCookieValue(_ value: String, name: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let lower = trimmed.lowercased()
+        if lower == "deleted" || lower == "none" { return false }
+        if name == keyMemberId, trimmed == "0" { return false }
+        return true
+    }
+
+    /// 对应 `hasSignedIn`：e-hentai.org 上同时有有效的 ipb_member_id 与 ipb_pass_hash
     public var hasSignedIn: Bool {
         let c = cookies(for: Self.hostE)
-        return c.contains { $0.name == Self.keyMemberId } && c.contains { $0.name == Self.keyPassHash }
+        return c.contains { $0.name == Self.keyMemberId && Self.isValidAuthCookieValue($0.value, name: Self.keyMemberId) }
+            && c.contains { $0.name == Self.keyPassHash && Self.isValidAuthCookieValue($0.value, name: Self.keyPassHash) }
     }
 
     /// 对应 `signOut()`：清空全部 cookie
@@ -213,6 +244,7 @@ public final class EhCookieStore: @unchecked Sendable {
     public func setLoginCookies(memberId: String, passHash: String, igneous: String? = nil) {
         lock.lock()
         defer { lock.unlock() }
+        _epoch &+= 1
         map.removeAll()
         for domain in [Self.domainE, Self.domainEx, Self.domainForums] {
             addLocked(.longLived(name: Self.keyMemberId, value: memberId, domain: domain))
@@ -242,20 +274,31 @@ public final class EhCookieStore: @unchecked Sendable {
         return n
     }
 
-    /// 对应 `WebViewSignInScene.onPageFinished`：把 WebView 中 https://e-hentai.org/ 可见的全部 cookie
+    /// 对应 `WebViewSignInScene.onPageFinished`：把 WebView 中 https://e-hentai.org/ 可见的全部有效 cookie
     /// 以 domain cookie、永久的形式同时复制到 exhentai.org 与 e-hentai.org。
-    /// 返回是否已拿到 ipb_member_id 与 ipb_pass_hash（即登录成功，可关闭登录页）
+    /// 返回是否已拿到有效的 ipb_member_id 与 ipb_pass_hash（即登录成功，可关闭登录页）
     @discardableResult
     public func importWebViewLoginCookies(_ webCookies: [EhCookie]) -> Bool {
-        let visible = webCookies.filter { $0.matches(Self.hostE) }
+        let nowMs = Self.millis(now())
+        let visible = webCookies.filter { $0.matches(Self.hostE) && !$0.isExpired(nowMillis: nowMs) }
         var getId = false, getHash = false
         var toAdd: [EhCookie] = []
         for c in visible {
-            if c.name == Self.keyMemberId { getId = true } else if c.name == Self.keyPassHash { getHash = true }
+            if c.name == Self.keyMemberId {
+                guard Self.isValidAuthCookieValue(c.value, name: c.name) else { continue }
+                getId = true
+            } else if c.name == Self.keyPassHash {
+                guard Self.isValidAuthCookieValue(c.value, name: c.name) else { continue }
+                getHash = true
+            }
             toAdd.append(Self.newCookie(c, domain: Self.domainEx, forcePersistent: true, forceLongLive: true, forceNotHostOnly: true))
             toAdd.append(Self.newCookie(c, domain: Self.domainE, forcePersistent: true, forceLongLive: true, forceNotHostOnly: true))
         }
-        add(toAdd)
+        lock.lock()
+        for c in toAdd { addLocked(c) }
+        if getId && getHash { _epoch &+= 1 }
+        persistLocked()
+        lock.unlock()
         return getId && getHash
     }
 

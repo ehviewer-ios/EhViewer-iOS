@@ -109,8 +109,10 @@ final class DownloadTagIndex {
                     return GalleryTags(gid: gi.gid, namespacedTags: tags)
                 }
                 await Task.detached(priority: .utility) { for row in rows { try? db.saveGalleryTags(row) } }.value
-                self?.apply(rows)
-                if !rows.isEmpty { self?.onTagsSaved?(rows.map(\.gid)) }
+                guard !Task.isCancelled, let self, let model else { break }
+                let activeRows = rows.filter { model.downloads.containDownloadInfo($0.gid) }
+                self.apply(activeRows)
+                if !activeRows.isEmpty { self.onTagsSaved?(activeRows.map(\.gid)) }
                 start = end
                 if start < targets.count { try? await Task.sleep(for: .milliseconds(500)) }
             }

@@ -134,6 +134,7 @@ private struct SubmittedSearchModifier: ViewModifier {
         let id = state.syncID
         let state = state
         let committed = committed
+        let onEdit = onEdit
         let onSync = onSync
         Task { @MainActor in
             guard id == state.syncID else { return }
@@ -144,8 +145,13 @@ private struct SubmittedSearchModifier: ViewModifier {
                 Self.setText("", state)
                 try? await Task.sleep(for: .milliseconds(50))
                 if state.isPresented {
-                    // 若 50ms 延迟内用户重新打开了搜索框，写回已提交搜索词避免输入框被清空
-                    if state.text.isEmpty { Self.setText(committed(), state) }
+                    // 若 50ms 延迟内用户重新打开了搜索框，写回已提交搜索词并同步编辑态，防止取消误清搜索
+                    if state.text.isEmpty {
+                        let restored = committed()
+                        Self.setText(restored, state)
+                        state.editedText = restored
+                        onEdit(restored)
+                    }
                     return
                 }
                 guard id == state.syncID else { return }

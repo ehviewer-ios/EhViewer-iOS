@@ -350,6 +350,7 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
     /// 重新布局条漫，保持视口顶部内容不跳动
     private func relayoutVertical(keepingAnchor: Bool) {
         guard let cv = collectionView, let layout = verticalLayout else { return }
+        pendingTargetY = nil
         let y = cv.contentOffset.y
         let anchor = layout.item(atY: y)
         let oldFrame = layout.frame(forItem: anchor)
@@ -495,6 +496,10 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
         cell.pageActions = accessibilityPageActions(page)
         cell.accessibilityScrollHandler = { [weak self] direction in
             self?.accessibilityScroll(direction) ?? false
+        }
+        cell.onVisualStateChanged = { [weak self] changedPage in
+            guard let self, changedPage == self.viewModel.currentPage else { return }
+            self.viewModel.syncCurrentPageState()
         }
         if !cell.interactions.contains(where: { $0 is UIContextMenuInteraction }) {
             cell.addInteraction(UIContextMenuInteraction(delegate: self))
@@ -645,7 +650,10 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
         let v = dismissPan.velocity(in: view)
         // 只接受明显向下的拖动
         guard v.y > 0, v.y > abs(v.x) * 1.5 else { return false }
-        guard !cv.isDecelerating, let cell = currentPagerCell else { return false }
+        guard !cv.isDecelerating else { return false }
+        let point = dismissPan.location(in: cv)
+        let touchedCell = cv.indexPathForItem(at: point).flatMap { cv.cellForItem(at: $0) as? ReaderPagerCell }
+        guard let cell = touchedCell ?? currentPagerCell else { return false }
         return cell.allowsDismissPan
     }
 
@@ -655,9 +663,13 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
         let height = max(view.bounds.height, 1)
         switch g.state {
         case .began:
-            // 取消正在进行的滚动 / 页内拖动，避免同时移动
+            // 取消正在进行的滚动 / 双页模式全部可见页的页内拖动，避免同时移动
             var pans: [UIGestureRecognizer] = [cv.panGestureRecognizer]
-            if let cell = currentPagerCell { pans.append(cell.zoomPanGesture) }
+            for cell in cv.visibleCells {
+                if let pager = cell as? ReaderPagerCell {
+                    pans.append(pager.zoomPanGesture)
+                }
+            }
             for p in pans where p.isEnabled {
                 p.isEnabled = false
                 suspendedPans.append(p)
@@ -817,6 +829,7 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
 
     private func setVerticalZoom(_ zoom: CGFloat, anchor: CGPoint, locationInView: CGPoint) {
         guard let cv = collectionView, let layout = verticalLayout else { return }
+        pendingTargetY = nil
         layout.zoom = zoom
         layout.invalidateLayout()
         cv.layoutIfNeeded()

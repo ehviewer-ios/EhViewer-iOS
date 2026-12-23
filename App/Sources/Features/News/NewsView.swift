@@ -59,6 +59,9 @@ struct NewsView: View {
         .sheet(item: $safariTarget) { target in
             NewsSafariView(url: target.url).ignoresSafeArea()
         }
+        .onChange(of: model.router.dismissSheetsTick) { _, _ in
+            safariTarget = nil
+        }
         .task {
             if news == nil { await load() }
         }

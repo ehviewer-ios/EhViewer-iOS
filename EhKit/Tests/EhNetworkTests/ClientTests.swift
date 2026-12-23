@@ -226,4 +226,49 @@ func resp(_ status: Int, _ url: URL, headers: HTTPHeaders = ["Content-Type": "te
         h.setIfAbsent("A", "4")
         #expect(h["A"] == "3")
     }
+
+    @Test func inFlightResponseAfterSignOutDoesNotRestoreCookies() async throws {
+        let gate = AsyncStream<Void>.makeStream()
+        struct DelayedTransport: HTTPTransport {
+            let stream: AsyncStream<Void>
+            func send(_ request: EhHTTPRequest) async throws -> EhHTTPResponse {
+                for await _ in stream { break }
+                return resp(200, request.url, headers: [
+                    "Set-Cookie": "ipb_member_id=1; domain=.e-hentai.org; path=/; max-age=1000",
+                ], body: "ok")
+            }
+            func download(_ request: EhHTTPRequest, to fileURL: URL, progress: EhDownloadProgress?) async throws -> EhHTTPResponse {
+                throw EhTransportError.timedOut
+            }
+        }
+        let client = EhHTTPClient(transport: DelayedTransport(stream: gate.stream))
+        client.cookieStore.setLoginCookies(memberId: "1", passHash: "hash")
+        let reqTask = Task { try await client.get("https://e-hentai.org/") }
+        try await Task.sleep(for: .milliseconds(20))
+        client.signOut()
+        gate.continuation.yield(())
+        gate.continuation.finish()
+        _ = try await reqTask.value
+        #expect(!client.cookieStore.hasSignedIn)
+        #expect(!client.cookieStore.contains(URL(string: "https://e-hentai.org/")!, name: "ipb_member_id"))
+    }
+
+    @Test func checkSignedInRequiresHomeboxAndRejectsLoginPrompt() async throws {
+        let mock = MockTransport { r in
+            if r.headers["Cookie"]?.contains("ipb_member_id=42") == true {
+                return resp(200, r.url, body: "<html><body><div class=\"homebox\">Image Limits</div></body></html>")
+            }
+            return resp(200, r.url, body: "<html><body>This page requires you to log on.</body></html>")
+        }
+        let main = EhHTTPClient(transport: mock)
+        main.cookieStore.setLoginCookies(memberId: "42", passHash: "good")
+        let tempStore = EhCookieStore(persistence: InMemoryCookiePersistence())
+        tempStore.setLoginCookies(memberId: "99", passHash: "bad")
+        let ephemeral = EhAPI(client: main.makeEphemeralClient(cookieStore: tempStore))
+        #expect(try await !ephemeral.checkSignedIn())
+        // 临时校验失败不会破坏主 CookieStore
+        #expect(main.cookieStore.identityCookies().memberId == "42")
+        let mainAPI = EhAPI(client: main)
+        #expect(try await mainAPI.checkSignedIn())
+    }
 }

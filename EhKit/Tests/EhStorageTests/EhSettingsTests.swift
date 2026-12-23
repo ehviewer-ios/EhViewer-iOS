@@ -146,6 +146,31 @@ private func withSettings(_ body: (EhSettings, UserDefaults) throws -> Void) ret
             #expect(d.object(forKey: "last_update_time") == nil)
         }
     }
+
+    @Test func portableAndroidKeysExcludeSensitiveIOSKeys() throws {
+        try withSettings { s, d in
+            s.hideDownloadFiles = true
+            s.enableFingerprint = true
+            let xml = """
+            <?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+            <map>
+                <boolean name="hide_download_files" value="false" />
+                <boolean name="enable_fingerprint" value="false" />
+                <boolean name="is_login" value="true" />
+                <string name="display_name">Spoofed</string>
+                <string name="arbitrary_custom_key">evil</string>
+                <boolean name="show_jpn_title" value="true" />
+            </map>
+            """
+            let n = try s.importAndroidPreferences(xml: Data(xml.utf8), keys: EhSettings.portableAndroidKeys)
+            #expect(n == 1)
+            #expect(s.showJpnTitle)
+            #expect(s.hideDownloadFiles)
+            #expect(s.enableFingerprint)
+            #expect(d.object(forKey: "arbitrary_custom_key") == nil)
+            #expect(s.displayName == nil)
+        }
+    }
 }
 
 @Suite struct EhFilterTests {

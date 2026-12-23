@@ -20,6 +20,9 @@ struct WebSignInView: View {
     @State private var canGoBack = false
     @State private var canGoForward = false
     @State private var loadError: Error?
+    @State private var openedSession: UUID?
+    @State private var openedMemberID: String?
+    @State private var openedSignedIn = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -155,6 +158,9 @@ struct SiteWebPage: View {
     @State private var canGoBack = false
     @State private var canGoForward = false
     @State private var loadError: Error?
+    @State private var openedSession: UUID?
+    @State private var openedMemberID: String?
+    @State private var openedSignedIn = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -218,17 +224,29 @@ struct SiteWebPage: View {
                 }
             }
         }
+        .onAppear {
+            if openedSession == nil {
+                openedSession = model.accountSession
+                openedMemberID = model.cookieStore.identityCookies().memberId
+                openedSignedIn = model.isSignedIn
+            }
+        }
         .onDisappear {
-            syncCookies()
-            onClose?()
+            syncCookies(then: onClose)
         }
     }
 
-    /// 对应 `UConfigActivity.onDestroy`：表里站共享页面上的 cookie
-    private func syncCookies() {
-        guard let store = webView?.configuration.websiteDataStore.httpCookieStore else { return }
+    /// 对应 `UConfigActivity.onDestroy`：表里站共享页面上的 cookie（校验会话未切换后再写回，并等待完成后触发 onClose）
+    private func syncCookies(then completion: (() -> Void)?) {
+        guard let store = webView?.configuration.websiteDataStore.httpCookieStore else {
+            completion?()
+            return
+        }
         let host = url.host ?? ""
-        let cookieStore = model.cookieStore
+        let model = model
+        let session = openedSession
+        let memberID = openedMemberID
+        let wasSignedIn = openedSignedIn
         store.getAllCookies { cookies in
             let header = cookies
                 .filter { c in
@@ -238,7 +256,20 @@ struct SiteWebPage: View {
                 .filter { ![EhCookieStore.keyMemberId, EhCookieStore.keyPassHash, EhCookieStore.keyIgneous].contains($0.name) }
                 .map { "\($0.name)=\($0.value)" }
                 .joined(separator: "; ")
-            if !header.isEmpty { cookieStore.importSharedSiteCookies(cookieHeader: header) }
+            Task { @MainActor in
+                let stillSameSession: Bool
+                if let session {
+                    stillSameSession = wasSignedIn
+                        ? model.isCurrentSession(session, memberID: memberID)
+                        : (model.accountSession == session && !model.isSignedIn)
+                } else {
+                    stillSameSession = false
+                }
+                if !header.isEmpty, stillSameSession {
+                    model.cookieStore.importSharedSiteCookies(cookieHeader: header)
+                }
+                completion?()
+            }
         }
     }
 }

@@ -12,16 +12,25 @@ enum BrowseGalleryActions {
     static func addFavorite(_ info: GalleryInfo, slot: Int, model: AppModel) async -> Bool {
         do {
             if slot == -1 {
+                guard model.startupError == nil else {
+                    model.toast.showError("本地数据库不可用，未保存收藏")
+                    return false
+                }
                 try model.database.putLocalFavorite(info)
             } else {
+                let session = model.accountSession
+                let memberID = model.cookieStore.identityCookies().memberId
                 try await model.api.addFavorites(gid: info.gid, token: info.token, dstCat: slot)
+                guard model.isCurrentSession(session, memberID: memberID) else { return false }
             }
             let name = favoriteName(slot, model: model)
             model.recordFavoriteChange(gid: info.gid, slot: slot, name: name)
             Haptics.success()
             return true
         } catch {
-            model.toast.showError("收藏失败：\(error.localizedDescription)")
+            if !(error is CancellationError), (error as? EhError) != .cancelled {
+                model.toast.showError("收藏失败：\(error.localizedDescription)")
+            }
             return false
         }
     }
@@ -30,15 +39,24 @@ enum BrowseGalleryActions {
     static func removeFavorite(_ info: GalleryInfo, model: AppModel) async -> Bool {
         do {
             if info.favoriteSlot == -1 {
+                guard model.startupError == nil else {
+                    model.toast.showError("本地数据库不可用，未修改本地收藏")
+                    return false
+                }
                 try model.database.removeLocalFavorites(gid: info.gid)
             } else {
+                let session = model.accountSession
+                let memberID = model.cookieStore.identityCookies().memberId
                 try await model.api.addFavorites(gid: info.gid, token: info.token, dstCat: -1)
+                guard model.isCurrentSession(session, memberID: memberID) else { return false }
             }
             model.recordFavoriteChange(gid: info.gid, slot: -2, name: nil)
             Haptics.success()
             return true
         } catch {
-            model.toast.showError("取消收藏失败：\(error.localizedDescription)")
+            if !(error is CancellationError), (error as? EhError) != .cancelled {
+                model.toast.showError("取消收藏失败：\(error.localizedDescription)")
+            }
             return false
         }
     }

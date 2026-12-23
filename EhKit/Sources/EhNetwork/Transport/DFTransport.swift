@@ -309,16 +309,47 @@ actor DFConnectionPool {
 
 // MARK: - NWConnection 包装
 
-/// 一次性标志（多回调竞争时只允许第一个 resume）
-final class OnceFlag: @unchecked Sendable {
+/// 一次性取消/超时协调器（多回调竞争及先取消后注册时都只 resume 一次，避免泄漏或挂起）
+final class NWOperationState<Value: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
-    private var done = false
-    func claim() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        if done { return false }
-        done = true
-        return true
+    private var cancelled = false
+    private var resumed = false
+    private var continuation: CheckedContinuation<Value, Error>?
+    private var timer: DispatchWorkItem?
+
+    func install(_ cont: CheckedContinuation<Value, Error>, timer: DispatchWorkItem) -> Bool {
+        lock.withLock {
+            if cancelled {
+                resumed = true
+                return false
+            }
+            continuation = cont
+            self.timer = timer
+            return true
+        }
+    }
+
+    func finish(_ result: Result<Value, Error>) {
+        let (cont, timer): (CheckedContinuation<Value, Error>?, DispatchWorkItem?) = lock.withLock {
+            guard !resumed else { return (nil, nil) }
+            resumed = true
+            let c = continuation
+            let t = self.timer
+            continuation = nil
+            self.timer = nil
+            return (c, t)
+        }
+        timer?.cancel()
+        switch result {
+        case let .success(v): cont?.resume(returning: v)
+        case let .failure(e): cont?.resume(throwing: e)
+        }
+    }
+
+    func cancel(_ onCancel: () -> Void) {
+        lock.withLock { cancelled = true }
+        onCancel()
+        finish(.failure(CancellationError()))
     }
 }
 
@@ -389,33 +420,33 @@ final class NWHTTPConnection: @unchecked Sendable {
     }
 
     func start(timeout: TimeInterval) async throws {
-        let once = OnceFlag()
+        try Task.checkCancellation()
+        let state = NWOperationState<Void>()
         let conn = connection
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
                 let timer = DispatchWorkItem {
-                    if once.claim() {
-                        conn.cancel()
-                        cont.resume(throwing: EhTransportError.timedOut)
-                    }
+                    conn.cancel()
+                    state.finish(.failure(EhTransportError.timedOut))
                 }
-                conn.stateUpdateHandler = { [weak self] state in
-                    switch state {
+                guard state.install(cont, timer: timer) else {
+                    conn.cancel()
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                conn.stateUpdateHandler = { [weak self] connState in
+                    switch connState {
                     case .ready:
-                        timer.cancel()
-                        if once.claim() { cont.resume() }
+                        state.finish(.success(()))
                     case let .waiting(err):
-                        timer.cancel()
                         // 无路由 / 被拒绝：当作失败，换下一个 IP
-                        if once.claim() { cont.resume(throwing: Self.map(err)) }
+                        state.finish(.failure(Self.map(err)))
                     case let .failed(err):
-                        timer.cancel()
                         self?.markFailed()
-                        if once.claim() { cont.resume(throwing: Self.map(err)) }
+                        state.finish(.failure(Self.map(err)))
                     case .cancelled:
-                        timer.cancel()
                         self?.markFailed()
-                        if once.claim() { cont.resume(throwing: CancellationError()) }
+                        state.finish(.failure(CancellationError()))
                     default:
                         break
                     }
@@ -424,7 +455,7 @@ final class NWHTTPConnection: @unchecked Sendable {
                 conn.start(queue: queue)
             }
         } onCancel: {
-            conn.cancel()
+            state.cancel { conn.cancel() }
         }
     }
 
@@ -441,59 +472,67 @@ final class NWHTTPConnection: @unchecked Sendable {
     }
 
     func send(_ data: Data, timeout: TimeInterval) async throws {
-        let once = OnceFlag()
+        try Task.checkCancellation()
+        let state = NWOperationState<Void>()
         let conn = connection
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
                 let timer = DispatchWorkItem {
-                    if once.claim() {
-                        conn.cancel()
-                        cont.resume(throwing: EhTransportError.timedOut)
-                    }
+                    conn.cancel()
+                    state.finish(.failure(EhTransportError.timedOut))
+                }
+                guard state.install(cont, timer: timer) else {
+                    conn.cancel()
+                    cont.resume(throwing: CancellationError())
+                    return
                 }
                 queue.asyncAfter(deadline: .now() + timeout, execute: timer)
                 conn.send(content: data, completion: .contentProcessed { error in
-                    timer.cancel()
-                    guard once.claim() else { return }
-                    if let error { cont.resume(throwing: Self.map(error)) } else { cont.resume() }
+                    if let error {
+                        state.finish(.failure(Self.map(error)))
+                    } else {
+                        state.finish(.success(()))
+                    }
                 })
             }
         } onCancel: {
-            conn.cancel()
+            state.cancel { conn.cancel() }
         }
     }
 
     /// 读一段数据；nil 表示对端已关闭
     func receive(timeout: TimeInterval) async throws -> Data? {
         if isEOF { return nil }
-        let once = OnceFlag()
+        try Task.checkCancellation()
+        let state = NWOperationState<Data?>()
         let conn = connection
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data?, Error>) in
                 let timer = DispatchWorkItem {
-                    if once.claim() {
-                        conn.cancel()
-                        cont.resume(throwing: EhTransportError.timedOut)
-                    }
+                    conn.cancel()
+                    state.finish(.failure(EhTransportError.timedOut))
+                }
+                guard state.install(cont, timer: timer) else {
+                    conn.cancel()
+                    cont.resume(throwing: CancellationError())
+                    return
                 }
                 queue.asyncAfter(deadline: .now() + timeout, execute: timer)
                 conn.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] data, _, isComplete, error in
-                    timer.cancel()
-                    guard once.claim() else { return }
                     if isComplete { self?.markEOF() }
                     if let data, !data.isEmpty {
-                        cont.resume(returning: data)
+                        state.finish(.success(data))
                     } else if let error {
                         self?.markFailed()
-                        cont.resume(throwing: Self.map(error))
+                        state.finish(.failure(Self.map(error)))
                     } else {
                         self?.markEOF()
-                        cont.resume(returning: nil)
+                        state.finish(.success(nil))
                     }
                 }
             }
         } onCancel: {
-            conn.cancel()
+            state.cancel { conn.cancel() }
         }
     }
 

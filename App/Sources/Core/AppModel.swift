@@ -41,8 +41,13 @@ final class AppModel {
     /// 数据库或设置启动失败时的致命错误
     private(set) var startupError: String?
     private(set) var isMigratingDownloads = false
+    /// 正在进行的存储读写操作计数（维护、导入数据库、导出 CBZ、补齐元数据等；非零时禁止迁移存储根目录）
+    private(set) var storageOperationCount = 0
+    var isStorageBusy: Bool { storageOperationCount > 0 }
     /// 供后台封面读写穿透读取的线程安全迁移标记（迁移期间暂停解析本地 `.thumb`）
     @ObservationIgnored private let migratingDownloadsFlag = LockedBool()
+    /// 供后台服务（如 Wi-Fi 互传）线程安全读取当前下载根目录
+    @ObservationIgnored private let activeDownloadDirBox = LockedValue<URL?>(nil)
     /// 当前要展示的阅读器
     var readerRequest: ReaderRequest?
     var readingProgressRevision = 0
@@ -52,6 +57,8 @@ final class AppModel {
     @ObservationIgnored var resolvingPageURL = false
     /// 登出后正在进行的 WebView Cookie 清理任务（网页登录前等待其完成，避免串回旧号）
     @ObservationIgnored var webSignOutTask: Task<Void, Never>?
+    /// 登录后拉取昵称与头像的任务（退出或换号时取消，防止旧隐藏 WebView 覆盖新号 Cookie）
+    @ObservationIgnored private var profileFetchTask: Task<Void, Never>?
 
     /// 跨页面同步的画廊状态补丁（详情页/收藏页/长按菜单改收藏或评分后，浏览与历史列表实时刷新）
     struct GalleryPatch: Equatable {
@@ -150,6 +157,7 @@ final class AppModel {
         imageCache = sharedImageCache
         let spiderEnv = Self.spiderEnvironment(settings: settings, directories: dirs, database: db,
                                                http: http, imageCache: sharedImageCache)
+        activeDownloadDirBox.value = spiderEnv.location.root
         let registry = GalleryLoaderRegistry(environment: spiderEnv)
         loaderRegistry = registry
         let manager = DownloadManager(database: db, registry: registry, location: spiderEnv.location,
@@ -221,6 +229,19 @@ final class AppModel {
         directories.downloadDir(hidden: settings.hideDownloadFiles)
     }
 
+    /// 供非主线程服务动态读取最新下载根目录（隐私切换后会同步更新）
+    nonisolated func currentDownloadDirSnapshot() -> URL? {
+        activeDownloadDirBox.value
+    }
+
+    func beginStorageOperation() {
+        storageOperationCount += 1
+    }
+
+    func endStorageOperation() {
+        storageOperationCount = max(0, storageOperationCount - 1)
+    }
+
     /// 当前生效的导入压缩包目录
     var activeArchiveDir: URL? {
         directories.archiveDir(hidden: settings.hideDownloadFiles)
@@ -236,7 +257,9 @@ final class AppModel {
     func setDownloadFilesHidden(_ hidden: Bool) async throws -> DownloadStorageMigrator.MigrationResult {
         guard settings.hideDownloadFiles != hidden else { return DownloadStorageMigrator.MigrationResult() }
         guard startupError == nil else { throw DownloadStorageMigrator.MigrationError.unavailable }
-        guard !isMigratingDownloads else { throw DownloadStorageMigrator.MigrationError.busy }
+        guard !isMigratingDownloads, !isStorageBusy, !TransferViewModel.shared.isActive else {
+            throw DownloadStorageMigrator.MigrationError.busy
+        }
         isMigratingDownloads = true
         migratingDownloadsFlag.value = true
         defer {
@@ -244,7 +267,8 @@ final class AppModel {
             migratingDownloadsFlag.value = false
         }
         let archiveBusy = await archiver.hasRunningTasks
-        guard !archiveBusy, !downloads.hasActiveDownloads, !downloads.isImporting else {
+        guard !archiveBusy, !downloads.hasActiveDownloads, !downloads.isImporting,
+              !isStorageBusy, !TransferViewModel.shared.isActive else {
             throw DownloadStorageMigrator.MigrationError.busy
         }
         let dirs = directories
@@ -257,7 +281,9 @@ final class AppModel {
         }
         settings.hideDownloadFiles = hidden
         if hidden { settings.hideStorageBannerDismissed = true }
-        downloads.location.root = directories.downloadDir(hidden: hidden)
+        let newRoot = directories.downloadDir(hidden: hidden)
+        downloads.location.root = newRoot
+        activeDownloadDirBox.value = newRoot
         downloads.reloadFromDatabase()
         settingsDidChange()
         return result
@@ -265,7 +291,7 @@ final class AppModel {
 
     /// 在后台为指定画廊同步落盘 `ComicInfo.xml` 与 `eh-metadata.json`（含中文标签）
     func syncSidecarMetadata(for gids: [Int64]) {
-        guard !gids.isEmpty else { return }
+        guard !gids.isEmpty, !isMigratingDownloads else { return }
         let items: [(DownloadInfo, URL)] = gids.compactMap { gid in
             guard let info = downloads.downloadInfo(gid),
                   !DownloadManager.isLocalArchive(info),
@@ -277,10 +303,13 @@ final class AppModel {
         let site = settings.gallerySite
         let preferJpn = settings.showJpnTitle
         let translation = tagTranslation
+        let migratingRef = migratingDownloadsFlag
         Task.detached(priority: .utility) {
             let tagRows = (try? db.galleryTags(gids: items.map(\.0.gid))) ?? []
             let tagsByGid = Dictionary(tagRows.map { ($0.gid, $0) }, uniquingKeysWith: { _, b in b })
             for (info, dir) in items {
+                guard !migratingRef.value else { return }
+                guard FileManager.default.fileExists(atPath: dir.path) else { continue }
                 _ = try? GalleryMetadataWriter.write(
                     info: info,
                     tags: tagsByGid[info.gid],
@@ -374,6 +403,9 @@ final class AppModel {
     func backfillAllDownloadMetadata(
         onProgress: @escaping @MainActor @Sendable (Int, Int) -> Void = { _, _ in }
     ) async -> (written: Int, failed: Int) {
+        guard !isMigratingDownloads else { return (0, 0) }
+        beginStorageOperation()
+        defer { endStorageOperation() }
         let allInfos = downloads.allInfoList
         // 1. 通过 gdata 补齐尚未缓存标签的非本地画廊（不消耗图片配额）
         let ehInfos = allInfos.filter { !DownloadDisplay.isLocal($0) && !($0.token ?? "").isEmpty }
@@ -424,6 +456,12 @@ final class AppModel {
             var written = 0
             var failed = 0
             for (idx, (info, dir)) in targets.enumerated() {
+                guard !migratingRef.value else { break }
+                guard FileManager.default.fileExists(atPath: dir.path) else {
+                    failed += 1
+                    await onProgress(idx + 1, total)
+                    continue
+                }
                 do {
                     _ = try GalleryMetadataWriter.write(
                         info: info,
@@ -518,14 +556,38 @@ final class AppModel {
     private(set) var accountSession = UUID()
 
     func refreshSignInState() {
+        profileFetchTask?.cancel()
+        profileFetchTask = nil
         accountSession = UUID()
         displayName = nil
         avatarURL = nil
         settings.displayName = nil
         settings.avatar = nil
+        // 换号或退出登录统一清空账号相关缓存，防止 A→B 直切换残留旧号收藏夹/评分/评论态
+        settings.favCat = (0..<10).map { "Favorites \($0)" }
+        settings.favCount = Array(repeating: 0, count: 10)
+        settings.favCloudCount = 0
+        galleryPatches = galleryPatches.compactMapValues { patch in
+            patch.favoriteSlot == -1 ? GalleryPatch(favoriteSlot: -1, favoriteName: .some(nil)) : nil
+        }
+        if !commentUpdates.isEmpty {
+            commentUpdates.removeAll()
+            commentUpdatesRevision &+= 1
+        }
         isSignedIn = cookieStore.hasSignedIn
         settings.isLogin = isSignedIn
+        if !isSignedIn, settings.gallerySite == .ex {
+            settings.gallerySite = .e
+        }
         settingsDidChange()
+    }
+
+    func startProfileFetch() {
+        profileFetchTask?.cancel()
+        profileFetchTask = Task { [weak self] in
+            guard let self else { return }
+            _ = await self.fetchProfile()
+        }
     }
 
     func isCurrentSession(_ session: UUID, memberID: String?) -> Bool {
@@ -546,6 +608,8 @@ final class AppModel {
         var profile = try? await api.getProfile()
         guard isCurrent() else { return false }
         if profile?.displayName?.isEmpty ?? true {
+            await webSignOutTask?.value
+            guard isCurrent() else { return false }
             // 论坛开启 Cloudflare 人机验证时普通请求会被拦截，改用 WebView 读取（对应 Android GetProfileScene）
             if let web = await WebProfileFetcher.fetch(cookies: cookieStore.exportHTTPCookies()) {
                 profile = web
@@ -562,19 +626,11 @@ final class AppModel {
     }
 
     func signOut() {
+        profileFetchTask?.cancel()
+        profileFetchTask = nil
         cookieStore.signOut()
         webSignOutTask = Task { await WebSiteData.clearEhCookies() }
         settings.needSignIn = true
-        settings.favCat = (0..<10).map { "Favorites \($0)" }
-        settings.favCount = Array(repeating: 0, count: 10)
-        settings.favCloudCount = 0
-        // 仅本地收藏跨账号保留。旧账号的“未收藏”也不能覆盖新账号返回的结果。
-        galleryPatches = galleryPatches.compactMapValues { patch in
-            patch.favoriteSlot == -1 ? GalleryPatch(favoriteSlot: -1, favoriteName: .some(nil)) : nil
-        }
-        if settings.gallerySite == .ex {
-            settings.gallerySite = .e
-        }
         refreshSignInState()
     }
 
@@ -602,15 +658,18 @@ final class AppModel {
     /// 合并运行时状态补丁后的画廊信息（供列表行、网格、长按菜单保持最新收藏与评分状态）
     func resolved(_ info: GalleryInfo) -> GalleryInfo {
         var result = info
-        if !isSignedIn, result.favoriteSlot >= 0 {
-            result.favoriteSlot = -2
-            result.favoriteName = nil
-        }
         if let p = galleryPatches[info.gid] {
             if let slot = p.favoriteSlot { result.favoriteSlot = slot }
             if let name = p.favoriteName { result.favoriteName = name }
             if let rating = p.rating { result.rating = rating }
             if let rated = p.rated { result.rated = rated }
+        }
+        if !isSignedIn {
+            if result.favoriteSlot >= 0 {
+                result.favoriteSlot = -2
+                result.favoriteName = nil
+            }
+            result.rated = false
         }
         return result
     }
@@ -695,6 +754,7 @@ extension AppModel {
 
     /// 下载通知等到场景活跃且应用解锁后再执行，避免冷启动、后台恢复或阅读器挡住下载列表。
     func openPendingDownloadNotification(isActive: Bool) {
+        lock.enforceGracePeriodIfNeeded()
         guard router.pendingDownloadNotification, isActive, !lock.isLocked else { return }
         router.pendingDownloadNotification = false
         router.pendingRoute = nil
@@ -710,6 +770,21 @@ private final class LockedBool: @unchecked Sendable {
     private var _value = false
 
     var value: Bool {
+        get { lock.withLock { _value } }
+        set { lock.withLock { _value = newValue } }
+    }
+}
+
+/// 线程安全值容器（供跨线程快照读取最新存储路径等状态）
+private final class LockedValue<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value: T
+
+    init(_ value: T) {
+        _value = value
+    }
+
+    var value: T {
         get { lock.withLock { _value } }
         set { lock.withLock { _value = newValue } }
     }

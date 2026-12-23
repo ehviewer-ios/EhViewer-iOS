@@ -56,7 +56,10 @@ public final class EhAPI: Sendable {
         if (300..<400).contains(resp.status) { return false }
         try EhEngineErrors.check(resp, body: body)
         if resp.status == 200 {
-            return !body.isEmpty && !body.contains("bounce_login") && body.contains("<")
+            if body.contains("bounce_login") || body.contains("This page requires you to log on.") {
+                return false
+            }
+            return body.contains("class=\"homebox\"") || body.contains("class='homebox'")
         }
         throw mapError(EhError.http(status: resp.status), resp, body)
     }

@@ -38,27 +38,56 @@ final class ReaderImageDecoder: NSObject {
     /// Metal / GPU 2D 纹理单边上限，防止超长条漫解码出无法渲染的位图
     nonisolated static let maxTextureDimension: CGFloat = 16_384
 
-    /// NSCache 本身线程安全；额外按路径索引缓存 key 以便单页刷新时失效
+    /// 内存缓存；所有读写、失效和路径代数均在同一把锁下同步，防止单页刷新与在途解码/预解码竞态回填旧图
     private final class Cache: @unchecked Sendable {
+        struct Token: Equatable, Sendable {
+            let global: UInt64
+            let path: UInt64
+        }
+
         let storage = NSCache<NSString, ReaderDecodedImage>()
         private let lock = NSLock()
         private var keysByPath: [String: Set<String>] = [:]
+        private var globalGeneration: UInt64 = 0
+        private var pathGenerations: [String: UInt64] = [:]
 
-        func get(_ key: String) -> ReaderDecodedImage? { storage.object(forKey: key as NSString) }
+        func token(for path: String) -> Token {
+            lock.withLock { Token(global: globalGeneration, path: pathGenerations[path] ?? 0) }
+        }
 
-        func set(_ value: ReaderDecodedImage, _ key: String, path: String) {
-            storage.setObject(value, forKey: key as NSString, cost: value.cost)
-            _ = lock.withLock { keysByPath[path, default: []].insert(key) }
+        func isCurrent(_ token: Token, for path: String) -> Bool {
+            lock.withLock { globalGeneration == token.global && (pathGenerations[path] ?? 0) == token.path }
+        }
+
+        func get(_ key: String) -> ReaderDecodedImage? {
+            lock.withLock { storage.object(forKey: key as NSString) }
+        }
+
+        func set(_ value: ReaderDecodedImage, _ key: String, path: String, expected: Token) -> Bool {
+            lock.withLock {
+                guard globalGeneration == expected.global, (pathGenerations[path] ?? 0) == expected.path else {
+                    return false
+                }
+                storage.setObject(value, forKey: key as NSString, cost: value.cost)
+                keysByPath[path, default: []].insert(key)
+                return true
+            }
         }
 
         func remove(path: String) {
-            let keys = lock.withLock { keysByPath.removeValue(forKey: path) } ?? []
-            for key in keys { storage.removeObject(forKey: key as NSString) }
+            lock.withLock {
+                pathGenerations[path, default: 0] &+= 1
+                let keys = keysByPath.removeValue(forKey: path) ?? []
+                for key in keys { storage.removeObject(forKey: key as NSString) }
+            }
         }
 
         func removeAll() {
-            storage.removeAllObjects()
-            lock.withLock { keysByPath.removeAll() }
+            lock.withLock {
+                globalGeneration &+= 1
+                storage.removeAllObjects()
+                keysByPath.removeAll()
+            }
         }
     }
 
@@ -120,21 +149,24 @@ final class ReaderImageDecoder: NSObject {
         let key = Self.key(url, policy)
         let path = url.path
         let cache = self.cache
+        let expectedToken = cache.token(for: path)
         let op = BlockOperation()
         op.queuePriority = priority
         op.addExecutionBlock { [weak op] in
-            guard let op, !op.isCancelled else { return }
+            guard let op, !op.isCancelled, cache.isCurrent(expectedToken, for: path) else { return }
             let result: ReaderDecodedImage?
-            if let hit = cache.get(key) {
+            if let hit = cache.get(key), cache.isCurrent(expectedToken, for: path) {
                 result = hit
             } else {
                 result = Self.decodeImage(at: url, policy: policy)
-                guard !op.isCancelled else { return }
-                if let result { cache.set(result, key, path: path) }
+                guard !op.isCancelled, cache.isCurrent(expectedToken, for: path) else { return }
+                if let result, !cache.set(result, key, path: path, expected: expectedToken) {
+                    return
+                }
             }
-            guard !op.isCancelled else { return }
+            guard !op.isCancelled, cache.isCurrent(expectedToken, for: path) else { return }
             Task { @MainActor in
-                guard !op.isCancelled else { return }
+                guard !op.isCancelled, cache.isCurrent(expectedToken, for: path) else { return }
                 completion(result)
             }
         }

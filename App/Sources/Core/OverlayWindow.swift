@@ -100,8 +100,12 @@ final class SceneActivity {
         phase = scene.activationState == .foregroundActive ? .active
             : (scene.activationState == .background ? .background : .inactive)
         func on(_ name: Notification.Name, _ handler: @escaping @MainActor @Sendable (SceneActivity) -> Void) {
-            observers.append(NotificationObservation(name, object: scene) { [weak self] _ in
-                MainActor.assumeIsolated { if let self { handler(self) } }
+            observers.append(NotificationObservation(name, object: scene, synchronous: true) { [weak self] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { if let self { handler(self) } }
+                } else {
+                    Task { @MainActor [weak self] in if let self { handler(self) } }
+                }
             })
         }
         on(UIScene.didActivateNotification) { $0.phase = .active }

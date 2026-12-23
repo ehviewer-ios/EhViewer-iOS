@@ -281,20 +281,32 @@ final class FavoritesModel {
         guard let app, !isModifying else { return }
         isModifying = true
         defer { isModifying = false }
+        let session = app.accountSession
+        let memberID = app.cookieStore.identityCookies().memberId
+        let gen = generation
         do {
             if isLocal {
+                guard app.startupError == nil else {
+                    app.toast.showError("本地数据库不可用，未修改本地收藏")
+                    return
+                }
                 try app.database.removeLocalFavorites(gid: info.gid)
                 app.recordFavoriteChange(gid: info.gid, slot: -2, name: nil)
                 Haptics.success()
                 return
             }
             try await app.api.addFavorites(gid: info.gid, token: info.token, dstCat: -1)
-            favoriteChanged(gid: info.gid, slot: -2, name: nil)
+            guard app.isCurrentSession(session, memberID: memberID) else { return }
+            if gen == generation {
+                favoriteChanged(gid: info.gid, slot: -2, name: nil)
+            }
             app.recordFavoriteChange(gid: info.gid, slot: -2, name: nil)
             Haptics.success()
         } catch {
-            guard !(error is CancellationError) else { return }
-            app.toast.showError("取消收藏失败：\(error.localizedDescription)")
+            guard !(error is CancellationError), (error as? EhError) != .cancelled else { return }
+            if isLocal || app.isCurrentSession(session, memberID: memberID) {
+                app.toast.showError("取消收藏失败：\(error.localizedDescription)")
+            }
         }
     }
 

@@ -39,8 +39,12 @@ struct GalleryCommentsView: View {
             }
             .refreshable { await vm.load(model) }
             .task { await vm.loadIfNeeded(model) }
-            .onChange(of: model.isSignedIn) { _, signedIn in
-                if signedIn { Task { await vm.load(model) } }
+            .onChange(of: model.accountSession) { _, _ in
+                if !model.isSignedIn { editor = nil }
+                vm.syncAccountState(model)
+            }
+            .onChange(of: model.site) { _, _ in
+                vm.syncAccountState(model)
             }
             .onChange(of: model.router.dismissSheetsTick) { _, _ in
                 editor = nil
@@ -194,6 +198,9 @@ final class GalleryCommentsModel {
     private(set) var votingIds: Set<Int64> = []
     private(set) var error: Error?
     private var loaded = false
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var loadedSession: UUID?
+    @ObservationIgnored private var loadedSite: EhSite?
 
     init(detail: GalleryDetail) {
         self.detail = detail
@@ -204,6 +211,9 @@ final class GalleryCommentsModel {
     private var canUseAPI: Bool { detail.apiUid >= 0 && !(detail.apiKey ?? "").isEmpty }
 
     func loadIfNeeded(_ app: AppModel) async {
+        loadedSession = app.accountSession
+        loadedSite = app.site
+        if !app.isSignedIn { clearAccountState() }
         guard !loaded else { return }
         // 详情页已给出全部评论时不必再请求
         if !hasMore && !comments.isEmpty {
@@ -213,16 +223,47 @@ final class GalleryCommentsModel {
         await load(app)
     }
 
+    func syncAccountState(_ app: AppModel) {
+        guard loadedSession != app.accountSession || loadedSite != app.site else { return }
+        loadedSession = app.accountSession
+        loadedSite = app.site
+        generation += 1
+        isLoading = false
+        clearAccountState()
+        Task { await load(app) }
+    }
+
+    private func clearAccountState() {
+        detail.apiUid = -1
+        detail.apiKey = nil
+        votingIds.removeAll()
+        for i in comments.indices {
+            comments[i].editable = false
+            comments[i].voteUpAble = false
+            comments[i].voteUpEd = false
+            comments[i].voteDownAble = false
+            comments[i].voteDownEd = false
+        }
+        detail.comments = GalleryCommentList(comments: comments, hasMore: hasMore)
+    }
+
     /// 对应 `RefreshCommentListener`：带 hc=1 重新请求详情页
     func load(_ app: AppModel) async {
         guard !isLoading else { return }
+        generation += 1
+        let gen = generation
+        let session = app.accountSession
+        let site = app.site
+        loadedSession = session
+        loadedSite = site
         isLoading = true
-        defer { isLoading = false }
+        defer { if gen == generation { isLoading = false } }
         do {
-            let url = EhURL.galleryDetail(app.site, gid: detail.gid, token: detail.token, allComments: true)
+            let url = EhURL.galleryDetail(site, gid: detail.gid, token: detail.token, allComments: true)
             let d = try await app.api.getGalleryDetail(url: url)
-            detail.apiUid = d.apiUid
-            detail.apiKey = d.apiKey
+            guard gen == generation, session == app.accountSession, site == app.site else { return }
+            detail.apiUid = app.isSignedIn ? d.apiUid : -1
+            detail.apiKey = app.isSignedIn ? d.apiKey : nil
             detail.comments = d.comments
             comments = d.comments.comments
             hasMore = false
@@ -230,6 +271,7 @@ final class GalleryCommentsModel {
             loaded = true
             app.recordCommentsChange(gid: detail.gid, comments: GalleryCommentList(comments: comments, hasMore: false))
         } catch {
+            guard gen == generation, session == app.accountSession, site == app.site else { return }
             if GalleryDetailModel.isCancellation(error) { return }
             if comments.isEmpty { self.error = error } else { app.toast.error(error) }
         }
@@ -237,16 +279,20 @@ final class GalleryCommentsModel {
 
     /// vote：1 赞 / -1 踩（再次投同一票为取消）。对应 `voteComment` + `onVoteCommentSuccess`
     func vote(_ comment: GalleryComment, vote: Int, _ app: AppModel) async {
-        guard canUseAPI else {
+        guard app.isSignedIn, canUseAPI else {
             app.toast.showError("暂时无法投票，请下拉刷新后重试")
             return
         }
         guard !votingIds.contains(comment.id) else { return }
+        let session = app.accountSession
+        let memberID = app.cookieStore.identityCookies().memberId
+        let gen = generation
         votingIds.insert(comment.id)
         defer { votingIds.remove(comment.id) }
         do {
             let r = try await app.api.voteComment(apiUid: detail.apiUid, apiKey: detail.apiKey ?? "", gid: detail.gid,
                                                   token: detail.token, commentId: comment.id, commentVote: vote)
+            guard app.isCurrentSession(session, memberID: memberID), gen == generation else { return }
             guard let i = comments.firstIndex(where: { $0.id == r.id }) else { return }
             comments[i].score = r.score
             if r.expectVote > 0 {
@@ -261,6 +307,7 @@ final class GalleryCommentsModel {
             // 投票按钮与得分即结果，只给触感
             Haptics.success()
         } catch {
+            guard app.isCurrentSession(session, memberID: memberID), gen == generation else { return }
             if !GalleryDetailModel.isCancellation(error) {
                 Haptics.error()
                 app.toast.showError("投票失败：\(error.localizedDescription)")
@@ -270,8 +317,13 @@ final class GalleryCommentsModel {
 
     /// 发表（editId 为 nil）或编辑评论。成功后评论列表即结果，只给触感；失败抛出，由编辑器就地呈现
     func post(_ text: String, editId: Int64?, _ app: AppModel) async throws {
+        guard app.isSignedIn else { throw DetailActionError.signInRequired }
+        let session = app.accountSession
+        let memberID = app.cookieStore.identityCookies().memberId
+        let gen = generation
         let url = EhURL.galleryDetail(app.site, gid: detail.gid, token: detail.token, allComments: !hasMore)
         let list = try await app.api.commentGallery(url: url, comment: text, editId: editId.map { String($0) })
+        guard app.isCurrentSession(session, memberID: memberID), gen == generation else { throw CancellationError() }
         comments = list.comments
         hasMore = list.hasMore
         detail.comments = list
@@ -280,15 +332,20 @@ final class GalleryCommentsModel {
     }
 
     func fetchEditText(_ comment: GalleryComment, _ app: AppModel) async -> String? {
-        guard canUseAPI else {
+        guard app.isSignedIn, canUseAPI else {
             app.toast.showError("暂时无法编辑，请下拉刷新后重试")
             return nil
         }
+        let session = app.accountSession
+        let memberID = app.cookieStore.identityCookies().memberId
+        let gen = generation
         do {
             let r = try await app.api.getEditComment(apiUid: detail.apiUid, apiKey: detail.apiKey ?? "", gid: detail.gid,
                                                      token: detail.token, commentId: comment.id)
+            guard app.isCurrentSession(session, memberID: memberID), gen == generation else { return nil }
             return r.comment
         } catch {
+            guard app.isCurrentSession(session, memberID: memberID), gen == generation else { return nil }
             if !GalleryDetailModel.isCancellation(error) {
                 app.toast.showError("获取评论原文失败：\(error.localizedDescription)")
             }

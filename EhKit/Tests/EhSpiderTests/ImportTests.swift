@@ -193,6 +193,52 @@ enum MiniCBOR {
         #expect(!FileManager.default.fileExists(atPath: f.dirs.temp.appendingPathComponent("archiver_777").path))
         #expect(try f.db.downloadInfo(gid: 777)?.state == DownloadInfo.stateFinish)
     }
+
+    @Test func skipsAppleDoubleAndRejectsZeroByteArchiveEntries() async throws {
+        let f = try Fixture()
+        defer { f.dirs.cleanup() }
+        // ArchiveSource 忽略 ._ AppleDouble、__MACOSX 与 .. 路径穿越条目
+        let zip = f.dirs.root.appendingPathComponent("mac.cbz")
+        try makeZip(at: zip, entries: [
+            ("._001.jpg", Data([0x00, 0x05, 0x16, 0x07])),
+            ("__MACOSX/001.jpg", Data([0x00])),
+            ("../escape.jpg", FakeProvider.imageData(0)),
+            ("001.jpg", FakeProvider.imageData(1)),
+        ])
+        let source = ArchiveSource(archiveURL: zip)
+        await source.start()
+        #expect(await source.pageCount == 1)
+        await source.close()
+
+        // 0 字节损坏图片应令 importEhArchive 失败，而不是误标为 stateFinish
+        let corrupt = f.dirs.root.appendingPathComponent("corrupt.zip")
+        try makeZip(at: corrupt, entries: [
+            ("001.jpg", FakeProvider.imageData(0)),
+            ("002.jpg", Data()),
+        ])
+        await #expect(throws: Error.self) {
+            try await f.manager.importDownloadedArchive(zip: corrupt, galleryInfo: galleryInfo(778, title: "Bad"),
+                                                        tempDirectory: f.dirs.temp)
+        }
+        #expect(f.manager.downloadInfo(778) == nil)
+    }
+
+    @Test func skipsSymlinksDuringAlbumImport() async throws {
+        let f = try Fixture()
+        defer { f.dirs.cleanup() }
+        let outside = f.dirs.root.appendingPathComponent("outside.jpg")
+        try FakeProvider.imageData(9).write(to: outside)
+        let album = f.dirs.root.appendingPathComponent("SafeAlbum")
+        try FileManager.default.createDirectory(at: album, withIntermediateDirectories: true)
+        try FakeProvider.imageData(1).write(to: album.appendingPathComponent("01.jpg"))
+        try FileManager.default.createSymbolicLink(at: album.appendingPathComponent("02.jpg"), withDestinationURL: outside)
+        try Data([0x00]).write(to: album.appendingPathComponent("._01.jpg"))
+
+        let info = try await f.manager.importFolder(album)
+        #expect(info.total == 1)
+        let dir = try #require(f.manager.downloadDirectory(for: info.gid))
+        #expect(try DownloadManager.downloadedPages(in: dir, total: 1) == 1)
+    }
 }
 
 /// 假归档下载：第一次请求写一半后挂起直到被取消（模拟暂停），续传请求返回 206 剩余部分
@@ -429,5 +475,86 @@ final class FakeArchiveProvider: ArchiveProvider, @unchecked Sendable {
         #expect(ArchiverDownloader.resolveTotal(contentRange: "bytes 100-199/200", offset: 100, contentLength: 100) == 200)
         #expect(ArchiverDownloader.resolveTotal(contentRange: "bytes 0-1/*", offset: 0, contentLength: 50) == 50)
         #expect(ArchiverDownloader.resolveTotal(contentRange: nil, offset: 10, contentLength: nil) == 0)
+    }
+
+    @Test func backgroundSuspendAndResumePreservesRunningFlag() async throws {
+        let dirs = TestDirs()
+        defer { dirs.cleanup() }
+        let provider = FakeArchiveProvider(size: 4_000)
+        let completed = LockedBox<Data?>(nil)
+        let downloader = ArchiverDownloader(provider: provider, directory: dirs.root) { zip, _, _ in
+            completed.withLock { $0 = try? Data(contentsOf: zip) }
+        }
+        await downloader.start(galleryInfo(905, title: "BG"), url: "https://archive.example/zip")
+        #expect(await eventuallyAsync { provider.lock.withLock { provider.offsets.count } == 1 })
+        #expect(downloader.hasRunningTasksSnapshot)
+        try await Task.sleep(for: .milliseconds(30))
+        await downloader.backgroundTimeWillExpire()
+        #expect(!downloader.hasRunningTasksSnapshot)
+        #expect(await !downloader.hasRunningTasks)
+        await downloader.enterForeground()
+        #expect(await eventuallyAsync { completed.get != nil })
+        #expect(completed.get == provider.data)
+        #expect(!downloader.hasRunningTasksSnapshot)
+    }
+
+    @Test func pausingDuring200FallbackReplacesInsteadOfAppending() async throws {
+        let dirs = TestDirs()
+        defer { dirs.cleanup() }
+        // 两次都返回完整文件（不支持 Range）并在中途暂停：不能把第二次的头部拼到第一次的残片后面
+        final class Hanging200Provider: ArchiveProvider, @unchecked Sendable {
+            let lock = NSLock()
+            let data: Data
+            var calls = 0
+            init(size: Int) {
+                var bytes = Data([0x50, 0x4B, 0x03, 0x04])
+                bytes.append(Data((4..<size).map { UInt8($0 % 251) }))
+                data = bytes
+            }
+            func fetchArchiveList(url: String, gid: Int64, token: String) async throws -> ArchiveParser.Result { .init() }
+            func fetchArchiver(url: String, gid: Int64, token: String) async throws -> ArchiverData { .init() }
+            func requestHAtHDownload(gid: Int64, token: String, or: String, res: String) async throws {}
+            func resolveArchiverDownloadURL(url: String, referer: String, dltype: String, dlcheck: String) async throws -> String? {
+                "https://archive.example/zip"
+            }
+            func downloadArchive(url: String, to fileURL: URL, offset: Int64,
+                                 progress: EhDownloadProgress?) async throws -> ArchiveDownloadResponse {
+                let attempt = lock.withLock { calls += 1; return calls }
+                let total = Int64(data.count)
+                if attempt <= 2 {
+                    let prefixLen = attempt == 1 ? 2_000 : 1_500
+                    try data.prefix(prefixLen).write(to: fileURL)
+                    progress?(Int64(prefixLen), total)
+                    while !Task.isCancelled { try? await Task.sleep(for: .milliseconds(5)) }
+                    throw CancellationError()
+                }
+                try data.write(to: fileURL)
+                progress?(total, total)
+                return ArchiveDownloadResponse(statusCode: 200, contentLength: total, receivedBytes: total)
+            }
+        }
+        let provider = Hanging200Provider(size: 4_000)
+        let completed = LockedBox<Data?>(nil)
+        let downloader = ArchiverDownloader(provider: provider, directory: dirs.root) { zip, _, _ in
+            completed.withLock { $0 = try? Data(contentsOf: zip) }
+        }
+        await downloader.start(galleryInfo(906, title: "Fallback"), url: "https://archive.example/zip")
+        #expect(await eventuallyAsync { provider.lock.withLock { provider.calls } == 1 })
+        try await Task.sleep(for: .milliseconds(30))
+        await downloader.pause(gid: 906)
+        let zip = await downloader.zipURL(fileName: "Fallback")
+        #expect(await eventuallyAsync { ImageFiles.fileSize(zip) == 2_000 })
+
+        // 第二次续传被服务器忽略 Range 返回 200 完整长度，再次暂停应替换而非拼接成 3500 字节损坏文件
+        await downloader.resume(gid: 906)
+        #expect(await eventuallyAsync { provider.lock.withLock { provider.calls } == 2 })
+        try await Task.sleep(for: .milliseconds(40))
+        await downloader.pause(gid: 906)
+        #expect(await eventuallyAsync { ImageFiles.fileSize(zip) == 1_500 })
+        #expect(try Data(contentsOf: zip) == provider.data.prefix(1_500))
+
+        await downloader.resume(gid: 906)
+        #expect(await eventuallyAsync { completed.get != nil })
+        #expect(completed.get == provider.data)
     }
 }

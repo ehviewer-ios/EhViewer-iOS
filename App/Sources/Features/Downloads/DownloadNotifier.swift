@@ -167,6 +167,12 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
         )
     }
 
+    /// 等待当前排队中的批次结算与通知投递完成（用于后台任务收尾前确保通知落地）
+    func flushPendingNotifications() async {
+        if let batchCheck { await batchCheck.value }
+        if let chain = notificationChain { await chain.value }
+    }
+
     /// 触发一次异步防抖对账：根据真实任务状态移除过期通知或静默更新批次汇总
     func scheduleReconcile(force: Bool = false) {
         if force { mayHaveDeliveredNotifications = true }
@@ -177,8 +183,10 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
         }
         reconcileScheduled = true
         enqueueNotificationOp { [weak self] in
-            // 短暂让出主线程以合并“全部开始 / 批量删除”等连续状态变更
-            try? await Task.sleep(for: .milliseconds(50))
+            // 前台短暂让出主线程以合并“全部开始 / 批量删除”等连续状态变更；后台立即执行避免错过到期时限
+            if self?.isActive == true {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
             while let self {
                 self.reconcilePendingAnother = false
                 await self.performReconcile()
@@ -311,7 +319,10 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
                 removeNotifications(ids: [DownloadNotificationReconciler.archiveIdentifier(for: p.gid)])
                 scheduleReconcile()
             }
-            if p.paused, let model { checkBatchFinished(model: model, cancelled: true) }
+            if p.paused, let model {
+                checkBatchFinished(model: model, cancelled: true)
+                BackgroundDownloads.archiveQueueDidChange()
+            }
 
         case let .success(gid, _, _):
             BackgroundDownloads.setArchiveImporting(gid, importing: true)
@@ -330,6 +341,7 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
             model.downloadTags.refresh(model)
             scheduleReconcile()
             checkBatchFinished(model: model)
+            BackgroundDownloads.archiveQueueDidChange()
 
         case let .failure(gid, _, error):
             BackgroundDownloads.setArchiveImporting(gid, importing: false)
@@ -341,6 +353,7 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
             }
             scheduleReconcile()
             checkBatchFinished(model: model)
+            BackgroundDownloads.archiveQueueDidChange()
 
         case let .cancelled(gid, _):
             BackgroundDownloads.setArchiveImporting(gid, importing: false)
@@ -349,6 +362,7 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
             removeNotifications(ids: [DownloadNotificationReconciler.archiveIdentifier(for: gid)])
             scheduleReconcile()
             if let model { checkBatchFinished(model: model, cancelled: true) }
+            BackgroundDownloads.archiveQueueDidChange()
         }
     }
 
@@ -386,6 +400,14 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
     }
 
     private func removeNotifications(ids: [String]) {
+        guard !ids.isEmpty else { return }
+        enqueueNotificationOp { [weak self] in
+            self?.removeNotificationsNow(ids: ids)
+        }
+    }
+
+    /// 仅在已进入 `notificationChain` 串行队列后调用，避免嵌套入队死锁
+    private func removeNotificationsNow(ids: [String]) {
         guard !ids.isEmpty else { return }
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: ids)
@@ -435,13 +457,17 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
     private func enqueueRequest(_ request: UNNotificationRequest) {
         postGeneration &+= 1
         mayHaveDeliveredNotifications = true
-        let isProgress = request.content.userInfo[Self.kindKey] as? String == DownloadNotificationKind.batchProgress.rawValue
+        let kind = (request.content.userInfo[Self.kindKey] as? String).flatMap(DownloadNotificationKind.init(rawValue:))
+        let isProgress = kind == .batchProgress
         enqueueNotificationOp { [weak self] in
-            // 对账或上一条投递期间，队列可能已结束，或实时活动已接管。
-            if isProgress, self?.recoveryBody != request.content.body { return }
+            guard let self else { return }
+            // 对账或上一条投递期间，状态可能已失效（队列结束、额度已恢复、已回前台）
+            if isProgress, self.recoveryBody != request.content.body { return }
+            if kind == .quota509, self.quotaRecovered { return }
+            if kind == .suspended, self.isActive { return }
             try? await UNUserNotificationCenter.current().add(request)
-            if isProgress, self?.recoveryBody == nil {
-                self?.removeNotifications(ids: [request.identifier])
+            if isProgress, self.recoveryBody == nil {
+                self.removeNotificationsNow(ids: [request.identifier])
             }
         }
     }
@@ -491,7 +517,7 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
         let plan = DownloadNotificationReconciler.reconcile(delivered: parsed, snapshot: snapshot)
 
         if !plan.removeIdentifiers.isEmpty {
-            removeNotifications(ids: plan.removeIdentifiers)
+            removeNotificationsNow(ids: plan.removeIdentifiers)
         }
 
         if let update = plan.batchSummaryUpdate {

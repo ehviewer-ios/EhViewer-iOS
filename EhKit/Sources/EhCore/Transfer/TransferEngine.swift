@@ -33,12 +33,16 @@ public protocol TransferStore: Sendable {
     /// `EhDB.putDownloadDirname`
     func putDownloadDirname(gid: Int64, dirname: String) throws
     func downloadDirname(gid: Int64) throws -> String?
+    /// 若该目录名在数据库中已归属于某个画廊，返回其 gid（防止跨画廊覆写）
+    func ownerGid(forDirname dirname: String) throws -> Int64?
 
     /// 下载根目录；nil 表示未设置（对应 Android `getDownloadRoot() == null`）
     var downloadRoot: URL? { get }
 }
 
 public extension TransferStore {
+    func ownerGid(forDirname dirname: String) throws -> Int64? { nil }
+
     func downloadBatch() throws -> (items: [TransferDownloadItem], skippedArchives: Int) {
         let all = try downloadItems()
         let items = all.filter(\.canTransferAsGallery)
@@ -142,6 +146,8 @@ public enum TransferError: Error, Sendable, Equatable, LocalizedError {
     case noDownloadLocation
     case store(String)
     case invalidAddress(String)
+    /// 对端拒绝接收（例如发送端未开启“允许对方反向发送”）
+    case peerRejected
 
     public var errorDescription: String? {
         switch self {
@@ -153,6 +159,7 @@ public enum TransferError: Error, Sendable, Equatable, LocalizedError {
         case .noDownloadLocation: return "本机未设置下载目录"
         case let .store(m): return "读取数据失败：\(m)"
         case let .invalidAddress(s): return "无效的地址：\(s)"
+        case .peerRejected: return "对端未开启反向接收"
         }
     }
 }
@@ -235,6 +242,12 @@ public actor TransferEngine {
 
     public var isConnected: Bool { frameSender != nil }
     public var isSending: Bool { sendingKind != nil }
+    private var allowReceiving = true
+
+    /// 控制是否允许接收对端发来的 `SEND` 帧（发送端默认关闭，需显式开启双向接收才放行）
+    public func setAllowReceiving(_ allow: Bool) {
+        allowReceiving = allow
+    }
 
     /// 停止当前发送。对应“停止迁移”（`stopMigration`）
     public func cancelSending() {
@@ -258,7 +271,17 @@ public actor TransferEngine {
                     replyInbox.append(frame)
                 }
             }
+        case WiFiDataHand.error:
+            if sendingKind != nil {
+                failWaiter(TransferError.peerRejected)
+            }
         case WiFiDataHand.send:
+            guard allowReceiving else {
+                emit(.error("已拒绝未授权的接收请求（请在发送端开启“允许对方反向发送”）"))
+                try? await reply(WiFiFrame(messageType: WiFiDataHand.error, dataType: frame.dataType,
+                                           pageIndex: frame.pageIndex, pageSize: frame.pageSize))
+                return
+            }
             await receive(frame)
         default:
             break
@@ -410,7 +433,7 @@ public actor TransferEngine {
         }
     }
 
-    /// 对应 `sendFileChunks`：返回发送的字节数；文件不可读返回 nil
+    /// 对应 `sendFileChunks`：预读下一块以确保文件缩小时仍发出 `lastChunk = true`；文件不可读返回 nil
     private func sendFileChunks(entry: WiFiDownloadMigration.GalleryDirEntry,
                                 meta: WiFiDownloadMigration.FileMeta) async throws -> Int64? {
         guard let url = WiFiDownloadMigration.resolveFileInGallery(entry.url, meta.name),
@@ -420,26 +443,38 @@ public actor TransferEngine {
         let chunkTotal = WiFiDownloadMigration.chunkCount(fileSize: fileLen, chunkSize: chunkSize)
         var chunkIndex: Int32 = 0
         var sent: Int64 = 0
-        while true {
-            try checkCancelled()
-            let data: Data
-            do {
-                guard let d = try handle.read(upToCount: chunkSize), !d.isEmpty else { break }
-                data = d
-            } catch {
-                return chunkIndex == 0 ? nil : sent
-            }
-            let last = chunkIndex + 1 >= chunkTotal
-            try await sendFrame(WiFiFrameCodec.encodeFileChunk(
-                gid: entry.gid, name: meta.name, fileMd5: meta.md5, chunkIndex: chunkIndex,
-                chunkTotal: chunkTotal, data: data, lastChunk: last))
-            chunkIndex += 1
-            sent += Int64(data.count)
+        func readNext() throws -> Data? {
+            guard let d = try handle.read(upToCount: chunkSize), !d.isEmpty else { return nil }
+            return d
         }
-        if chunkIndex == 0 {
+        var current: Data?
+        do {
+            current = try readNext()
+        } catch {
+            return nil
+        }
+        guard current != nil else {
             try await sendFrame(WiFiFrameCodec.encodeFileChunk(
                 gid: entry.gid, name: meta.name, fileMd5: meta.md5, chunkIndex: 0, chunkTotal: 1,
                 data: Data(), lastChunk: true))
+            return 0
+        }
+        while let data = current {
+            try checkCancelled()
+            let next: Data?
+            do {
+                next = try readNext()
+            } catch {
+                return chunkIndex == 0 ? nil : sent
+            }
+            let last = (next == nil)
+            let reportedTotal = last ? (chunkIndex + 1) : max(chunkTotal, chunkIndex + 2)
+            try await sendFrame(WiFiFrameCodec.encodeFileChunk(
+                gid: entry.gid, name: meta.name, fileMd5: meta.md5, chunkIndex: chunkIndex,
+                chunkTotal: reportedTotal, data: data, lastChunk: last))
+            chunkIndex += 1
+            sent += Int64(data.count)
+            current = next
         }
         return sent
     }
@@ -561,6 +596,28 @@ public actor TransferEngine {
             emit(.downloadLocationUnavailable)
             await sendAck(manifest, needed: [])
             return
+        }
+        guard WiFiDownloadMigration.isSafeDirname(manifest.dirname),
+              WiFiDownloadMigration.parseGidFromDirname(manifest.dirname) == manifest.gid else {
+            emit(.error("目录名与画廊编号不符，已跳过：\(manifest.dirname)"))
+            await sendAck(manifest, needed: [])
+            return
+        }
+        if let owner = try? store.ownerGid(forDirname: manifest.dirname), owner != manifest.gid {
+            emit(.error("目录归属冲突，已跳过：\(manifest.dirname)"))
+            await sendAck(manifest, needed: [])
+            return
+        }
+        if let candidate = WiFiDownloadMigration.resolveGalleryDir(root: root, dirname: manifest.dirname),
+           !WiFiDownloadMigration.isSymbolicLink(candidate),
+           WiFiDownloadMigration.isDirectory(candidate, .default) {
+            let siURL = candidate.appendingPathComponent(SpiderNaming.spiderInfoFilename)
+            if let existingInfo = SpiderInfo.read(contentsOf: siURL, includePTokens: false),
+               existingInfo.gid != manifest.gid {
+                emit(.error("目标目录属于其他画廊，已跳过：\(manifest.dirname)"))
+                await sendAck(manifest, needed: [])
+                return
+            }
         }
         guard let ensured = WiFiDownloadMigration.ensureGalleryDir(root: root, dirname: manifest.dirname) else {
             emit(.error("无法创建目录：\(manifest.dirname)"))

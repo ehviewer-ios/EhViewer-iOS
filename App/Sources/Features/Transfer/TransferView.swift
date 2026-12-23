@@ -235,10 +235,16 @@ struct TransferView: View {
                 }
                 .disabled(transfer.isBusy)
             }
+            Toggle("允许对方反向发送", isOn: Binding(
+                get: { transfer.allowReverseReceive },
+                set: { transfer.setAllowReverseReceive($0) }
+            ))
         } header: {
             Text("发送")
         } footer: {
-            if !transfer.isConnected {
+            if transfer.isConnected {
+                Text("默认仅发送数据，不接受对端写入。如需对端反向传回（仅 iOS），请开启“允许对方反向发送”。")
+            } else {
                 Text("让接收端扫描二维码，或在接收端输入上面的地址。发送到 Android 时请先打开本机“个人热点”并让 Android 连接。")
             }
         }
@@ -481,6 +487,10 @@ final class TransferViewModel {
     private(set) var isSending = false
     private(set) var progress: TransferProgress?
     private var receivedArchiveSkips = 0
+    private var receivedDownloadDirty = false
+    private var receivedDirGids: Set<Int64> = []
+    /// 发送端默认只发不收，防止局域网未授权设备静默写入本机数据库或下载目录
+    private(set) var allowReverseReceive = false
     var log: [LogEntry] = []
     var selectedKinds: Set<TransferDataKind> = [.quickSearch, .favorite, .download]
 
@@ -521,15 +531,28 @@ final class TransferViewModel {
 
     private func makeSession(_ model: AppModel) -> TransferSession {
         app = model
-        return TransferSession(database: model.database, downloadRoot: model.activeDownloadDir)
+        return TransferSession(database: model.database, downloadRootProvider: { [weak model] in
+            model?.currentDownloadDirSnapshot()
+        })
+    }
+
+    func setAllowReverseReceive(_ allow: Bool) {
+        allowReverseReceive = allow
+        if let server {
+            Task { await server.setAllowReceiving(allow) }
+        }
     }
 
     func startServer(model: AppModel) async {
-        stop()
+        guard !model.isMigratingDownloads else {
+            model.toast.showError("正在迁移下载存储，请稍后再试")
+            return
+        }
+        stop(resetReverseReceive: false)
         noWiFiAddress = false
         isBusy = true
         defer { isBusy = false }
-        let server = TransferServer(session: makeSession(model))
+        let server = TransferServer(session: makeSession(model), allowReceiving: allowReverseReceive)
         self.server = server
         listen(server.events)
         do {
@@ -564,6 +587,10 @@ final class TransferViewModel {
     }
 
     private func connect(model: AppModel, _ action: (TransferClient) async throws -> Void) async {
+        guard !model.isMigratingDownloads else {
+            model.toast.showError("正在迁移下载存储，请稍后再试")
+            return
+        }
         stop()
         isBusy = true
         defer { isBusy = false }
@@ -631,7 +658,7 @@ final class TransferViewModel {
         if let client { await client.cancelSending() }
     }
 
-    func stop(keepNoWiFiWarning: Bool = false) {
+    func stop(keepNoWiFiWarning: Bool = false, resetReverseReceive: Bool = true) {
         eventTask?.cancel()
         eventTask = nil
         server?.stop()
@@ -643,6 +670,9 @@ final class TransferViewModel {
         peer = nil
         progress = nil
         isSending = false
+        receivedDownloadDirty = false
+        receivedDirGids.removeAll()
+        if resetReverseReceive { allowReverseReceive = false }
     }
 
     private func listen(_ events: AsyncStream<TransferEvent>) {
@@ -660,6 +690,20 @@ final class TransferViewModel {
         if log.count > 100 { log.removeFirst(log.count - 100) }
     }
 
+    private func reloadReceivedDownloads(extraGids: [Int64] = []) {
+        guard let app else { return }
+        let previous = Set(app.downloads.order)
+        app.downloads.reloadFromDatabase()
+        app.downloadTags.refresh(app)
+        let added = Set(app.downloads.order).subtracting(previous)
+        let toReconcile = receivedDirGids.union(added).union(extraGids)
+        receivedDirGids.removeAll()
+        receivedDownloadDirty = false
+        guard !toReconcile.isEmpty else { return }
+        let downloads = app.downloads
+        Task { await downloads.reconcileDownloadFiles(toReconcile) }
+    }
+
     private func handle(_ e: TransferEvent) {
         switch e {
         case let .listening(info):
@@ -669,6 +713,9 @@ final class TransferViewModel {
             Haptics.success()
             append("已连接 \(p)")
         case let .disconnected(reason):
+            if receivedDownloadDirty || !receivedDirGids.isEmpty {
+                reloadReceivedDownloads()
+            }
             if peer != nil { append("连接已断开" + (reason.map { "：\($0)" } ?? ""), error: true) }
             peer = nil
             progress = nil
@@ -678,8 +725,11 @@ final class TransferViewModel {
             }
         case let .progress(p):
             if p.direction == .receiving, p.kind == .download {
+                receivedDownloadDirty = true
                 if p.current == 1 { receivedArchiveSkips = 0 }
                 if p.isDownloadLabelPage {
+                    app?.downloads.reloadFromDatabase()
+                    if p.total > 0, p.current >= p.total { progress = nil }
                     append("已接收下载标签 \(p.itemCount) 个")
                     return
                 }
@@ -688,7 +738,7 @@ final class TransferViewModel {
             if p.direction == .receiving, p.total > 0, p.current >= p.total, p.kind != .downloadDir {
                 progress = nil
                 if p.kind == .download {
-                    app?.downloads.reloadFromDatabase()
+                    reloadReceivedDownloads()
                     if receivedArchiveSkips > 0 {
                         let message = "已跳过 \(receivedArchiveSkips) 个本地压缩包，请从发送设备单独分享原文件"
                         append(message)
@@ -726,6 +776,7 @@ final class TransferViewModel {
                 progress = nil
             }
             append("已接收目录：\(dirname)")
+            receivedDirGids.insert(gid)
             if let downloads = app?.downloads {
                 downloads.reloadFromDatabase()
                 Task { await downloads.reconcileDownloadFiles([gid]) }

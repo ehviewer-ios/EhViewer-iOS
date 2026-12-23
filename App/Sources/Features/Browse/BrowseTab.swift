@@ -67,6 +67,11 @@ struct BrowseTab: View {
         .onAppear {
             if source == nil { source = BrowseSource(launchPage: model.setting(\.launchPage)) }
         }
+        .onChange(of: model.accountSession) { _, _ in
+            if !model.isSignedIn {
+                subscriptionModel.clearForSignOut()
+            }
+        }
         // 外部链接请求打开的页面
         .onChange(of: model.router.pendingRoute, initial: true) { _, route in
             guard let route else { return }

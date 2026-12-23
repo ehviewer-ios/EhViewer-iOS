@@ -180,6 +180,28 @@ enum BackgroundDownloads {
         requestContinuedProcessing(reason: "archiver")
     }
 
+    /// 归档完成、失败、取消或暂停时检查队列是否全部空闲，及时回收后台任务与挂起请求
+    static func archiveQueueDidChange() {
+        guard let model else { return }
+        Task { @MainActor in
+            let hasArchives = await hasActiveArchives(model)
+            let hasActive = model.downloads.hasActiveDownloads || hasArchives
+            if hasActive {
+                refreshStatusState(hasActive: true)
+            } else {
+                await DownloadNotifier.shared.flushPendingNotifications()
+                endBackgroundTask()
+                DownloadNotifier.shared.setRecoveryProgress(nil)
+                cancelRecovery()
+                if #available(iOS 26, *) {
+                    ContinuedDownloadSession.cancelPendingIfIdle()
+                    ContinuedDownloadSession.current?.finishIfIdle()
+                }
+                refreshStatusState(hasActive: false)
+            }
+        }
+    }
+
     /// 更新归档解压导入状态（供系统卡片与下载页总览实时区分“下载中”与“正在解压导入”）
     static func setArchiveImporting(_ gid: Int64, importing: Bool) {
         if importing {
@@ -261,35 +283,44 @@ enum BackgroundDownloads {
     static func didEnterBackground() {
         guard let model else { return }
         model.downloads.enterBackground()
-        Task { @MainActor in
-            let needsArchiveTime = await hasActiveArchives(model)
-            guard UIApplication.shared.applicationState != .active else { return }
-            let needsTime = model.downloads.hasActiveDownloads || needsArchiveTime
-            log("进入后台：\(needsTime ? "有下载" : "无下载")\(isContinuedRunning ? "，持续处理任务运行中" : "")")
-            guard needsTime, finishProcessing == nil else { return }
-            // 提前登记续跑，避免系统结束任务时来不及提交。队列清空时撤销。
+        let needsArchiveTime = model.archiver.hasRunningTasksSnapshot || !status.importingArchiveGids.isEmpty
+        let needsTime = model.downloads.hasActiveDownloads || needsArchiveTime
+        log("进入后台：\(needsTime ? "有下载" : "无下载")\(isContinuedRunning ? "，持续处理任务运行中" : "")")
+        guard needsTime, finishProcessing == nil else { return }
+        // 同步登记后台处理任务并申请有限后台时间，避免进入后台后异步 Task 尚未运行就被系统挂起。
+        schedule()
+        guard backgroundTask == .invalid, !isContinuedRunning else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "download") {
+            // 期间持续处理任务开始运行了：不暂停
+            if isContinuedRunning || finishProcessing != nil || UIApplication.shared.applicationState == .active {
+                endBackgroundTask()
+                return
+            }
+            log("后台时间耗尽，暂停下载并登记后台处理任务")
+            status.state = .suspendedBySystem
+            status.lastSuspendedNotice = "此前在后台时间耗尽已暂停，回到应用后已自动继续"
+            let remainingGalleries = (model.downloads.currentGid == nil ? 0 : 1) + model.downloads.waitList.count
+            let hasArchives = model.archiver.hasRunningTasksSnapshot || !status.importingArchiveGids.isEmpty
+            let remaining = remainingGalleries + (hasArchives ? 1 : 0)
+            model.downloads.backgroundTimeWillExpire()
+            if remaining > 0 {
+                DownloadNotifier.shared.notifyBackgroundSuspended(completed: status.batchCompleted,
+                                                                  total: max(status.batchTotal, remaining))
+            }
             schedule()
-            guard backgroundTask == .invalid, !isContinuedRunning else { return }
-            backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "download") {
-                // 期间持续处理任务开始运行了：不暂停
-                if isContinuedRunning || finishProcessing != nil || UIApplication.shared.applicationState == .active {
-                    endBackgroundTask()
-                    return
-                }
-                log("后台时间耗尽，暂停下载并登记后台处理任务")
-                status.state = .suspendedBySystem
-                status.lastSuspendedNotice = "此前在后台时间耗尽已暂停，回到应用后已自动继续"
-                let remaining = (model.downloads.currentGid == nil ? 0 : 1) + model.downloads.waitList.count
-                model.downloads.backgroundTimeWillExpire()
-                if remaining > 0 {
-                    DownloadNotifier.shared.notifyBackgroundSuspended(completed: status.batchCompleted,
-                                                                      total: max(status.batchTotal, remaining))
-                }
-                schedule()
+            Task { @MainActor in
+                await model.archiver.backgroundTimeWillExpire()
+                await DownloadNotifier.shared.flushPendingNotifications()
                 endBackgroundTask()
             }
-            if backgroundTask != .invalid {
-                limitedMonitor = watchBackgroundQueue(model) { endBackgroundTask() }
+        }
+        if backgroundTask != .invalid {
+            limitedMonitor = watchBackgroundQueue(model) {
+                Task { @MainActor in
+                    await DownloadNotifier.shared.flushPendingNotifications()
+                    cancelRecovery()
+                    endBackgroundTask()
+                }
             }
         }
     }
@@ -301,6 +332,7 @@ enum BackgroundDownloads {
         if let model {
             log("回到前台：\(model.downloads.isSuspended ? "恢复暂停的下载" : "继续")")
             model.downloads.enterForeground()
+            Task { await model.archiver.enterForeground() }
             DownloadNotifier.shared.handleAppDidBecomeActive()
             // 若后台期间任务曾被系统回收，回到前台后立即补交新的持续处理任务
             requestContinuedProcessing(reason: "foreground")
@@ -343,6 +375,7 @@ enum BackgroundDownloads {
             log("持续处理任务接管已暂停的队列")
             model.downloads.resumeSuspendedQueue()
         }
+        Task { await model.archiver.enterForeground() }
     }
 
     /// 没有实时活动时，用同一条静默通知跟踪有限后台时间和系统批准的后台续传。
@@ -387,9 +420,13 @@ enum BackgroundDownloads {
         }
         downloads.enterBackground()
         downloads.resumeSuspendedQueue()
+        Task { await model.archiver.enterForeground() }
         let watcher = watchBackgroundQueue(model) {
-            log("后台处理任务完成")
-            finishOnce(success: true)
+            Task { @MainActor in
+                await DownloadNotifier.shared.flushPendingNotifications()
+                log("后台处理任务完成")
+                finishOnce(success: true)
+            }
         }
         finishProcessing = {
             watcher.cancel()
@@ -405,8 +442,9 @@ enum BackgroundDownloads {
                     return
                 }
                 downloads.backgroundTimeWillExpire()
-                // 到期回调中不等待其他 actor，避免恢复竞态和错过系统的清理时限。
                 schedule()
+                await model.archiver.backgroundTimeWillExpire()
+                await DownloadNotifier.shared.flushPendingNotifications()
                 finishOnce(success: false)
             }
         }
@@ -756,6 +794,7 @@ final class ContinuedDownloadSession {
         }
         let inBackground = UIApplication.shared.applicationState == .background
         BackgroundDownloads.log("持续处理任务：被系统结束（\(inBackground ? "后台" : "前台")），\(lastTitle)，本次接收 \(model.downloads.receivedBytes) B")
+        Self.current = nil
         if inBackground {
             task.updateTitle("后台下载已暂停", subtitle: "进度已保留，打开应用后继续")
             let st = BackgroundDownloads.status
@@ -767,30 +806,43 @@ final class ContinuedDownloadSession {
             model.downloads.backgroundTimeWillExpire()
             DownloadNotifier.shared.notifyBackgroundSuspended(completed: lastCompletedItems, total: lastTotalItems)
             BackgroundDownloads.schedule()
+            let task = self.task
+            let model = self.model
+            Task { @MainActor in
+                await model.archiver.backgroundTimeWillExpire()
+                await DownloadNotifier.shared.flushPendingNotifications()
+                task.setTaskCompleted(success: false)
+            }
         } else {
             task.updateTitle("后台任务已结束", subtitle: "下载在应用内继续")
             BackgroundDownloads.status.state = .idle
+            task.setTaskCompleted(success: false)
         }
-        task.setTaskCompleted(success: false)
-        Self.current = nil
     }
 
     /// 队列空闲时立即收尾，不等待 monitor 下一次 1 秒唤醒
     func finishIfIdle() {
-        guard Self.current === self, !model.downloads.hasActiveDownloads else { return }
+        guard Self.current === self,
+              !model.downloads.hasActiveDownloads,
+              !model.archiver.hasRunningTasksSnapshot,
+              BackgroundDownloads.status.importingArchiveGids.isEmpty else { return }
         monitor?.cancel()
         finish()
     }
 
     private func finish() {
         guard Self.current === self else { return }
+        Self.current = nil
         BackgroundDownloads.log("持续处理任务：下载全部结束")
         task.updateTitle("本轮下载已结束", subtitle: "可在下载页查看结果")
         task.progress.completedUnitCount = DownloadTaskProgress.totalUnits
         BackgroundDownloads.cancelRecovery()
         BackgroundDownloads.status.resetBatch()
-        task.setTaskCompleted(success: true)
-        Self.current = nil
+        let task = self.task
+        Task { @MainActor in
+            await DownloadNotifier.shared.flushPendingNotifications()
+            task.setTaskCompleted(success: true)
+        }
     }
 
     /// 用户在设置中关闭

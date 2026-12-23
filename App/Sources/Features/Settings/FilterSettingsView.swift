@@ -60,6 +60,9 @@ struct FilterSettingsView: View {
         .sheet(isPresented: $showAdd) {
             AddFilterSheet { mode, text in add(mode: mode, text: text) }
         }
+        .onChange(of: model.router.dismissSheetsTick) { _, _ in
+            showAdd = false
+        }
         .onAppear(perform: reload)
     }
 
@@ -210,6 +213,9 @@ struct BlackListSettingsView: View {
         }
         .sheet(isPresented: $showAdd) {
             AddBlackListSheet { name, reason in add(name: name, reason: reason) }
+        }
+        .onChange(of: model.router.dismissSheetsTick) { _, _ in
+            showAdd = false
         }
         .onAppear(perform: reload)
     }

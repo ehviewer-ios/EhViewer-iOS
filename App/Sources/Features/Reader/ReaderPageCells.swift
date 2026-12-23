@@ -28,6 +28,8 @@ protocol ReaderPageCell: UICollectionViewCell {
     func pauseAnimation()
     /// 场景进出后台时暂停 / 恢复动图播放
     func setAnimationPaused(_ paused: Bool)
+    /// 图片解码就绪或动图播放状态变更通知（供阅读器工具栏菜单实时同步）
+    var onVisualStateChanged: ((Int) -> Void)? { get set }
 }
 
 /// cell 读屏信息：作为一个图片元素，标签为“第 n / N 页”，加载中 / 失败时附带状态
@@ -269,6 +271,7 @@ final class ReaderPagerCell: UICollectionViewCell, ReaderPageCell, UIScrollViewD
     var totalPages = 0 { didSet { if totalPages != oldValue { refreshAccessibility() } } }
     var pageActions: [UIAccessibilityCustomAction] = [] { didSet { refreshAccessibility() } }
     var accessibilityScrollHandler: ((UIAccessibilityScrollDirection) -> Bool)?
+    var onVisualStateChanged: ((Int) -> Void)?
     var displayedImage: UIImage? { imageView.image }
     var canPlayAnimation: Bool { slot.isAnimatedImage && !slot.isAnimating }
     var isAnimating: Bool { slot.isAnimatedImage && slot.isAnimating }
@@ -276,11 +279,13 @@ final class ReaderPagerCell: UICollectionViewCell, ReaderPageCell, UIScrollViewD
     func playAnimation() {
         manualAnimation = true
         slot.startAnimation(in: imageView, force: true)
+        onVisualStateChanged?(page)
     }
 
     func pauseAnimation() {
         manualAnimation = false
         slot.stopAnimation()
+        onVisualStateChanged?(page)
     }
 
     func setAnimationPaused(_ paused: Bool) {
@@ -289,6 +294,7 @@ final class ReaderPagerCell: UICollectionViewCell, ReaderPageCell, UIScrollViewD
         } else if isDisplayed, slot.hasImage {
             slot.startAnimation(in: imageView, force: manualAnimation)
         }
+        onVisualStateChanged?(page)
     }
 
     override func accessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
@@ -334,6 +340,7 @@ final class ReaderPagerCell: UICollectionViewCell, ReaderPageCell, UIScrollViewD
         onUserZoom = nil
         pageActions = []
         accessibilityScrollHandler = nil
+        onVisualStateChanged = nil
     }
 
     func configure(page: Int, state: PageState, options: Options, decoder: ReaderImageDecoder) {
@@ -378,6 +385,7 @@ final class ReaderPagerCell: UICollectionViewCell, ReaderPageCell, UIScrollViewD
         isDisplayed = true
         update(state: state)
         if slot.hasImage { slot.startAnimation(in: imageView) }
+        onVisualStateChanged?(page)
     }
 
     func didEndDisplay() {
@@ -398,6 +406,7 @@ final class ReaderPagerCell: UICollectionViewCell, ReaderPageCell, UIScrollViewD
         zoomView.contentSize = .zero
         zoomView.contentInset = .zero
         statusView.isHidden = false
+        onVisualStateChanged?(page)
     }
 
     private func loadImage(_ url: URL) {
@@ -421,6 +430,7 @@ final class ReaderPagerCell: UICollectionViewCell, ReaderPageCell, UIScrollViewD
         applyInitialZoom()
         if isDisplayed { slot.startAnimation(in: imageView) }
         refreshAccessibility()
+        onVisualStateChanged?(page)
     }
 
     override func layoutSubviews() {
@@ -570,6 +580,7 @@ final class ReaderStripCell: UICollectionViewCell, ReaderPageCell {
     var totalPages = 0 { didSet { if totalPages != oldValue { refreshAccessibility() } } }
     var pageActions: [UIAccessibilityCustomAction] = [] { didSet { refreshAccessibility() } }
     var accessibilityScrollHandler: ((UIAccessibilityScrollDirection) -> Bool)?
+    var onVisualStateChanged: ((Int) -> Void)?
     var displayedImage: UIImage? { imageView.image }
     var canPlayAnimation: Bool { slot.isAnimatedImage && !slot.isAnimating }
     var isAnimating: Bool { slot.isAnimatedImage && slot.isAnimating }
@@ -577,11 +588,13 @@ final class ReaderStripCell: UICollectionViewCell, ReaderPageCell {
     func playAnimation() {
         manualAnimation = true
         slot.startAnimation(in: imageView, force: true)
+        onVisualStateChanged?(page)
     }
 
     func pauseAnimation() {
         manualAnimation = false
         slot.stopAnimation()
+        onVisualStateChanged?(page)
     }
 
     func setAnimationPaused(_ paused: Bool) {
@@ -590,6 +603,7 @@ final class ReaderStripCell: UICollectionViewCell, ReaderPageCell {
         } else if isDisplayed, slot.hasImage {
             slot.startAnimation(in: imageView, force: manualAnimation)
         }
+        onVisualStateChanged?(page)
     }
 
     override func accessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
@@ -630,6 +644,7 @@ final class ReaderStripCell: UICollectionViewCell, ReaderPageCell {
         onRetry = nil
         pageActions = []
         accessibilityScrollHandler = nil
+        onVisualStateChanged = nil
     }
 
     func configure(page: Int, state: PageState, policy: ReaderImageDecoder.Policy, decoder: ReaderImageDecoder) {
@@ -655,6 +670,7 @@ final class ReaderStripCell: UICollectionViewCell, ReaderPageCell {
         isDisplayed = true
         update(state: state)
         if slot.hasImage { slot.startAnimation(in: imageView) }
+        onVisualStateChanged?(page)
     }
 
     func didEndDisplay() {
@@ -668,6 +684,7 @@ final class ReaderStripCell: UICollectionViewCell, ReaderPageCell {
         manualAnimation = false
         imageView.image = nil
         statusView.isHidden = false
+        onVisualStateChanged?(page)
     }
 
     private func loadImage(_ url: URL) {
@@ -679,6 +696,7 @@ final class ReaderStripCell: UICollectionViewCell, ReaderPageCell {
             self.statusView.isHidden = true
             if self.isDisplayed { self.slot.startAnimation(in: self.imageView) }
             self.refreshAccessibility()
+            self.onVisualStateChanged?(page)
         }, onFailure: { [weak self] in
             guard let self, self.page == page else { return }
             self.statusView.showDecodeFailure(page: page)

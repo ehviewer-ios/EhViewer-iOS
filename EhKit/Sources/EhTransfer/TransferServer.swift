@@ -26,12 +26,21 @@ public final class TransferServer: @unchecked Sendable {
     private var listener: NWListener?
     private var current: TransferConnection?
     private var connectionTask: Task<Void, Never>?
+    private var allowReceiving: Bool
 
-    public init(session: TransferSession, port: UInt16 = TransferEndpoint.defaultPort, bonjourName: String? = nil) {
+    public init(session: TransferSession, port: UInt16 = TransferEndpoint.defaultPort,
+                bonjourName: String? = nil, allowReceiving: Bool = false) {
         self.session = session
         self.port = port
         self.bonjourName = bonjourName
+        self.allowReceiving = allowReceiving
         (events, continuation) = AsyncStream.makeStream(of: TransferEvent.self, bufferingPolicy: .bufferingNewest(256))
+    }
+
+    /// 切换是否允许已连接的对端反向发送数据
+    public func setAllowReceiving(_ allow: Bool) async {
+        lock.withLock { allowReceiving = allow }
+        await session.engine.setAllowReceiving(allow)
     }
 
     deinit {
@@ -43,6 +52,8 @@ public final class TransferServer: @unchecked Sendable {
     public func start() async throws -> ServerInfo {
         stop()
         let cont = continuation
+        let allow = lock.withLock { allowReceiving }
+        await session.engine.setAllowReceiving(allow)
         await session.engine.setEventHandler { cont.yield($0) }
 
         let params = NWParameters.tcp

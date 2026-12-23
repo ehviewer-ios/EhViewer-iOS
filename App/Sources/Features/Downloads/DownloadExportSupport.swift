@@ -70,6 +70,11 @@ enum DownloadCBZExportHelper {
 
     /// 生成单本临时 CBZ（用于系统分享面板：AirDrop / 保存到文件 / 用其他阅读器打开）
     static func prepareSingleShare(_ info: DownloadInfo, model: AppModel) async throws -> SharedCBZFile {
+        guard !model.isMigratingDownloads else {
+            throw DownloadStorageMigrator.MigrationError.busy
+        }
+        model.beginStorageOperation()
+        defer { model.endStorageOperation() }
         guard let item = buildItems(from: [info], model: model).first else {
             throw SpiderImportError.noImages
         }
@@ -282,6 +287,10 @@ struct CBZExportSheet: View {
 
     private func startExport(to folderURL: URL) {
         errorMessage = nil
+        guard !model.isMigratingDownloads else {
+            errorMessage = DownloadStorageMigrator.MigrationError.busy.localizedDescription
+            return
+        }
         let items = DownloadCBZExportHelper.buildItems(from: request.infos, model: model)
         guard !items.isEmpty else {
             errorMessage = "没有找到可导出的本地图片文件。"
@@ -298,6 +307,8 @@ struct CBZExportSheet: View {
 
         progress = CBZExportProgress(current: 0, total: items.count, currentTitle: "准备中…")
         exportTask = Task {
+            model.beginStorageOperation()
+            defer { model.endStorageOperation() }
             let scoped = folderURL.startAccessingSecurityScopedResource()
             defer { if scoped { folderURL.stopAccessingSecurityScopedResource() } }
 

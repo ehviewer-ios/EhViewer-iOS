@@ -89,18 +89,25 @@ public enum ArchiveExtractor {
         return imageIndex
     }
 
-    /// 对应 `resolveImportRoot`：当前层没有图片且只有一个子目录时向下钻取
+    /// 判断是否为符号链接（避免递归循环与越权读取）
+    static func isSymbolicLink(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+    }
+
+    /// 对应 `resolveImportRoot`：当前层没有图片且只有一个子目录时向下钻取（跳过隐藏项、`__MACOSX` 与符号链接）
     public static func resolveImportRoot(_ dir: URL, fileManager: FileManager = .default) -> URL? {
-        guard ImageFiles.isDirectory(dir, fileManager: fileManager),
-              let children = try? fileManager.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return nil }
+        guard !isSymbolicLink(dir), ImageFiles.isDirectory(dir, fileManager: fileManager),
+              let children = try? fileManager.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isSymbolicLinkKey]) else { return nil }
         var hasImage = false
         var onlySubdir: URL?
         var subdirCount = 0
         for child in children {
+            let name = child.lastPathComponent
+            if name.hasPrefix(".") || name == "__MACOSX" || isSymbolicLink(child) { continue }
             if ImageFiles.isDirectory(child, fileManager: fileManager) {
                 onlySubdir = child
                 subdirCount += 1
-            } else if ImageFiles.isSupportedImageName(child.lastPathComponent) {
+            } else if ImageFiles.isSupportedImageName(name) {
                 hasImage = true
             }
         }
@@ -109,15 +116,18 @@ public enum ArchiveExtractor {
         return dir
     }
 
-    /// 对应 `collectImageFiles`：递归收集图片（未排序）
+    /// 对应 `collectImageFiles`：递归收集图片（未排序，跳过隐藏项、`__MACOSX` 与符号链接）
     public static func collectImageFiles(_ root: URL, fileManager: FileManager = .default) -> [URL] {
+        guard !isSymbolicLink(root) else { return [] }
         var out: [URL] = []
         func walk(_ dir: URL) {
-            guard let children = try? fileManager.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
+            guard let children = try? fileManager.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isSymbolicLinkKey]) else { return }
             for child in children {
+                let name = child.lastPathComponent
+                if name.hasPrefix(".") || name == "__MACOSX" || isSymbolicLink(child) { continue }
                 if ImageFiles.isDirectory(child, fileManager: fileManager) {
                     walk(child)
-                } else if ImageFiles.isSupportedImageName(child.lastPathComponent) {
+                } else if ImageFiles.isSupportedImageName(name) {
                     out.append(child)
                 }
             }

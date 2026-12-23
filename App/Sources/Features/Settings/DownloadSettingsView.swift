@@ -74,6 +74,10 @@ struct DownloadSettingsView: View {
         .navigationTitle("下载")
         .navigationBarTitleDisplayMode(.inline)
         .task { labels = (try? model.database.allDownloadLabels().compactMap(\.label)) ?? [] }
+        .onChange(of: model.router.dismissSheetsTick) { _, _ in
+            downloadReport = nil
+            showRedundancy = false
+        }
     }
 
     // MARK: 下载位置与隐私

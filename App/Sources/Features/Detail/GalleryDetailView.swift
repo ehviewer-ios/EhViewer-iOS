@@ -67,9 +67,14 @@ struct GalleryDetailView: View {
                 SignInSheet()
             }
         }
-        .onChange(of: model.isSignedIn) { _, signedIn in
-            // 登录后重新加载，取得 apikey 等
-            if signedIn { Task { await vm.load(model) } }
+        .onChange(of: model.accountSession) { _, _ in
+            if !model.isSignedIn, sheet == .rating || sheet == .archive {
+                sheet = nil
+            }
+            vm.syncAccountAndSite(model)
+        }
+        .onChange(of: model.site) { _, _ in
+            vm.syncAccountAndSite(model)
         }
         .alert("需要登录", isPresented: Binding(get: { signInPrompt != nil }, set: { if !$0 { signInPrompt = nil } })) {
             Button("登录") { sheet = .signIn }

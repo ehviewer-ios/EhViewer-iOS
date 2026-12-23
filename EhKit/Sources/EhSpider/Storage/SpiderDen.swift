@@ -220,8 +220,17 @@ public final class SpiderDen: @unchecked Sendable {
             throw EhError.other("写入失败：下载目录不可用")
         }
         let dst = dir.appendingPathComponent(SpiderNaming.imageFilename(index: index, extension: SpiderNaming.fixExtension(ext)))
-        // 临时文件和下载目录位于同一卷。替换成功后再清理旧扩展名。
-        guard rename(temp.path, dst.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        // 优先原子 rename；跨卷（EXDEV）时复制到目标目录临时文件再原子替换。替换成功后再清理旧扩展名。
+        if rename(temp.path, dst.path) != 0 {
+            guard errno == EXDEV else { throw CocoaError(.fileWriteUnknown) }
+            let staging = dir.appendingPathComponent(".tmp-\(UUID().uuidString)")
+            try fileManager.copyItem(at: temp, to: staging)
+            guard rename(staging.path, dst.path) == 0 else {
+                try? fileManager.removeItem(at: staging)
+                throw CocoaError(.fileWriteUnknown)
+            }
+            try? fileManager.removeItem(at: temp)
+        }
         for name in SpiderNaming.imageFilenameCandidates(index: index) where name != dst.lastPathComponent {
             try? fileManager.removeItem(at: dir.appendingPathComponent(name))
         }
@@ -233,9 +242,13 @@ public final class SpiderDen: @unchecked Sendable {
     public func commit(_ index: Int, tempFile: URL, extension ext: String) throws -> URL {
         switch mode {
         case .read:
-            if shouldSyncDownloadWhileReading, ensureDownloadDirExists(),
-               let u = try? commitToDownloadDir(index, tempFile, ext) {
-                return u
+            // 若该页原本已存在于下载目录（如在已下载画廊中执行“刷新本页”），须原子覆盖下载目录并清缓存，
+            // 否则 fileURL(for:) 仍会优先返回下载目录中的旧图。
+            if findInDownloadDir(index) != nil || (shouldSyncDownloadWhileReading && ensureDownloadDirExists()) {
+                if let u = try? commitToDownloadDir(index, tempFile, ext) {
+                    _ = cache?.remove(cacheKey(index))
+                    return u
+                }
             }
             guard let cache else { throw EhError.other("写入失败：缓存不可用") }
             return try cache.put(cacheKey(index), movingFileAt: tempFile)

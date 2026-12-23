@@ -23,10 +23,12 @@ final class ArchiveTasksModel {
         app = model
         let archiver = model.archiver
         let events = archiver.events
-        let gids = await archiver.activeGids
+        let gids = Set(await archiver.activeGids).union(BackgroundDownloads.status.importingArchiveGids)
         var snapshot: [Item] = []
         for gid in gids.sorted() {
-            snapshot.append(Item(gid: gid, progress: await archiver.progress(gid: gid)))
+            let p = await archiver.progress(gid: gid)
+            let importing = await archiver.isImporting(gid: gid) || BackgroundDownloads.status.importingArchiveGids.contains(gid)
+            snapshot.append(Item(gid: gid, progress: p, importing: importing))
         }
         // 保留失败项（同时合入本会话在切入下载页前已发生的归档失败，便于点击失败通知进来后可见）
         var failedItems = items.filter { $0.error != nil && !gids.contains($0.gid) }

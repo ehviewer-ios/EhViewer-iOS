@@ -131,7 +131,7 @@ public final class EhSettings: @unchecked Sendable {
         public static let cbzExportGroupByLabel = "ios_cbz_export_group_by_label"
     }
 
-    /// 未移植或不宜跨设备迁移的 Android 专属 key
+    /// 未移植或不宜跨设备迁移的 Android 专属及 iOS 本机内部 key
     public static let omittedAndroidKeys: [String] = [
         "apply_nav_bar_theme_color", // Android 导航栏着色
         "media_scan", // MediaStore 扫描 / .nomedia
@@ -141,7 +141,40 @@ public final class EhSettings: @unchecked Sendable {
         "security", // Android 图案锁
         "is_login", "need_sign_in", "display_name", "avatar", // 本机登录态与账号信息
         "proxy_type", "proxy_ip", "proxy_port", // Android 本机代理地址
+        // iOS 本机存储、应用锁与调试开关（防止被外部 XML 覆盖）
+        Key.hideDownloadFiles, Key.storagePrivacyInitialized, Key.hideStorageBannerDismissed,
+        Key.cbzExportNaming, Key.cbzExportGroupByLabel,
+        "app_lock_grace_seconds", "ehviewer_custom_hosts", "download_hide_lockscreen_titles",
+        "EHDisableImages", "EHOpenURL",
     ]
+
+    /// 允许从 Android 偏好 XML 导入到 iOS 的设置键白名单
+    public static let portableAndroidKeys: Set<String> = {
+        var keys: Set<String> = [
+            Key.removeImageFiles,
+            Key.theme, Key.themeAutoSwitch, Key.gallerySite, Key.launchPage, Key.listMode,
+            Key.detailSize, Key.thumbSize, Key.thumbResolution, Key.fixThumbUrl,
+            Key.showJpnTitle, Key.showGalleryPages, Key.showTagTranslations,
+            Key.defaultCategories, Key.excludedTagNamespaces, Key.excludedLanguages,
+            Key.cellularNetworkWarning, Key.showGalleryComment, Key.showGalleryRating,
+            Key.showEhEvents, Key.showEhLimits, Key.showReadProgress, Key.historyInfoSize,
+            Key.screenRotation, Key.readingRefreshRate, Key.readingDirection,
+            Key.pageScaling, Key.startPosition, Key.startTransferTime, Key.keepScreenOn,
+            Key.showClock, Key.showProgress, Key.showBattery, Key.showPageInterval,
+            Key.volumePage, Key.reverseVolumePage, Key.readingFullscreen,
+            Key.customScreenLightness, Key.screenLightness,
+            Key.secSecurity,
+            Key.syncDownloadWhileReading, Key.recentDownloadLabel, Key.hasDefaultDownloadLabel,
+            Key.defaultDownloadLabel, Key.multiThreadDownload, Key.preloadImage,
+            Key.imageResolution, Key.downloadOriginImage, Key.downloadDelay, Key.downloadTimeout,
+            Key.downloadOrderAsc, Key.downloadListPagination, Key.dragDownloadGallery,
+            Key.recentFavCat, Key.defaultFavSlot,
+            Key.saveParseErrorBody, Key.saveCrashLog, Key.readCacheSize,
+            Key.builtInHosts, Key.builtExHosts, Key.appLanguage, Key.doH, Key.domainFronting,
+        ]
+        for i in 0..<10 { keys.insert(Key.favCat(i)) }
+        return keys
+    }()
 
     // MARK: - 枚举
 

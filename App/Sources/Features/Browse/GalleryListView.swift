@@ -81,7 +81,7 @@ struct GalleryListView: View {
                 }
             }
             .onChange(of: model.site) { _, _ in
-                vm.apply(vm.builder)
+                vm.syncSite(model)
             }
             .onChange(of: model.router.dismissSheetsTick) { _, _ in
                 sheet = nil

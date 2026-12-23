@@ -40,6 +40,7 @@ final class GalleryListModel {
     @ObservationIgnored private var isRefreshing = false
     @ObservationIgnored private var loadingMore = false
     @ObservationIgnored private var accountSession: UUID?
+    @ObservationIgnored private var loadedSite: EhSite?
 
     init(builder: ListUrlBuilder) {
         base = builder
@@ -99,12 +100,40 @@ final class GalleryListModel {
 
     func start(_ model: AppModel) {
         app = model
-        let previous = accountSession
+        let firstStart = accountSession == nil
+        let sessionChanged = accountSession != nil && accountSession != model.accountSession
+        let siteChanged = loadedSite != nil && loadedSite != model.site
         accountSession = model.accountSession
-        if let previous {
-            guard previous != model.accountSession, builder.mode == .subscription else { return }
+        loadedSite = model.site
+        if !firstStart && !sessionChanged && !siteChanged { return }
+        if sessionChanged || siteChanged {
             resetContent()
         }
+        if builder.mode == .subscription, !model.isSignedIn {
+            lastError = EhError.notSignedIn
+            phase = .failed
+            return
+        }
+        Task { await refresh() }
+    }
+
+    /// 退出登录时立即清空订阅页等依赖账号的缓存列表（即使视图当前未挂载）
+    func clearForSignOut() {
+        accountSession = nil
+        resetContent()
+        if builder.mode == .subscription {
+            lastError = EhError.notSignedIn
+            phase = .failed
+        }
+    }
+
+    /// 站点切换时同步重置并重新加载（与 start 协作，避免重复请求）
+    func syncSite(_ model: AppModel) {
+        app = model
+        guard loadedSite != model.site else { return }
+        loadedSite = model.site
+        accountSession = model.accountSession
+        resetContent()
         if builder.mode == .subscription, !model.isSignedIn {
             lastError = EhError.notSignedIn
             phase = .failed
@@ -183,9 +212,10 @@ final class GalleryListModel {
             }
             return s
         case .tag:
-            // 例如 female:"big breasts$" -> female:big breasts
+            // 例如 female:"big breasts$" -> female:big breasts，f:"sole female$" -> female:sole female
             if let colon = s.firstIndex(of: ":") {
-                let ns = String(s[..<colon])
+                let rawNs = String(s[..<colon]).trimmingCharacters(in: .whitespaces)
+                let ns = TagTranslation.prefixToNamespace(rawNs.lowercased() + ":") ?? rawNs
                 var body = String(s[s.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
                 if body.hasPrefix("\""), body.hasSuffix("\""), body.count >= 2 {
                     body = String(body.dropFirst().dropLast())
@@ -272,6 +302,8 @@ final class GalleryListModel {
         guard phase == .loaded, !isRefreshing, !isLoadingPrevious, canLoadPrevious, let app else { return }
         isLoadingPrevious = true
         let gen = generation
+        let session = app.accountSession
+        let site = app.site
         Task {
             defer { if gen == generation { isLoadingPrevious = false } }
             let url: String
@@ -282,15 +314,15 @@ final class GalleryListModel {
             } else {
                 var b = builder
                 b.pageIndex = firstPage - 1
-                url = b.build(site: app.site)
+                url = b.build(site: site)
                 page = firstPage - 1
             }
             do {
                 let r = try await app.api.getGalleryList(url: url)
-                guard gen == generation else { return }
+                guard gen == generation, session == app.accountSession, site == app.site else { return }
                 apply(result: r, kind: .prepend, page: page)
             } catch {
-                guard gen == generation, !(error is CancellationError) else { return }
+                guard gen == generation, session == app.accountSession, site == app.site, !(error is CancellationError) else { return }
                 app.toast.error(error)
             }
         }
@@ -366,6 +398,20 @@ final class GalleryListModel {
         guard let app else { return }
         generation += 1
         let gen = generation
+        let session = app.accountSession
+        let site = app.site
+        accountSession = session
+        loadedSite = site
+        if builder.mode == .subscription, !app.isSignedIn {
+            isRefreshing = false
+            loadingMore = false
+            isLoadingPrevious = false
+            items = []
+            gids = []
+            lastError = EhError.notSignedIn
+            phase = .failed
+            return
+        }
         isRefreshing = true
         loadingMore = false
         isLoadingPrevious = false
@@ -378,9 +424,9 @@ final class GalleryListModel {
                                                   osc: builder.onlySearchCovers,
                                                   se: builder.showExpunged)
             } else {
-                r = try await app.api.getGalleryList(url: url ?? builder.build(site: app.site))
+                r = try await app.api.getGalleryList(url: url ?? builder.build(site: site))
             }
-            guard gen == generation else { return }
+            guard gen == generation, session == app.accountSession, site == app.site else { return }
             isRefreshing = false
             apply(result: r, kind: .replace, page: page)
             // 第一页被过滤器全部滤掉时自动加载后续页面
@@ -390,7 +436,7 @@ final class GalleryListModel {
                 await loadNext(gen: gen, autoContinue: 1)
             }
         } catch {
-            guard gen == generation else { return }
+            guard gen == generation, session == app.accountSession, site == app.site else { return }
             isRefreshing = false
             guard !(error is CancellationError) else { return }
             lastError = error
@@ -404,6 +450,8 @@ final class GalleryListModel {
 
     private func loadNext(gen: Int, autoContinue: Int) async {
         guard let app else { return }
+        let session = app.accountSession
+        let site = app.site
         let url: String
         let page = lastPage + 1
         if pages == -1 {
@@ -411,11 +459,11 @@ final class GalleryListModel {
         } else {
             var b = builder
             b.pageIndex = page
-            url = b.build(site: app.site)
+            url = b.build(site: site)
         }
         do {
             let r = try await app.api.getGalleryList(url: url)
-            guard gen == generation else { return }
+            guard gen == generation, session == app.accountSession, site == app.site else { return }
             let added = apply(result: r, kind: .append, page: page)
             loadingMore = false
             if r.galleryInfoList.isEmpty, pages != -1, r.pages == 0 {
@@ -430,7 +478,7 @@ final class GalleryListModel {
                 await loadNext(gen: gen, autoContinue: autoContinue + 1)
             }
         } catch {
-            guard gen == generation else { return }
+            guard gen == generation, session == app.accountSession, site == app.site else { return }
             loadingMore = false
             if error is CancellationError {
                 footer = .idle
