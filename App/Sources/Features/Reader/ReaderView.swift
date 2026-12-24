@@ -33,6 +33,12 @@ struct ReaderView: View {
             }
             ReaderChrome(vm: vm, config: config, showSettings: $showSettings, close: close)
                 .opacity(max(0, 1 - vm.dismissProgress * 3))
+            if let originSave = vm.originSaveState {
+                ReaderOriginSaveOverlay(state: originSave) {
+                    vm.cancelOriginSave()
+                }
+                .transition(.opacity)
+            }
             if showGuide {
                 ReaderTapGuide(direction: config.direction) {
                     model.binding(\.guideGallery).wrappedValue = false
@@ -43,9 +49,15 @@ struct ReaderView: View {
         .preferredColorScheme(.dark)
         .statusBarHidden(immersive)
         .persistentSystemOverlays(immersive ? .hidden : .automatic)
-        // 读屏双指 Z 字手势关闭（工具栏获得焦点时也有效）
+        // 读屏双指 Z 字手势关闭（原图获取中优先取消原图下载）
         .accessibilityElement(children: .contain)
-        .accessibilityAction(.escape) { close() }
+        .accessibilityAction(.escape) {
+            if vm.originSaveState != nil {
+                vm.cancelOriginSave()
+            } else {
+                close()
+            }
+        }
         .onAppear { vm.closeAction = close }
         .onReceive(NotificationCenter.default.publisher(for: UIAccessibility.voiceOverStatusDidChangeNotification)) { _ in
             if UIAccessibility.isVoiceOverRunning { vm.showChrome = true }
@@ -162,6 +174,85 @@ private struct ReaderPageActions: View {
         Button { vm.copyImage(page) } label: { Label("复制图片", systemImage: "doc.on.doc") }
             .disabled(!loaded)
         Button { vm.refresh(page) } label: { Label("刷新本页", systemImage: "arrow.clockwise") }
+        if vm.canSaveOrigin {
+            Divider()
+            Button { vm.saveOriginToPhotos(page) } label: {
+                Label("保存原图到相册", systemImage: "photo.badge.arrow.down")
+            }
+            .disabled(vm.originSaveState != nil)
+            Button { vm.shareOrigin(page, sourceRect: vm.moreButtonFrame) } label: {
+                Label("分享原图", systemImage: "square.and.arrow.up.on.square")
+            }
+            .disabled(vm.originSaveState != nil)
+        }
+    }
+}
+
+/// 单页站点原图获取/下载进度浮层（可随时取消，同时阻止误触翻页）
+private struct ReaderOriginSaveOverlay: View {
+    let state: ReaderViewModel.OriginSaveState
+    let cancel: () -> Void
+
+    private var byteSubtitle: String? {
+        guard state.receivedBytes > 0 else { return nil }
+        let received = ByteCountFormatter.string(fromByteCount: state.receivedBytes, countStyle: .file)
+        if let total = state.totalBytes, total > 0 {
+            let totalStr = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+            return "\(received) / \(totalStr)"
+        }
+        return received
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.45)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+            VStack(spacing: 12) {
+                Text(state.progress == nil ? "正在获取原图…" : "正在下载原图…")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                Text("第 \(state.page + 1) 页")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let progress = state.progress {
+                    VStack(spacing: 6) {
+                        ProgressView(value: progress)
+                            .tint(.white)
+                        HStack {
+                            if let byteSubtitle {
+                                Text(byteSubtitle)
+                            }
+                            Spacer()
+                            Text("\(Int((progress * 100).rounded()))%")
+                        }
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    }
+                    .frame(width: 200)
+                } else {
+                    ProgressView()
+                        .controlSize(.regular)
+                        .tint(.white)
+                    if let byteSubtitle {
+                        Text(byteSubtitle)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Button(role: .cancel, action: cancel) {
+                    Text("取消")
+                        .frame(minWidth: 88, minHeight: 36)
+                }
+                .buttonStyle(.bordered)
+                .padding(.top, 4)
+            }
+            .padding(20)
+            .frame(minWidth: 230)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.isModal)
     }
 }
 

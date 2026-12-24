@@ -699,6 +699,173 @@ import Testing
         try db.putDownloadDirname(gid: 103, dirname: "")
         #expect(loc.findDownloadDirname(gid: 103) == nil)
     }
+
+    // MARK: - 单页站点原图保存（对应 Android SpiderQueen.saveOrigin）
+
+    @Test func fetchOriginImageSuccessAndIsolatedFromReadCache() async throws {
+        let dirs = TestDirs()
+        defer { dirs.cleanup() }
+        let provider = FakeProvider(gid: 501, pages: 3)
+        let fullimg = "https://e-hentai.org/fullimg/501/1/origin.png"
+        let originTarget = "https://origin.example/h/501-1.png"
+        let pngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) + Data("origin-data".utf8)
+        provider.with { p in
+            p.originImageURLs[0] = fullimg
+            p.skipHathKeys[0] = "skip123"
+            p.resolvedOriginURLs[fullimg + "?nl=skip123"] = originTarget
+            p.customDownloads[originTarget] = { fileURL, progress in
+                try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try pngBytes.write(to: fileURL)
+                progress?(Int64(pngBytes.count / 2), Int64(pngBytes.count))
+                progress?(Int64(pngBytes.count), Int64(pngBytes.count))
+                return ImageDownloadResult(finalURL: originTarget, statusCode: 200, mimeType: "image/png",
+                                           contentLength: Int64(pngBytes.count), receivedBytes: Int64(pngBytes.count))
+            }
+        }
+
+        let loader = GalleryLoader(galleryInfo: galleryInfo(501), environment: dirs.environment(provider))
+        await loader.start()
+        let ready = await eventuallyAsync { await loader.pageCount == 3 }
+        #expect(ready)
+
+        let outDir = dirs.root.appendingPathComponent("origin-out", isDirectory: true)
+        let progressEvents = LockedBox<[(Int64, Int64?)]>([])
+        let result = await loader.fetchOriginImage(at: 0, to: outDir, filename: "501-tok501-00000001") { received, total in
+            progressEvents.withLock { $0.append((received, total)) }
+        }
+
+        guard case let .saved(url, ext) = result else {
+            Issue.record("期望成功保存原图，实际：\(result)")
+            return
+        }
+        #expect(ext == ".png")
+        #expect(url.lastPathComponent == "501-tok501-00000001.png")
+        #expect(try Data(contentsOf: url) == pngBytes)
+        #expect(!progressEvents.get.isEmpty)
+        // 验证拼接了 nl 且 referer 为单页地址
+        let calls = provider.with { $0.originResolveCalls }
+        #expect(calls.count == 1)
+        #expect(calls[0].url == fullimg + "?nl=skip123")
+        #expect(calls[0].referer.contains("/s/\(FakeProvider.pToken(0))/501-1"))
+        // 不污染阅读缓存与页状态
+        #expect(await loader.state(of: 0) == .none)
+        #expect(!loader.den.contains(0))
+        await loader.stop()
+    }
+
+    @Test func fetchOriginImageAlreadyOriginalAndInsufficientGP() async {
+        let dirs = TestDirs()
+        defer { dirs.cleanup() }
+        let provider = FakeProvider(gid: 502, pages: 3)
+        let fullimg = "https://e-hentai.org/fullimg/502/2/origin.jpg?foo=1"
+        provider.with { p in
+            // 第 0 页无 originImageUrl
+            p.originImageURLs[1] = fullimg
+            p.skipHathKeys[1] = "" // skipHathKey 为空时不追加 nl
+            p.resolvedOriginURLs[fullimg] = nil // 无 Location 表示 GP 不足
+        }
+
+        let loader = GalleryLoader(galleryInfo: galleryInfo(502), environment: dirs.environment(provider))
+        await loader.start()
+        #expect(await eventuallyAsync { await loader.pageCount == 3 })
+
+        let outDir = dirs.root.appendingPathComponent("origin-out", isDirectory: true)
+        #expect(await loader.fetchOriginImage(at: 0, to: outDir) == .alreadyOriginal)
+        #expect(await loader.fetchOriginImage(at: 1, to: outDir) == .failed(SpiderMessages.insufficientGP))
+        let calls = provider.with { $0.originResolveCalls }
+        #expect(calls.count == 1)
+        #expect(calls[0].url == fullimg)
+        await loader.stop()
+    }
+
+    @Test func fetchOriginImageCancelledCleansPartFile() async {
+        let dirs = TestDirs()
+        defer { dirs.cleanup() }
+        let provider = FakeProvider(gid: 503, pages: 2)
+        let fullimg = "https://e-hentai.org/fullimg/503/1/origin.png"
+        let originTarget = "https://origin.example/h/503-1.png"
+        let entered = AsyncGate()
+        let block = AsyncGate()
+        provider.with { p in
+            p.originImageURLs[0] = fullimg
+            p.skipHathKeys[0] = "k1"
+            p.resolvedOriginURLs[fullimg + "?nl=k1"] = originTarget
+            p.customDownloads[originTarget] = { fileURL, _ in
+                try Data("partial".utf8).write(to: fileURL)
+                await entered.release()
+                try await withTaskCancellationHandler {
+                    await block.wait()
+                    try Task.checkCancellation()
+                } onCancel: {
+                    Task { await block.release() }
+                }
+                return ImageDownloadResult(finalURL: originTarget, statusCode: 200, mimeType: "image/png",
+                                           contentLength: 100, receivedBytes: 7)
+            }
+        }
+
+        let loader = GalleryLoader(galleryInfo: galleryInfo(503), environment: dirs.environment(provider))
+        await loader.start()
+        #expect(await eventuallyAsync { await loader.pageCount == 2 })
+
+        let outDir = dirs.root.appendingPathComponent("origin-cancel", isDirectory: true)
+        let task = Task {
+            await loader.fetchOriginImage(at: 0, to: outDir)
+        }
+        await entered.wait()
+        task.cancel()
+        let result = await task.value
+        #expect(result == .cancelled)
+        let remaining = (try? FileManager.default.contentsOfDirectory(atPath: outDir.path)) ?? []
+        #expect(remaining.isEmpty)
+        await loader.stop()
+    }
+
+    @Test func fetchOriginImageRejects509HijackIncompleteAndText() async {
+        let dirs = TestDirs()
+        defer { dirs.cleanup() }
+        let provider = FakeProvider(gid: 504, pages: 4)
+        let u1 = "https://e-hentai.org/fullimg/504/2/o.jpg"
+        let t1 = "https://origin.example/h/hijack.jpg"
+        let u2 = "https://e-hentai.org/fullimg/504/3/o.jpg"
+        let t2 = "https://origin.example/h/incomplete.jpg"
+        let u3 = "https://e-hentai.org/fullimg/504/4/o.jpg"
+        let t3 = "https://origin.example/h/text.jpg"
+        provider.with { p in
+            p.fail509 = [0]
+            p.originImageURLs = [0: "https://e-hentai.org/fullimg/504/1/o.jpg", 1: u1, 2: u2, 3: u3]
+            p.skipHathKeys = [1: "", 2: "", 3: ""]
+            p.resolvedOriginURLs = [u1: t1, u2: t2, u3: t3]
+            p.customDownloads[t1] = { fileURL, _ in
+                try FakeProvider.imageData(1).write(to: fileURL)
+                return ImageDownloadResult(finalURL: "https://evil.example/a.jpg", statusCode: 200, mimeType: "image/jpeg",
+                                           contentLength: 10, receivedBytes: 10)
+            }
+            p.customDownloads[t2] = { fileURL, _ in
+                try FakeProvider.imageData(2).write(to: fileURL)
+                return ImageDownloadResult(finalURL: t2, statusCode: 200, mimeType: "image/jpeg",
+                                           contentLength: 1000, receivedBytes: 10)
+            }
+            p.customDownloads[t3] = { fileURL, _ in
+                try Data("<html>error</html>".utf8).write(to: fileURL)
+                return ImageDownloadResult(finalURL: t3, statusCode: 200, mimeType: "image/jpeg",
+                                           contentLength: 18, receivedBytes: 18)
+            }
+        }
+
+        let loader = GalleryLoader(galleryInfo: galleryInfo(504), environment: dirs.environment(provider))
+        await loader.start()
+        #expect(await eventuallyAsync { await loader.pageCount == 4 })
+
+        let outDir = dirs.root.appendingPathComponent("origin-err", isDirectory: true)
+        #expect(await loader.fetchOriginImage(at: 0, to: outDir) == .failed(SpiderMessages.error509))
+        #expect(await loader.fetchOriginImage(at: 1, to: outDir) == .failed(SpiderMessages.hijacked))
+        #expect(await loader.fetchOriginImage(at: 2, to: outDir) == .failed(SpiderMessages.incomplete))
+        #expect(await loader.fetchOriginImage(at: 3, to: outDir) == .failed(SpiderMessages.readingFailed))
+        let remaining = (try? FileManager.default.contentsOfDirectory(atPath: outDir.path)) ?? []
+        #expect(remaining.isEmpty)
+        await loader.stop()
+    }
 }
 
 @Suite struct ImageDiskCacheTests {

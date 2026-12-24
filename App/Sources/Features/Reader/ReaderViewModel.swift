@@ -56,6 +56,17 @@ final class ReaderViewModel {
         case none, playable, playing
     }
 
+    /// 单页站点原图获取/下载状态（对应 Android `GalleryActivity` 原图加载遮罩）
+    struct OriginSaveState: Equatable {
+        enum Destination: Equatable { case photos, share }
+        let page: Int
+        let destination: Destination
+        /// 0…1；nil 表示正在获取原图地址或服务器未返回总大小
+        var progress: Double?
+        var receivedBytes: Int64 = 0
+        var totalBytes: Int64?
+    }
+
     let request: ReaderRequest
     private(set) var title: String
     private(set) var pageCount = 0
@@ -77,6 +88,10 @@ final class ReaderViewModel {
     var dismissProgress: Double = 0
     /// 相册权限被拒绝（显示“前往设置”提示）
     var showPhotoPermissionAlert = false
+    /// 正在获取/下载单页站点原图；非 nil 时显示居中进度浮层并允许取消
+    private(set) var originSaveState: OriginSaveState?
+    /// 仅在线画廊且已登录时显示“保存原图 / 分享原图”（对应 Android `EhGalleryProvider && Settings.isLogin()`）
+    private(set) var canSaveOrigin = false
 
     // MARK: 非观察状态
     @ObservationIgnored private(set) var states: [PageState] = []
@@ -87,6 +102,8 @@ final class ReaderViewModel {
     @ObservationIgnored private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var autoTask: Task<Void, Never>?
     @ObservationIgnored private var progressTask: Task<Void, Never>?
+    @ObservationIgnored private var originSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var originSaveToken: UInt64 = 0
     @ObservationIgnored private var initialPage = 0
     @ObservationIgnored private var started = false
     @ObservationIgnored private var closed = false
@@ -174,6 +191,7 @@ final class ReaderViewModel {
                 return
             }
             galleryLoader = loader
+            canSaveOrigin = model.isSignedIn
             src = loader
             stream = events
         case let .directory(url, _, gid):
@@ -222,6 +240,9 @@ final class ReaderViewModel {
         eventTask?.cancel()
         autoTask?.cancel()
         progressTask?.cancel()
+        originSaveTask?.cancel()
+        originSaveTask = nil
+        originSaveState = nil
         isAutoPaging = false
         if let obs = terminateObserver {
             NotificationCenter.default.removeObserver(obs)
@@ -670,26 +691,130 @@ final class ReaderViewModel {
                 toast?.showError("保存失败：\(error.localizedDescription)")
                 return
             }
-            defer { try? FileManager.default.removeItem(at: tempFile) }
-            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-            guard status == .authorized || status == .limited else {
-                Haptics.error()
-                if !closed { showPhotoPermissionAlert = true }
+            await writeFileToPhotos(tempFile, originalFilename: name, successMessage: "已保存到相册", toast: toast) {
+                try? FileManager.default.removeItem(at: tempFile)
+            }
+        }
+    }
+
+    /// 获取并保存当前页的站点原图到相册（对应 Android `GalleryActivity.saveOriginalImage(page, false)`）
+    func saveOriginToPhotos(_ page: Int) {
+        saveOrigin(page, destination: .photos, sourceRect: nil)
+    }
+
+    /// 获取并分享当前页的站点原图（对应 Android `GalleryActivity.saveOriginalImage(page, true)`）
+    func shareOrigin(_ page: Int, sourceRect: CGRect? = nil) {
+        saveOrigin(page, destination: .share, sourceRect: sourceRect)
+    }
+
+    /// 取消进行中的站点原图获取/下载
+    func cancelOriginSave() {
+        originSaveToken &+= 1
+        originSaveTask?.cancel()
+        originSaveTask = nil
+        originSaveState = nil
+    }
+
+    private func saveOrigin(_ page: Int, destination: OriginSaveState.Destination, sourceRect: CGRect?) {
+        guard canSaveOrigin, let loader = galleryLoader, originSaveState == nil, !closed else { return }
+        pauseAutoTurnForUserInteraction()
+        originSaveToken &+= 1
+        let token = originSaveToken
+        originSaveState = OriginSaveState(page: page, destination: destination, progress: nil)
+        let toast = model?.toast
+
+        originSaveTask = Task { [weak self] in
+            let fm = FileManager.default
+            let dir: URL
+            if destination == .photos {
+                dir = fm.temporaryDirectory
+                    .appendingPathComponent("reader-origin-save", isDirectory: true)
+                    .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            } else {
+                dir = fm.temporaryDirectory.appendingPathComponent("reader-origin-share", isDirectory: true)
+                try? fm.removeItem(at: dir)
+            }
+            let base = loader.imageFilename(at: page)
+            let result = await loader.fetchOriginImage(at: page, to: dir, filename: base) { [weak self] received, total in
+                Task { @MainActor [weak self] in
+                    guard let self, self.originSaveToken == token, var state = self.originSaveState else { return }
+                    state.receivedBytes = received
+                    state.totalBytes = total
+                    if let total, total > 0 {
+                        state.progress = min(max(Double(received) / Double(total), 0), 1)
+                    } else {
+                        state.progress = nil
+                    }
+                    self.originSaveState = state
+                }
+            }
+            guard let self else {
+                try? fm.removeItem(at: dir)
                 return
             }
-            do {
-                try await PHPhotoLibrary.shared().performChanges {
-                    let req = PHAssetCreationRequest.forAsset()
-                    let options = PHAssetResourceCreationOptions()
-                    options.originalFilename = name
-                    options.shouldMoveFile = false
-                    req.addResource(with: .photo, fileURL: tempFile, options: options)
-                }
-                Haptics.success()
-                toast?.show("已保存到相册", systemImage: "checkmark.circle")
-            } catch {
-                toast?.showError("保存失败：\(error.localizedDescription)")
+            let active = self.originSaveToken == token && !self.closed && !Task.isCancelled
+            if self.originSaveToken == token {
+                self.originSaveState = nil
+                self.originSaveTask = nil
             }
+            guard active else {
+                try? fm.removeItem(at: dir)
+                return
+            }
+            switch result {
+            case .cancelled:
+                try? fm.removeItem(at: dir)
+            case .alreadyOriginal:
+                try? fm.removeItem(at: dir)
+                if self.state(of: page).fileURL != nil {
+                    toast?.show("当前图片已是原图", systemImage: "photo")
+                    if destination == .photos {
+                        self.saveToPhotos(page)
+                    } else {
+                        self.share(page, sourceRect: sourceRect)
+                    }
+                } else {
+                    toast?.show("当前图片已是原图，请等待加载完成", systemImage: "hourglass")
+                }
+            case let .failed(message):
+                try? fm.removeItem(at: dir)
+                Haptics.error()
+                toast?.showError("获取原图失败：\(message)")
+            case let .saved(fileURL, _):
+                if destination == .share {
+                    self.controller?.presentShareSheet(for: fileURL, sourceRect: sourceRect)
+                } else {
+                    let originalName = fileURL.lastPathComponent
+                    await self.writeFileToPhotos(fileURL, originalFilename: originalName,
+                                                 successMessage: "已保存原图到相册", toast: toast) {
+                        try? FileManager.default.removeItem(at: dir)
+                    }
+                }
+            }
+        }
+    }
+
+    private func writeFileToPhotos(_ tempFile: URL, originalFilename: String, successMessage: String,
+                                   toast: ToastCenter?, cleanup: @escaping @Sendable () -> Void) async {
+        defer { cleanup() }
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            Haptics.error()
+            if !closed { showPhotoPermissionAlert = true }
+            return
+        }
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                let req = PHAssetCreationRequest.forAsset()
+                let options = PHAssetResourceCreationOptions()
+                options.originalFilename = originalFilename
+                options.shouldMoveFile = false
+                req.addResource(with: .photo, fileURL: tempFile, options: options)
+            }
+            Haptics.success()
+            toast?.show(successMessage, systemImage: "checkmark.circle")
+        } catch {
+            toast?.showError("保存失败：\(error.localizedDescription)")
         }
     }
 

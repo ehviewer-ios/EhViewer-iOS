@@ -263,6 +263,7 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
 
     /// 音量上 = 上一页，音量下 = 下一页；「反转音量键」交换
     private func volumeKey(up: Bool) {
+        guard viewModel.originSaveState == nil else { return }
         viewModel.pauseAutoTurnForUserInteraction()
         let previous = up != config.reverseVolumePage
         let moved = previous ? turnPrevious(animated: true) : turnNext(animated: true)
@@ -745,6 +746,9 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
                 })
             }
             children.append(UIMenu(title: "", options: .displayInline, children: self.pageMenuActions(page, anchor: anchor)))
+            if self.viewModel.canSaveOrigin {
+                children.append(UIMenu(title: "", options: .displayInline, children: self.originMenuActions(page, anchor: anchor)))
+            }
             return UIMenu(title: "第 \(page + 1) 页", children: children)
         })
     }
@@ -762,6 +766,20 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
         ]
     }
 
+    /// 站点原图操作（仅在线画廊且已登录）
+    private func originMenuActions(_ page: Int, anchor: CGRect?) -> [UIMenuElement] {
+        let vm = viewModel
+        let attrs: UIMenuElement.Attributes = vm.originSaveState != nil ? .disabled : []
+        return [
+            UIAction(title: "保存原图到相册", image: UIImage(systemName: "photo.badge.arrow.down"), attributes: attrs) { _ in
+                vm.saveOriginToPhotos(page)
+            },
+            UIAction(title: "分享原图", image: UIImage(systemName: "square.and.arrow.up.on.square"), attributes: attrs) { _ in
+                vm.shareOrigin(page, sourceRect: anchor)
+            },
+        ]
+    }
+
     /// 读屏自定义操作（与上下文菜单一致）
     private func accessibilityPageActions(_ page: Int) -> [UIAccessibilityCustomAction] {
         let vm = viewModel
@@ -769,12 +787,17 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
             guard let v = view else { return nil }
             return v.convert(CGRect(x: v.bounds.midX, y: v.bounds.midY, width: 1, height: 1), to: nil)
         }
-        return [
+        var actions = [
             UIAccessibilityCustomAction(name: "分享") { _ in vm.share(page, sourceRect: anchor()); return true },
             UIAccessibilityCustomAction(name: "保存到相册") { _ in vm.saveToPhotos(page); return true },
             UIAccessibilityCustomAction(name: "复制图片") { _ in vm.copyImage(page); return true },
             UIAccessibilityCustomAction(name: "刷新本页") { _ in vm.refresh(page); return true },
         ]
+        if vm.canSaveOrigin {
+            actions.append(UIAccessibilityCustomAction(name: "保存原图到相册") { _ in vm.saveOriginToPhotos(page); return true })
+            actions.append(UIAccessibilityCustomAction(name: "分享原图") { _ in vm.shareOrigin(page, sourceRect: anchor()); return true })
+        }
+        return actions
     }
 
     // MARK: - VoiceOver
@@ -798,9 +821,13 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
         return true
     }
 
-    /// 双指 Z 字手势：关闭阅读器
+    /// 双指 Z 字手势：原图获取中优先取消，否则关闭阅读器
     override func accessibilityPerformEscape() -> Bool {
-        viewModel.requestClose()
+        if viewModel.originSaveState != nil {
+            viewModel.cancelOriginSave()
+        } else {
+            viewModel.requestClose()
+        }
         return true
     }
 
@@ -884,31 +911,46 @@ final class ReaderViewController: UIViewController, UICollectionViewDataSource, 
     }
 
     @objc private func keyLeft() {
+        guard viewModel.originSaveState == nil else { return }
         viewModel.pauseAutoTurnForUserInteraction()
         if !pageLeft(animated: true) { viewModel.notifyBoundary(isStart: isVertical || !isRTL) }
     }
     @objc private func keyRight() {
+        guard viewModel.originSaveState == nil else { return }
         viewModel.pauseAutoTurnForUserInteraction()
         if !pageRight(animated: true) { viewModel.notifyBoundary(isStart: !isVertical && isRTL) }
     }
     @objc private func keyNext() {
+        guard viewModel.originSaveState == nil else { return }
         viewModel.pauseAutoTurnForUserInteraction()
         if !turnNext(animated: true) { viewModel.notifyBoundary(isStart: false) }
     }
     @objc private func keyPrevious() {
+        guard viewModel.originSaveState == nil else { return }
         viewModel.pauseAutoTurnForUserInteraction()
         if !turnPrevious(animated: true) { viewModel.notifyBoundary(isStart: true) }
     }
     @objc private func keyFirst() {
+        guard viewModel.originSaveState == nil else { return }
         viewModel.pauseAutoTurnForUserInteraction()
         viewModel.jump(to: 0)
     }
     @objc private func keyLast() {
+        guard viewModel.originSaveState == nil else { return }
         viewModel.pauseAutoTurnForUserInteraction()
         viewModel.jump(to: pageCount - 1)
     }
-    @objc private func keyMenu() { viewModel.toggleChrome() }
-    @objc private func keyClose() { viewModel.requestClose() }
+    @objc private func keyMenu() {
+        guard viewModel.originSaveState == nil else { return }
+        viewModel.toggleChrome()
+    }
+    @objc private func keyClose() {
+        if viewModel.originSaveState != nil {
+            viewModel.cancelOriginSave()
+        } else {
+            viewModel.requestClose()
+        }
+    }
 
     // MARK: - 分享
 

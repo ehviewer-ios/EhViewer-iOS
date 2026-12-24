@@ -19,6 +19,26 @@ public enum SpiderNaming {
     /// 文件名 UTF-8 最大字节数
     public static let maxFilenameBytes = 255
 
+    /// 种子文件扩展名
+    public static let torrentExtension = ".torrent"
+
+    /// 种子基名 UTF-8 最大字节数（为 `.torrent` 留出空间）
+    public static let maxTorrentBasenameBytes = maxFilenameBytes - torrentExtension.utf8.count
+
+    /// 按完整 Unicode 标量截断到 UTF-8 ≤ `maxBytes`
+    public static func truncateUTF8(_ string: String, maxBytes: Int) -> String {
+        guard !string.isEmpty, maxBytes > 0 else { return "" }
+        var scalars = String.UnicodeScalarView()
+        var byteCount = 0
+        for s in string.unicodeScalars {
+            let n = s.utf8.count
+            if byteCount + n > maxBytes { break }
+            byteCount += n
+            scalars.append(s)
+        }
+        return String(scalars)
+    }
+
     /// 对应 `FileUtils.sanitizeFilename`：去掉禁用字符 → 截断到 UTF-8 ≤ 255 字节 → 去掉首尾空白。
     /// 注：Java 版在代理对处截断时会留下孤立高位代理，这里按完整码点截断。
     public static func sanitizeFilename(_ filename: String) -> String {
@@ -30,12 +50,61 @@ public enum SpiderNaming {
             if byteCount > maxFilenameBytes { break }
             scalars.append(s)
         }
+        return trimWhitespace(scalars)
+    }
+
+    /// 把站点种子标题转成安全文件名（保证总长 ≤ 255 UTF-8 字节，带 `.torrent` 后缀）。
+    /// 对应 Android `DownloadTorrentManager.createTorrentFileName`：
+    /// 去除非法字符与控制字符并按完整码点截断；清洗后为空或无效时回退到下载地址末段。
+    public static func torrentFilename(displayName: String?, url: String) -> String {
+        let base = sanitizeTorrentBasename(displayName ?? "")
+        if !base.isEmpty {
+            return base + torrentExtension
+        }
+        if let fallback = fallbackTorrentFilename(from: url) {
+            return fallback
+        }
+        return "torrent" + torrentExtension
+    }
+
+    private static func trimWhitespace(_ scalars: String.UnicodeScalarView) -> String {
         var arr = Array(scalars)
         while let first = arr.first, trimCharacters.contains(first) { arr.removeFirst() }
         while let last = arr.last, trimCharacters.contains(last) { arr.removeLast() }
         var out = String.UnicodeScalarView()
         out.append(contentsOf: arr)
         return String(out)
+    }
+
+    private static func sanitizeTorrentBasename(_ raw: String) -> String {
+        var filtered = String.UnicodeScalarView()
+        for s in raw.unicodeScalars {
+            if forbiddenFilenameCharacters.contains(s) || s.value < 0x20 || s.value == 0x7F {
+                continue
+            }
+            filtered.append(s)
+        }
+        let truncated = truncateUTF8(String(filtered), maxBytes: maxTorrentBasenameBytes)
+        let trimmed = trimWhitespace(truncated.unicodeScalars)
+        // 拒绝 "." / ".." / 纯点号等非法或隐藏占位名
+        guard !trimmed.isEmpty, !trimmed.allSatisfy({ $0 == "." }) else { return "" }
+        return trimmed
+    }
+
+    private static func fallbackTorrentFilename(from url: String) -> String? {
+        let noFragment = url.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? url
+        let noQuery = noFragment.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? noFragment
+        let last = noQuery.split(separator: "/").last.map(String.init) ?? ""
+        guard !last.isEmpty else { return nil }
+        let suffix = torrentExtension
+        let stem: String
+        if last.lowercased().hasSuffix(suffix) {
+            stem = String(last.dropLast(suffix.count))
+        } else {
+            stem = last
+        }
+        let base = sanitizeTorrentBasename(stem)
+        return base.isEmpty ? nil : base + suffix
     }
 
     /// 下载目录名前缀 "gid-"。用于在下载根目录中查找已有目录（`StartWithFilenameFilter`）

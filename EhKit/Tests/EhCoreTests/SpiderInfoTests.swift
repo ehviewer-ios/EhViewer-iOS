@@ -334,4 +334,41 @@ private let validHeader = "VERSION2\n00000000\n123456\nabcdef01\n1\n2\n20\n3\n"
         #expect(SpiderNaming.galleryDirectoryTimestamp(nil, fallbackTime: 5) == 5)
         #expect(SpiderNaming.galleryDirectoryTimestamp(dir.appendingPathComponent("none"), fallbackTime: -3) == 0)
     }
+
+    @Test func torrentFilename() {
+        let fallbackURL = "https://ehtracker.org/get/4307852/olx4xjefmwq52sfd5z/bb3837ff9d57f15caa3cb35a226ac2c8dca2b01a.torrent"
+        // 对应 Android DownloadTorrentFileNameTest.torrentList1TitleDropsColonAndKeepsTorrentSuffix
+        let sampleTitle = "[DDK00] 蛇之仆·樱 Vol 1-Vol 6合集上 （Vol 1-Vol 3 ）+番外:小樱的洗脑调教  [DDK00] Servant of the Serpent: Sakura – Vol 1–6 Collection (Part 1) (Vol 1 -Vol 3).zip"
+        let sampleName = SpiderNaming.torrentFilename(displayName: sampleTitle, url: fallbackURL)
+        #expect(sampleName.hasSuffix(".zip.torrent"))
+        #expect(sampleName.contains("番外小樱"))
+        #expect(sampleName.contains("Serpent Sakura"))
+        #expect(!sampleName.contains(":"))
+        #expect(sampleName.utf8.count <= 255)
+
+        // 对应 Android DownloadTorrentFileNameTest.longTitleStaysWithinUtf8Limit
+        let longTitle = String(repeating: "画", count: 200) + ":*?\"<>|"
+        let longName = SpiderNaming.torrentFilename(displayName: longTitle, url: fallbackURL)
+        #expect(longName.hasSuffix(".torrent"))
+        #expect(longName.utf8.count == 82 * 3 + ".torrent".utf8.count)
+        #expect(longName.utf8.count <= 255)
+
+        // 对应 Android DownloadTorrentFileNameTest.blankTitleFallsBackToUrlFileName
+        let expectedFallback = "bb3837ff9d57f15caa3cb35a226ac2c8dca2b01a.torrent"
+        #expect(SpiderNaming.torrentFilename(displayName: ":::", url: fallbackURL) == expectedFallback)
+        #expect(SpiderNaming.torrentFilename(displayName: " \\/:*?\"<>| ", url: fallbackURL) == expectedFallback)
+        #expect(SpiderNaming.torrentFilename(displayName: nil, url: fallbackURL) == expectedFallback)
+        #expect(SpiderNaming.torrentFilename(displayName: "..", url: fallbackURL) == expectedFallback)
+
+        // Emoji 4 字节标量边界与控制字符
+        let emojiTitle = String(repeating: "a", count: 245) + "😀"
+        let emojiName = SpiderNaming.torrentFilename(displayName: emojiTitle, url: fallbackURL)
+        #expect(emojiName == String(repeating: "a", count: 245) + ".torrent")
+        #expect(SpiderNaming.torrentFilename(displayName: "line1\n\r\tline2", url: fallbackURL) == "line1line2.torrent")
+
+        // URL 带 query 与完全空 URL 兜底
+        #expect(SpiderNaming.torrentFilename(displayName: "", url: fallbackURL + "?dl=1#top") == expectedFallback)
+        #expect(SpiderNaming.torrentFilename(displayName: "", url: "https://example.com/get/hash123") == "hash123.torrent")
+        #expect(SpiderNaming.torrentFilename(displayName: "", url: "") == "torrent.torrent")
+    }
 }

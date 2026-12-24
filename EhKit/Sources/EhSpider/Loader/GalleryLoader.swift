@@ -106,6 +106,18 @@ public enum SpiderMessages {
     }
 }
 
+/// 单页站点原图下载结果。对应 Android `SpiderQueen.OriginSaveResult`
+public enum OriginImageResult: Sendable, Equatable {
+    /// 已将原图写入指定文件；`extension` 为带点扩展名（如 `.png`）
+    case saved(url: URL, extension: String)
+    /// 页面未提供原图链接，当前阅读图已是原图
+    case alreadyOriginal
+    /// 用户取消，不视为失败
+    case cancelled
+    /// 失败原因
+    case failed(String)
+}
+
 /// 在线 / 已下载画廊的分页加载器。对应 Android `spider/SpiderQueen.java`（+ `EhGalleryProvider`）。
 ///
 /// 一个画廊一个实例，由 `GalleryLoaderRegistry` 按 gid 共享并引用计数（多个阅读器 + 至多一个下载）。
@@ -314,6 +326,145 @@ public actor GalleryLoader: ReaderPageSource {
     /// 对应 `EhGalleryProvider.getImageFilename`："gid-token-%08d"
     public nonisolated func imageFilename(at index: Int) -> String {
         "\(galleryInfo.gid)-\(galleryInfo.token)-" + String(format: "%08d", index + 1)
+    }
+
+    /// 请求指定页的站点原图并写入 `directory` 下 `filename + 扩展名`（覆盖同名文件）。
+    /// 会拉取单页 HTML 并跟随 `fullimg` 跳转，可能消耗 GP；不写入阅读缓存，也不修改页状态。
+    /// 取消当前 `Task` 即可中止请求并清理未写完的临时文件。对应 Android `SpiderQueen.saveOrigin`。
+    public func fetchOriginImage(
+        at index: Int,
+        to directory: URL,
+        filename: String? = nil,
+        progress: (@Sendable (_ received: Int64, _ total: Int64?) -> Void)? = nil
+    ) async -> OriginImageResult {
+        if Task.isCancelled { return .cancelled }
+        if isStopped { return .failed(SpiderMessages.interrupted) }
+        if let count = pageStates?.count, index < 0 || index >= count {
+            return .failed(SpiderMessages.outOfRange)
+        }
+        if index < 0 { return .failed(SpiderMessages.outOfRange) }
+
+        if spiderInfo?.pTokenMap[index] == SpiderInfo.tokenFailed {
+            spiderInfo?.pTokenMap.removeValue(forKey: index)
+        }
+        let pToken = await obtainPToken(index)
+        if Task.isCancelled { return .cancelled }
+        guard let pToken, pToken != SpiderInfo.tokenFailed else {
+            return .failed(SpiderMessages.getPTokenError)
+        }
+
+        let pageURL = EhURL.page(env.site, gid: gid, index: index, pToken: pToken)
+        let pageResult: GalleryPageParser.Result
+        do {
+            pageResult = try await env.provider.fetchPage(pageURL: pageURL, gid: gid, token: galleryInfo.token)
+        } catch {
+            if Self.isCancellation(error) { return .cancelled }
+            if case EhError.image509 = error {
+                broadcaster.yield(.got509(index: index))
+                return .failed(SpiderMessages.error509)
+            }
+            return .failed(SpiderMessages.readable(error))
+        }
+        if Task.isCancelled { return .cancelled }
+        if Self.is509(pageResult.imageUrl) {
+            broadcaster.yield(.got509(index: index))
+            return .failed(SpiderMessages.error509)
+        }
+        guard let originImageUrl = pageResult.originImageUrl, !originImageUrl.isEmpty else {
+            return .alreadyOriginal
+        }
+
+        var originRequestURL = originImageUrl
+        if let skip = pageResult.skipHathKey, !skip.isEmpty {
+            originRequestURL += (originRequestURL.contains("?") ? "&nl=" : "?nl=") + skip
+        }
+
+        let targetURL: String?
+        do {
+            targetURL = try await env.provider.resolveOriginImageURL(originRequestURL, referer: pageURL)
+        } catch {
+            if Self.isCancellation(error) { return .cancelled }
+            return .failed(SpiderMessages.readable(error))
+        }
+        if Task.isCancelled { return .cancelled }
+        guard let targetURL, !targetURL.isEmpty else {
+            return .failed(SpiderMessages.insufficientGP)
+        }
+
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        } catch {
+            return .failed(SpiderMessages.writeFailed)
+        }
+
+        let tempURL = directory.appendingPathComponent(".\(UUID().uuidString).part")
+        defer { try? fm.removeItem(at: tempURL) }
+
+        let timeout: TimeInterval? = env.settings.downloadTimeout > 0 ? TimeInterval(env.settings.downloadTimeout) : nil
+        let throttle = LockedBox<(lastEmit: ContinuousClock.Instant?, emitted: Int64)>((nil, -1))
+        let downloadResult: ImageDownloadResult
+        do {
+            downloadResult = try await env.provider.downloadImage(targetURL, referer: pageURL, to: tempURL, timeout: timeout) { received, total in
+                guard let progress else { return }
+                let completed = total.map { $0 > 0 && received >= $0 } ?? false
+                let shouldEmit = throttle.withLock { state -> Bool in
+                    let now = ContinuousClock.now
+                    if completed || state.lastEmit == nil || state.lastEmit!.duration(to: now) >= .milliseconds(80) {
+                        state.lastEmit = now
+                        state.emitted = received
+                        return true
+                    }
+                    return false
+                }
+                if shouldEmit {
+                    progress(received, total)
+                }
+            }
+        } catch {
+            if Self.isCancellation(error) { return .cancelled }
+            return .failed(SpiderMessages.socket)
+        }
+
+        if Task.isCancelled { return .cancelled }
+        if !Self.sameURL(targetURL, downloadResult.finalURL) {
+            return .failed(SpiderMessages.hijacked)
+        }
+        if downloadResult.statusCode == 509 {
+            broadcaster.yield(.got509(index: index))
+            return .failed(SpiderMessages.error509)
+        }
+        if downloadResult.statusCode >= 400 {
+            return .failed("Bad code: \(downloadResult.statusCode)")
+        }
+        if let length = downloadResult.contentLength, length >= 0, downloadResult.receivedBytes < length {
+            return .failed(SpiderMessages.incomplete)
+        }
+        if downloadResult.receivedBytes <= 0 || ImageFiles.isPlainText(fileAt: tempURL) {
+            return .failed(SpiderMessages.readingFailed)
+        }
+
+        let ext = SpiderNaming.imageExtension(forMimeType: downloadResult.mimeType)
+            ?? ImageFiles.sniffExtension(fileAt: tempURL)
+            ?? SpiderNaming.supportImageExtensions[0]
+        let rawBase = filename ?? imageFilename(at: index)
+        let cleanBase = SpiderNaming.sanitizeFilename(rawBase)
+        let maxBaseBytes = max(1, SpiderNaming.maxFilenameBytes - ext.utf8.count)
+        let safeBase = SpiderNaming.truncateUTF8(cleanBase.isEmpty ? imageFilename(at: index) : cleanBase, maxBytes: maxBaseBytes)
+        let dst = directory.appendingPathComponent(safeBase + ext)
+        do {
+            try? fm.removeItem(at: dst)
+            try fm.moveItem(at: tempURL, to: dst)
+            return .saved(url: dst, extension: ext)
+        } catch {
+            return .failed(SpiderMessages.writeFailed)
+        }
+    }
+
+    private static func isCancellation(_ error: Error) -> Bool {
+        if Task.isCancelled || error is CancellationError { return true }
+        if case EhError.cancelled = error { return true }
+        return false
     }
 
     /// 当前 SpiderInfo 快照

@@ -36,6 +36,16 @@ final class FakeProvider: GalleryPageProvider, @unchecked Sendable {
     var gate: AsyncGate?
     /// 可注入分段接收、无数据等待与取消，所有请求都保留在本地。
     var imageHook: (@Sendable (Int, URL, EhDownloadProgress?) async throws -> Void)?
+    /// 单页原图链接配置（页下标 → fullimg 链接）
+    var originImageURLs: [Int: String] = [:]
+    /// 单页 skipHathKey 覆写（页下标 → key；传空串模拟页面无 skipHathKey；未设置时返回默认 nlkeyN）
+    var skipHathKeys: [Int: String] = [:]
+    /// 原图跳转结果配置（fullimg URL → 最终图片 URL，nil 表示 GP 不足）
+    var resolvedOriginURLs: [String: String?] = [:]
+    /// 自定义图片下载覆盖（匹配完整 URL 时触发）
+    var customDownloads: [String: @Sendable (URL, EhDownloadProgress?) async throws -> ImageDownloadResult] = [:]
+    /// 记录的 resolveOriginImageURL 请求
+    private(set) var originResolveCalls: [(url: String, referer: String)] = []
 
     // 统计
     private(set) var previewCalls: [Int] = []
@@ -88,19 +98,25 @@ final class FakeProvider: GalleryPageProvider, @unchecked Sendable {
 
     func fetchPage(pageURL: String, gid: Int64, token: String) async throws -> GalleryPageParser.Result {
         guard let r = GalleryPageUrlParser.parse(pageURL) else { throw EhError.other("bad url \(pageURL)") }
-        let (n, failure): (Int, Error?) = lock.withLock {
+        let (failure, originURL, skipKey): (Error?, String?, String?) = lock.withLock {
             htmlURLs.append(pageURL)
             htmlCounter += 1
             if var errors = pageErrors[r.page], !errors.isEmpty {
                 let e = errors.removeFirst()
                 pageErrors[r.page] = errors
-                return (htmlCounter, e)
+                return (e, nil, nil)
             }
-            return (htmlCounter, nil)
+            let skip: String?
+            if let override = skipHathKeys[r.page] {
+                skip = override.isEmpty ? nil : override
+            } else {
+                skip = "nlkey\(htmlCounter)"
+            }
+            return (nil, originImageURLs[r.page], skip)
         }
         if let failure { throw failure }
-        return GalleryPageParser.Result(imageUrl: imageURL(r.page), skipHathKey: "nlkey\(n)",
-                                        originImageUrl: nil, showKey: "showkey1")
+        return GalleryPageParser.Result(imageUrl: imageURL(r.page), skipHathKey: skipKey,
+                                        originImageUrl: originURL, showKey: "showkey1")
     }
 
     func fetchPageAPI(gid: Int64, index: Int, pToken: String, showKey: String,
@@ -123,10 +139,20 @@ final class FakeProvider: GalleryPageProvider, @unchecked Sendable {
         return GalleryPageApiParser.Result(imageUrl: imageURL(index), skipHathKey: "apikey\(index)")
     }
 
-    func resolveOriginImageURL(_ url: String, referer: String) async throws -> String? { nil }
+    func resolveOriginImageURL(_ url: String, referer: String) async throws -> String? {
+        let resolved: String? = lock.withLock {
+            originResolveCalls.append((url, referer))
+            return resolvedOriginURLs[url] ?? nil
+        }
+        try Task.checkCancellation()
+        return resolved
+    }
 
     func downloadImage(_ url: String, referer: String, to fileURL: URL, timeout: TimeInterval?,
                        progress: EhDownloadProgress?) async throws -> ImageDownloadResult {
+        if let custom = lock.withLock({ customDownloads[url] }) {
+            return try await custom(fileURL, progress)
+        }
         let index = Int(URL(string: url)!.deletingPathExtension().lastPathComponent) ?? -1
         let (shouldFail, delay, gate): (Bool, Duration, AsyncGate?) = lock.withLock {
             concurrent += 1

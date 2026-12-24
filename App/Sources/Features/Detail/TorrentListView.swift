@@ -133,11 +133,11 @@ struct TorrentListView: View {
         defer { downloadingURL = nil }
         do {
             let data = try await model.http.fetchData(t.url, referer: model.site.referer, timeout: 60)
-            let name = Self.sanitize(t.name)
+            let fileName = SpiderNaming.torrentFilename(displayName: t.name, url: t.url)
             let file = try await Task.detached { () throws -> URL in
                 let dir = FileManager.default.temporaryDirectory.appendingPathComponent("torrents", isDirectory: true)
                 try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                let file = dir.appendingPathComponent(name + ".torrent")
+                let file = dir.appendingPathComponent(fileName)
                 try data.write(to: file, options: .atomic)
                 return file
             }.value
@@ -171,12 +171,6 @@ struct TorrentListView: View {
         guard name.count == 40, name.allSatisfy(\.isHexDigit) else { return nil }
         let dn = t.name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&=+"))) ?? ""
         return "magnet:?xt=urn:btih:\(name)" + (dn.isEmpty ? "" : "&dn=\(dn)")
-    }
-
-    nonisolated static func sanitize(_ name: String) -> String {
-        let bad = CharacterSet(charactersIn: "/\\:*?\"<>|\n\r\t")
-        let cleaned = name.components(separatedBy: bad).joined(separator: "_").trimmingCharacters(in: .whitespaces)
-        return String((cleaned.isEmpty ? "torrent" : cleaned).prefix(150))
     }
 }
 
