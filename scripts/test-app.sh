@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 使用临时数据和离线传输运行集成测试。可通过 SIM_FAMILY=iPad 或 SIM_DEVICE 指定模拟器。
+# 使用临时数据和离线传输运行集成测试。可通过 SIM_FAMILY=iPad 或 SIM_DEVICE 指定模拟器；
+# 设 TEST_WITHOUT_BUILDING=1 可直接复用上次构建产物（如在同一工作区连续跑 iPhone 与 iPad）。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/bin:$PATH"
@@ -16,7 +17,13 @@ if not matches:
 print(min(matches, key=lambda d: d["state"] != "Booted")["udid"])')
   destination="platform=iOS Simulator,id=$udid"
 fi
-xcodegen generate --quiet --spec project-tests.yml
-xcodebuild test -project EhViewer.xcodeproj -scheme EhViewerTests -configuration Debug \
+action="test"
+if [[ "${TEST_WITHOUT_BUILDING:-0}" == "1" ]]; then
+  action="test-without-building"
+else
+  xcodegen generate --quiet --spec project-tests.yml
+fi
+xcodebuild "$action" -project EhViewer.xcodeproj -scheme EhViewerTests -configuration Debug \
   -destination "$destination" -derivedDataPath build/TestData \
+  -clonedSourcePackagesDirPath build/SourcePackages \
   -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO "$@"

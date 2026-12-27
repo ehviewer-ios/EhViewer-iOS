@@ -225,7 +225,7 @@ func galleryInfo(_ gid: Int64 = 100, title: String = "Test Gallery") -> GalleryI
 }
 
 /// 收集事件直到 done 返回 true；超时返回 nil
-func collect(_ stream: AsyncStream<LoaderEvent>, timeout: Duration = .seconds(10),
+func collect(_ stream: AsyncStream<LoaderEvent>, timeout: Duration = .seconds(20),
              until done: @escaping @Sendable (LoaderEvent, [LoaderEvent]) -> Bool) async -> [LoaderEvent]? {
     await withTaskGroup(of: [LoaderEvent]?.self) { group in
         group.addTask {
@@ -252,7 +252,7 @@ func loadedCount(_ events: [LoaderEvent]) -> Int {
 
 /// 轮询直到条件成立
 @MainActor
-func eventually(timeout: Duration = .seconds(10), _ condition: @MainActor () -> Bool) async -> Bool {
+func eventually(timeout: Duration = .seconds(20), _ condition: @MainActor () -> Bool) async -> Bool {
     let deadline = ContinuousClock.now + timeout
     while ContinuousClock.now < deadline {
         if condition() { return true }
@@ -261,7 +261,7 @@ func eventually(timeout: Duration = .seconds(10), _ condition: @MainActor () -> 
     return condition()
 }
 
-func eventuallyAsync(timeout: Duration = .seconds(10), _ condition: () async -> Bool) async -> Bool {
+func eventuallyAsync(timeout: Duration = .seconds(20), _ condition: () async -> Bool) async -> Bool {
     let deadline = ContinuousClock.now + timeout
     while ContinuousClock.now < deadline {
         if await condition() { return true }

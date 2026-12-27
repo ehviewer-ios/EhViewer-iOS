@@ -284,7 +284,7 @@ public final class DownloadManager {
     /// 串行执行注册表操作，保证 obtain / release 的先后顺序
     private func enqueueRegistryOp(_ op: @escaping @Sendable () async -> Void) {
         let previous = registryChain
-        registryChain = Task {
+        registryChain = Task.detached(priority: .medium) {
             await previous?.value
             await op()
         }
@@ -332,16 +332,17 @@ public final class DownloadManager {
             self.ensureDownload()
             return true
         }
-        // obtain 也走串行链；await Task.value 不受取消影响，保证拿到的加载器一定会被释放
+        // obtain 也走串行链；await Task.value 不受取消影响，保证拿到的加载器一定会被释放。
+        // 下载任务固定使用 .medium：低于 UI（.userInteractive）与封面/阅读（.userInitiated），同时避免 .utility 在高并发下被饿死。
         let previous = registryChain
-        let obtainTask = Task(priority: .utility) {
+        let obtainTask = Task.detached(priority: .medium) {
             await previous?.value
             return await registry.obtainWithEvents(galleryInfo, mode: .download, download: download)
         }
-        registryChain = Task(priority: .utility) { _ = await obtainTask.value }
+        registryChain = Task.detached(priority: .medium) { _ = await obtainTask.value }
         currentObtain = obtainTask
         let speed = self.speed
-        eventTask = Task.detached(priority: .utility) { [weak self] in
+        eventTask = Task.detached(priority: .medium) { [weak self] in
             let (_, events) = await obtainTask.value
             guard !Task.isCancelled else { return }
             for await event in events {

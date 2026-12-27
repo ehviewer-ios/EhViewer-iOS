@@ -6,7 +6,7 @@ import Testing
 @MainActor @Suite struct BackgroundDownloadTests {
     private func settings() -> LoaderSettings {
         var settings = LoaderSettings(workerCount: 1, preloadCount: 0)
-        settings.idleTimeout = .milliseconds(150)
+        settings.idleTimeout = .milliseconds(250)
         settings.retryRoundDelays = []
         settings.transientRetryDelay = .zero
         return settings
@@ -54,16 +54,24 @@ import Testing
         let dirs = TestDirs()
         defer { dirs.cleanup() }
         let provider = FakeProvider(pages: 1)
+        let observed = LockedBox(false)
         provider.imageHook = { _, _, progress in
-            for received in 1...9 {
-                try await Task.sleep(for: .milliseconds(35))
-                progress?(Int64(received), 12)
+            let started = ContinuousClock.now
+            var received: Int64 = 0
+            // 持续推送递增字节直到既超过 idleTimeout（250ms），又被测试观测到中间进度，避免高负载下下载先结束。
+            while ContinuousClock.now < started + .seconds(5) {
+                received += 1
+                progress?(received, 10_000)
+                if ContinuousClock.now >= started + .milliseconds(450), observed.get { break }
+                try await Task.sleep(for: .milliseconds(30))
             }
         }
         let dm = try manager([provider], dirs)
         dm.startDownload(galleryInfo(), label: nil)
         dm.enterBackground()
-        #expect(await eventually { dm.partialPageProgress > 0 && dm.partialPageProgress < 1 })
+        let sawPartial = await eventually { dm.partialPageProgress > 0 && dm.partialPageProgress < 1 }
+        observed.withLock { $0 = true }
+        #expect(sawPartial)
         #expect(await eventually { dm.isIdle })
         #expect(dm.downloadState(100) == DownloadInfo.stateFinish)
         #expect(provider.with { $0.downloads } == [0])
@@ -73,7 +81,7 @@ import Testing
         let timer = PageTransfer(timeout: .milliseconds(120))
         await #expect(throws: PageTransfer.Stalled.self) {
             try await timer.run {
-                for _ in 0..<25 {
+                for _ in 0..<100 {
                     timer.received(1)
                     try await Task.sleep(for: .milliseconds(20))
                 }
@@ -183,6 +191,8 @@ import Testing
         let gate = AsyncGate()
         b.gate = gate
         let dm = try manager([a, b], dirs)
+        // b 通过 gate 暂挂直到校验完让位状态，避免短 idleTimeout 在 gate 放行前误触发超时。
+        await dm.registry.updateEnvironment { $0.settings.downloadTimeout = 10 }
         dm.startDownload(galleryInfo(1), label: nil)
         dm.startDownload(galleryInfo(2), label: nil)
         let yielded = await eventually { dm.currentGid == 2 && dm.waitList == [1] }
@@ -208,6 +218,8 @@ import Testing
             }
         }
         let dm = try manager([a, b], dirs)
+        // 本测试验证后台时间到期后的暂停与恢复，避免短 idleTimeout 在等待进入 imageHook 期间抢先触发让位。
+        await dm.registry.updateEnvironment { $0.settings.downloadTimeout = 10 }
         dm.startDownload(galleryInfo(1), label: nil)
         dm.startDownload(galleryInfo(2), label: nil)
         dm.enterBackground()

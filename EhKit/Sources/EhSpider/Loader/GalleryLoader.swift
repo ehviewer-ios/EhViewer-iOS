@@ -235,7 +235,7 @@ public actor GalleryLoader: ReaderPageSource {
     public nonisolated var events: AsyncStream<LoaderEvent> { broadcaster.subscribe() }
 
     private var taskPriority: TaskPriority {
-        mode == .download ? .utility : .userInitiated
+        mode == .download ? .medium : .userInitiated
     }
 
     /// 开始加载（幂等）。由注册表创建时自动调用

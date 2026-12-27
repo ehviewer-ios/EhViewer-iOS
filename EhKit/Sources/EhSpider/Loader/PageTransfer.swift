@@ -18,6 +18,14 @@ struct PageTransfer: Sendable {
         self.timeout = timeout
     }
 
+    private func markStarted() {
+        activity.withLock {
+            if $0.received == 0 {
+                $0.lastData = .now
+            }
+        }
+    }
+
     func received(_ count: Int64) {
         activity.withLock {
             guard count > $0.received else { return }
@@ -37,7 +45,10 @@ struct PageTransfer: Sendable {
         guard let timeout else { return try await operation() }
         return try await withThrowingTaskGroup(of: T.self) { group in
             defer { group.cancelAll() }
-            group.addTask { try await operation() }
+            group.addTask {
+                markStarted()
+                return try await operation()
+            }
             group.addTask {
                 while true {
                     let deadline = activity.get.lastData + timeout

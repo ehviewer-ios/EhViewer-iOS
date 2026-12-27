@@ -6,5 +6,6 @@ export PATH="$HOME/bin:$PATH"
 xcodegen generate --quiet
 xcodebuild -project EhViewer.xcodeproj -scheme EhViewer -configuration Debug \
   -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath build/DerivedData \
+  -clonedSourcePackagesDirPath build/SourcePackages \
   CODE_SIGNING_ALLOWED=NO -skipPackagePluginValidation build 2>&1 \
   | grep -E "error:|warning: .*deprecated|BUILD (SUCCEEDED|FAILED)" | sort -u | head -${MAX_ERRORS:-80}
