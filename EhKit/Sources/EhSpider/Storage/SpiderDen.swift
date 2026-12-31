@@ -75,6 +75,8 @@ public final class SpiderDen: @unchecked Sendable {
     private var _downloadDir: URL?
     /// 已确认没有既有下载目录（避免阅读时反复扫描下载根目录）
     private var _noExistingDir = false
+    /// 该画廊下载项已被删除：禁止后续任何后台写盘重新建目录或写 `DOWNLOAD_DIRNAME`
+    private var _invalidated = false
     private var _syncDownloadWhileReading: Bool
     private let fileManager = FileManager()
 
@@ -103,11 +105,42 @@ public final class SpiderDen: @unchecked Sendable {
 
     public var isDownloadMode: Bool { mode == .download }
 
-    private var shouldSyncDownloadWhileReading: Bool { mode == .read && syncDownloadWhileReading }
+    /// 标记下载目录已失效（删除下载时同步调用，阻断未退出的 worker 或阅读器再次建目录/写盘）
+    public func invalidateDownloadDir() {
+        lock.withLock {
+            _invalidated = true
+            _downloadDir = nil
+            _noExistingDir = true
+        }
+    }
+
+    /// 重新允许写入下载目录（画廊仍在阅读器中打开、删除后又重新开始下载时调用）
+    public func revalidateDownloadDir() {
+        lock.withLock {
+            _invalidated = false
+            _downloadDir = nil
+            _noExistingDir = false
+        }
+    }
+
+    public var isDownloadDirInvalidated: Bool {
+        lock.withLock { _invalidated }
+    }
+
+    /// 仅已存在于 `DOWNLOADS` 表的画廊允许“阅读时同步下载”写入下载目录，避免纯在线阅读产生孤儿目录与孤儿映射。
+    private var isTrackedDownload: Bool {
+        guard let db = location.database else { return false }
+        return (try? db.containDownloadInfo(gid: gid)) ?? false
+    }
+
+    private var shouldSyncDownloadWhileReading: Bool {
+        mode == .read && syncDownloadWhileReading && !isDownloadDirInvalidated && isTrackedDownload
+    }
 
     // MARK: - 下载目录
 
     private func resolveDownloadDirLocked() -> URL? {
+        if _invalidated { return nil }
         if let d = _downloadDir { return d }
         _downloadDir = location.galleryDownloadDir(for: galleryInfo)
         return _downloadDir
@@ -117,6 +150,7 @@ public final class SpiderDen: @unchecked Sendable {
     @discardableResult
     public func prepareDownloadStorage() -> Bool {
         if mode != .download { return true }
+        if isDownloadDirInvalidated { return false }
         return ensureDownloadDirExists()
     }
 
@@ -136,7 +170,8 @@ public final class SpiderDen: @unchecked Sendable {
         switch mode {
         case .read: return true
         case .download:
-            guard let d = lock.withLock({ _downloadDir }) else { return false }
+            let (invalidated, d) = lock.withLock { (_invalidated, _downloadDir) }
+            guard !invalidated, let d else { return false }
             return ImageFiles.isDirectory(d, fileManager: fileManager)
         }
     }
@@ -145,6 +180,7 @@ public final class SpiderDen: @unchecked Sendable {
     public var downloadDir: URL? {
         // 未登记过目录名时不生成新名字，避免阅读时登记无用的 DOWNLOAD_DIRNAME
         let dir: URL? = lock.withLock {
+            if _invalidated { return nil }
             if let d = _downloadDir { return d }
             if _noExistingDir { return nil }
             if let existing = location.existingGalleryDownloadDir(gid: gid) {
@@ -216,8 +252,14 @@ public final class SpiderDen: @unchecked Sendable {
     }
 
     private func commitToDownloadDir(_ index: Int, _ temp: URL, _ ext: String) throws -> URL {
-        guard let dir = downloadDir ?? (ensureDownloadDirExists() ? lock.withLock({ _downloadDir }) : nil) else {
+        guard !isDownloadDirInvalidated else {
+            throw EhError.cancelled
+        }
+        guard let dir = downloadDir ?? (ensureDownloadDirExists() ? lock.withLock({ _invalidated ? nil : _downloadDir }) : nil) else {
             throw EhError.other("写入失败：下载目录不可用")
+        }
+        guard !isDownloadDirInvalidated else {
+            throw EhError.cancelled
         }
         let dst = dir.appendingPathComponent(SpiderNaming.imageFilename(index: index, extension: SpiderNaming.fixExtension(ext)))
         // 优先原子 rename；跨卷（EXDEV）时复制到目标目录临时文件再原子替换。替换成功后再清理旧扩展名。

@@ -151,17 +151,59 @@ private let jsonType = "application/json; charset=utf-8"
 
     @Test func fillByApiBestEffortSkipsFailedBatch() async throws {
         let list = (1...30).map { GalleryInfo(gid: Int64($0), token: "t") }
-        let n = Box(0)
         let (api, _) = makeAPI { r in
-            n.mutate { $0 += 1 }
-            if n.value == 1 { return html(r, "<html>oops</html>", status: 500) }
+            if r.bodyString.contains("[1,\"t\"]") { return html(r, "<html>oops</html>", status: 500) }
             return json(r, gmetadata((26...30).map { (Int64($0), "t", [], 3) }))
         }
         await #expect(throws: EhError.self) { _ = try await api.fillGalleryListByApi(list, referer: "r") }
-        n.value = 0
-        let filled = await api.fillGalleryListByApiBestEffort(list, referer: "r")
+        let filled = await api.fillGalleryListByApiBestEffort(
+            list, referer: "r", maxAttempts: 2, batchDelay: .zero, retryBaseDelay: .zero
+        )
         #expect(filled.prefix(25).allSatisfy { $0.pages == 0 })
         #expect(filled.suffix(5).allSatisfy { $0.pages == 3 })
+    }
+
+    @Test func fillByApiBestEffortRetriesTransientBatchAndMergesThreeBatches() async throws {
+        let list = (1...55).map { GalleryInfo(gid: Int64($0), token: String(format: "%010d", $0)) }
+        let batch1Attempts = Box(0)
+        let (api, mock) = makeAPI { r in
+            let body = r.bodyString
+            if body.contains("[1,\"0000000001\"]") {
+                batch1Attempts.mutate { $0 += 1 }
+                if batch1Attempts.value == 1 {
+                    return html(r, "<html>transient 503</html>", status: 503)
+                }
+            }
+            let matched = list.filter { body.contains("[\($0.gid),\"\($0.token)\"]") }
+            var entries: [String] = []
+            for gi in matched {
+                if gi.gid == 10 {
+                    entries.append("{\"gid\":10,\"error\":\"Key missing\"}")
+                } else {
+                    entries.append("""
+                    {"gid":\(gi.gid),"token":"\(gi.token)","title":"T\(gi.gid)","title_jpn":"J\(gi.gid)","category":"Manga","thumb":"https://ehgt.org/t/\(gi.gid).jpg","uploader":"u","posted":"1700000000","filecount":"12","rating":"4.52","tags":["language:chinese"]}
+                    """)
+                }
+            }
+            return json(r, "{\"gmetadata\":[\(entries.joined(separator: ","))]}")
+        }
+        let filled = await api.fillGalleryListByApiBestEffort(
+            list, referer: "r", maxAttempts: 3, batchDelay: .zero, retryBaseDelay: .zero
+        )
+        #expect(batch1Attempts.value == 2)
+        // 3 个批次 + 第 1 批重试 1 次 = 4 次请求
+        #expect(mock.requests.count == 4)
+        #expect(filled.count == 55)
+        for gi in filled {
+            if gi.gid == 10 {
+                #expect(gi.title == nil)
+                #expect(gi.pages == 0)
+            } else {
+                #expect(gi.title == "T\(gi.gid)")
+                #expect(gi.pages == 12)
+                #expect(gi.simpleTags == ["language:chinese"])
+            }
+        }
     }
 
     @Test func imageSearchMultipart() async throws {

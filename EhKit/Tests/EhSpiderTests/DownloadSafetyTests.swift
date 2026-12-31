@@ -197,4 +197,45 @@ import Testing
         f.manager.deleteDownload(gid)
         #expect(cache.read(gid: gid) == nil)
     }
+
+    @Test func cleanupRemovesDownloadDirnameMappedUnfinishedOrphanAndStandaloneMappings() throws {
+        let f = try ImportTests.Fixture()
+        defer { f.dirs.cleanup() }
+        let root = f.dirs.download
+        let fm = FileManager.default
+
+        // 1. 正常孤儿目录 + 孤儿 DOWNLOAD_DIRNAME 映射
+        let normalOrphan = try gallery(root, "51-Orphan", gid: 51)
+        try f.db.putDownloadDirname(gid: 51, dirname: normalOrphan.lastPathComponent)
+
+        // 2. 中途取消未写出 .ehviewer 的已映射孤儿目录
+        let unfinished = root.appendingPathComponent("52-Unfinished", isDirectory: true)
+        try fm.createDirectory(at: unfinished, withIntermediateDirectories: true)
+        try FakeProvider.imageData(0).write(to: unfinished.appendingPathComponent("00000001.jpg"))
+        try f.db.putDownloadDirname(gid: 52, dirname: unfinished.lastPathComponent)
+
+        // 3. 仅有数据库残留映射（磁盘目录已不存在）
+        try f.db.putDownloadDirname(gid: 53, dirname: "53-Dangling")
+
+        // 4. 活跃下载目录与映射受保护
+        let activeDir = try gallery(root, "54-Active", gid: 54)
+        try f.db.saveDownload(DownloadInfo(gid: 54, token: token), dirname: activeDir.lastPathComponent)
+
+        let candidates = try RedundantDownload.candidates(in: root, database: f.db, excluding: [])
+        #expect(candidates.map(\.gid) == [51, 52])
+        #expect(try RedundantDownload.orphanDirnameCount(database: f.db, excluding: []) == 3)
+
+        let removedDirs = try RedundantDownload.remove(candidates, in: root, database: f.db, excluding: [])
+        #expect(removedDirs == 2)
+        #expect(!fm.fileExists(atPath: normalOrphan.path))
+        #expect(!fm.fileExists(atPath: unfinished.path))
+        #expect(try f.db.downloadDirname(gid: 51) == nil)
+        #expect(try f.db.downloadDirname(gid: 52) == nil)
+
+        let removedMappings = try RedundantDownload.cleanOrphanDirnames(database: f.db, excluding: [])
+        #expect(removedMappings == 1)
+        #expect(try f.db.downloadDirname(gid: 53) == nil)
+        #expect(try f.db.downloadDirname(gid: 54) == activeDir.lastPathComponent)
+        #expect(fm.fileExists(atPath: activeDir.path))
+    }
 }

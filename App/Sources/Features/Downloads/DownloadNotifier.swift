@@ -261,6 +261,9 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
         case let .started(info):
             batch.record(nil, for: info.gid)
             removeNotifications(ids: [DownloadNotificationReconciler.galleryIdentifier(for: info.gid)])
+            if !DownloadDisplay.isLocal(info), DownloadManager.hasIncompleteMetadata(info) {
+                Task { [weak model] in await model?.repairDownloadMetadata(for: [info.gid]) }
+            }
             scheduleReconcile()
 
         case .pageFinished:
@@ -282,6 +285,9 @@ final class DownloadNotifier: NSObject, UNUserNotificationCenterDelegate {
             }
             // 下载完成或部分完成后即持久化画廊封面 .thumb（优先命中本地缓存，不额外耗流）
             model.syncDownloadThumbnails(for: [info.gid])
+            if !DownloadDisplay.isLocal(info), DownloadManager.hasIncompleteMetadata(info) {
+                Task { [weak model] in await model?.repairDownloadMetadata(for: [info.gid]) }
+            }
 
             if !ok, isActive {
                 model.toast.showError("下载失败：\(title(info))（\(info.legacy) 页未完成）")

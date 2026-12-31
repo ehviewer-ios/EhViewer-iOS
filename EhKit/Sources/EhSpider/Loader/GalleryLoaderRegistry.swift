@@ -78,9 +78,10 @@ public actor GalleryLoaderRegistry {
     }
 
     /// 释放 mode 引用；无引用时同步移出表并停止
-    public func release(_ loader: GalleryLoader, mode: LoaderMode) async {
+    public func release(_ loader: GalleryLoader, mode: LoaderMode, waitForStop: Bool = false) async {
         guard var entry = entries[loader.gid], entry.loader === loader else {
             // 已被移除（重复释放）
+            if waitForStop { await loader.stopAndWait() }
             return
         }
         switch mode {
@@ -95,8 +96,17 @@ public actor GalleryLoaderRegistry {
         }
         _ = await loader.release(mode)
         if shouldStop {
-            await loader.stop()
+            if waitForStop {
+                await loader.stopAndWait()
+            } else {
+                await loader.stop()
+            }
         }
+    }
+
+    /// 标记指定 gid 正在运行的加载器停止写入下载目录（即使用户仍在阅读器中打开也不再触碰 download/）
+    public func invalidateDownload(gid: Int64) async {
+        await entries[gid]?.loader.invalidateDownloadStorage()
     }
 
     public func loader(gid: Int64) -> GalleryLoader? { entries[gid]?.loader }

@@ -68,9 +68,13 @@ public final class DownloadManager {
     @ObservationIgnored private var _infosSnapshot: [Int64: DownloadInfo] = [:]
     /// 线程安全的已下载 gid 集合（供后台封面加载 O(1) 跳过未下载画廊的 SQLite 查询）
     @ObservationIgnored private let knownGids = LockedBox<Set<Int64>>([])
+    /// 已请求删除的 gid 集合（同步阻断排队中尚未执行的 obtain 再次拉起下载并建目录）
+    @ObservationIgnored private let deletedGids = LockedBox<Set<Int64>>([])
 
     /// 当前任务获取加载器的 Task（释放时等待它完成后再 release，保证与后续 obtain 的顺序）
-    @ObservationIgnored private var currentObtain: Task<(GalleryLoader, AsyncStream<LoaderEvent>), Never>?
+    @ObservationIgnored private var currentObtain: Task<(GalleryLoader, AsyncStream<LoaderEvent>)?, Never>?
+    /// 当前活跃下载任务对应的加载器（删除时用于同步阻断 SpiderDen 写盘）
+    @ObservationIgnored private var currentLoader: GalleryLoader?
     @ObservationIgnored private var currentGeneration: UUID?
     @ObservationIgnored private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var registryChain: Task<Void, Never>?
@@ -143,6 +147,7 @@ public final class DownloadManager {
             mergedWait.append(gid)
         }
         labelList = labels
+        deletedGids.withLock { $0.subtract(map.keys) }
         replaceAllInfos(map)
         order = ids
         waitList = mergedWait
@@ -335,16 +340,29 @@ public final class DownloadManager {
         // obtain 也走串行链；await Task.value 不受取消影响，保证拿到的加载器一定会被释放。
         // 下载任务固定使用 .medium：低于 UI（.userInteractive）与封面/阅读（.userInitiated），同时避免 .utility 在高并发下被饿死。
         let previous = registryChain
-        let obtainTask = Task.detached(priority: .medium) {
+        let deleted = deletedGids
+        let obtainTask = Task.detached(priority: .medium) { () -> (GalleryLoader, AsyncStream<LoaderEvent>)? in
             await previous?.value
-            return await registry.obtainWithEvents(galleryInfo, mode: .download, download: download)
+            if deleted.withLock({ $0.contains(gid) }) { return nil }
+            let pair = await registry.obtainWithEvents(galleryInfo, mode: .download, download: download)
+            if deleted.withLock({ $0.contains(gid) }) {
+                pair.0.den.invalidateDownloadDir()
+                await registry.release(pair.0, mode: .download, waitForStop: true)
+                return nil
+            }
+            return pair
         }
         registryChain = Task.detached(priority: .medium) { _ = await obtainTask.value }
         currentObtain = obtainTask
         let speed = self.speed
         eventTask = Task.detached(priority: .medium) { [weak self] in
-            let (_, events) = await obtainTask.value
-            guard !Task.isCancelled else { return }
+            guard let (loader, events) = await obtainTask.value else { return }
+            let stillActive = await MainActor.run { [weak self] () -> Bool in
+                guard let self, self.currentGeneration == generation, self.currentGid == gid else { return false }
+                self.currentLoader = loader
+                return true
+            }
+            guard stillActive, !Task.isCancelled else { return }
             for await event in events {
                 guard !Task.isCancelled else { break }
                 // 高频字节进度完全在后台线程累加速率，不唤醒主线程
@@ -380,18 +398,28 @@ public final class DownloadManager {
     }
 
     /// 释放当前任务的加载器（release 排在串行链上，位于之后任何 obtain 之前）
-    private func releaseCurrentLoader() {
+    private func releaseCurrentLoader(waitForStop: Bool = false) {
         currentGeneration = nil
         eventTask?.cancel()
         eventTask = nil
+        if waitForStop {
+            currentLoader?.den.invalidateDownloadDir()
+        }
+        currentLoader = nil
         if let obtain = currentObtain {
             let registry = registry
             enqueueRegistryOp {
-                let (loader, _) = await obtain.value
-                await registry.release(loader, mode: .download)
+                guard let (loader, _) = await obtain.value else { return }
+                if waitForStop { loader.den.invalidateDownloadDir() }
+                await registry.release(loader, mode: .download, waitForStop: waitForStop)
             }
         }
         currentObtain = nil
+    }
+
+    /// 等待串行链中排队的加载器释放与删除后清理全部完成
+    public func waitForPendingCleanup() async {
+        await registryChain?.value
     }
 
     private func handle(_ event: LoaderEvent, gid: Int64) {
@@ -455,9 +483,11 @@ public final class DownloadManager {
     /// 对应 `startDownload(GalleryInfo, label)`
     public func startDownload(_ galleryInfo: GalleryInfo, label: String?) {
         if currentGid == galleryInfo.gid || galleryInfo.token == Self.localToken { return }
+        deletedGids.withLock { _ = $0.remove(galleryInfo.gid) }
         let pages = (1...SpiderInfo.maxPages).contains(galleryInfo.pages) ? galleryInfo.pages : 0
         if let info = infos[galleryInfo.gid] {
             if Self.isLocalOnly(info) { return }
+            _ = repairMetadataIfNeeded(from: galleryInfo)
             if info.state != DownloadInfo.stateWait {
                 update(info.gid, persist: true) {
                     $0.state = DownloadInfo.stateWait
@@ -482,6 +512,7 @@ public final class DownloadManager {
 
     /// 对应 `startRangeDownload`：NONE / FAILED / FINISH 的项入队
     public func startRangeDownload(_ gids: [Int64]) {
+        deletedGids.withLock { $0.subtract(gids) }
         var changed = false
         let seq: [Int64] = downloadOrderAsc ? gids : gids.reversed()
         for gid in seq {
@@ -498,6 +529,7 @@ public final class DownloadManager {
 
     /// 对应 `startAllDownload`：NONE / FAILED 的项入队
     public func startAllDownload() {
+        deletedGids.withLock { $0.subtract(order) }
         var changed = false
         for gid in order {
             guard let info = infos[gid], !Self.isLocalOnly(info) else { continue }
@@ -514,6 +546,7 @@ public final class DownloadManager {
 
     /// 对应 `addDownload(List<DownloadInfo>)`（导入 / 数据迁移）
     public func addDownload(_ list: [DownloadInfo]) {
+        deletedGids.withLock { $0.subtract(list.map(\.gid)) }
         for var info in list where infos[info.gid] == nil {
             if info.state == DownloadInfo.stateWait || info.state == DownloadInfo.stateDownload {
                 info.state = DownloadInfo.stateNone
@@ -537,6 +570,7 @@ public final class DownloadManager {
     /// 对应 `addDownload(GalleryInfo, label, state)`
     public func addDownload(_ galleryInfo: GalleryInfo, label: String?, state: Int = DownloadInfo.stateNone) {
         guard infos[galleryInfo.gid] == nil else { return }
+        deletedGids.withLock { _ = $0.remove(galleryInfo.gid) }
         ensureLabelExists(label)
         var info = DownloadInfo(galleryInfo, state: state, time: now(), label: label)
         if state == DownloadInfo.stateWait || state == DownloadInfo.stateDownload { info.state = DownloadInfo.stateNone }
@@ -559,6 +593,7 @@ public final class DownloadManager {
     /// 仅在确认目录内容后登记。补齐仅有数据库记录的画廊时保留已有标题、标签与排序。
     @discardableResult
     public func registerDirectory(_ incoming: DownloadInfo, dirname: String) throws -> DownloadInfo {
+        deletedGids.withLock { _ = $0.remove(incoming.gid) }
         var info = incoming
         if let old = infos[info.gid] {
             guard old.archiveUri == nil, old.token == info.token, currentGid != info.gid,
@@ -599,6 +634,85 @@ public final class DownloadManager {
         update(galleryInfo.gid, persist: true) { $0.copyGalleryInfo(galleryInfo) }
     }
 
+    /// 非本地画廊下载项是否缺少核心展示元数据（如离线恢复或 gdata 失败遗留的裸记录）。
+    public nonisolated static func hasIncompleteMetadata(_ info: DownloadInfo) -> Bool {
+        guard !isLocalOnly(info), info.gid > 0 else { return false }
+        let title = info.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if title.isEmpty || title == String(info.gid)
+            || title.hasPrefix(SpiderNaming.downloadDirnamePrefix(gid: info.gid)) {
+            return true
+        }
+        if info.thumb?.isEmpty ?? true { return true }
+        if info.category == EhCategory.unknown.rawValue { return true }
+        if info.uploader?.isEmpty ?? true { return true }
+        if info.posted?.isEmpty ?? true { return true }
+        return false
+    }
+
+    /// 判断 `GalleryInfo` 是否包含真实元数据（排除仅含 gid/token 的空占位）。
+    public nonisolated static func hasPopulatedMetadata(_ info: GalleryInfo) -> Bool {
+        !(info.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            || !(info.titleJpn?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            || !(info.thumb?.isEmpty ?? true)
+            || info.category != .unknown
+            || !(info.uploader?.isEmpty ?? true)
+            || !(info.posted?.isEmpty ?? true)
+            || info.rating > 0
+            || info.simpleTags != nil
+    }
+
+    /// 使用详情页或 gdata 获取的画廊信息自动补全残缺的下载项元数据。
+    /// 严格保留原有的 `state` / `legacy` / `time` / `label` / `archiveUri`，不覆盖已完整的字段。
+    @discardableResult
+    public func repairMetadataIfNeeded(from incoming: GalleryInfo) -> Bool {
+        guard incoming.gid > 0, let existing = infos[incoming.gid], !Self.isLocalOnly(existing),
+              Self.hasPopulatedMetadata(incoming) else { return false }
+        if let oldToken = existing.token, !oldToken.isEmpty,
+           !incoming.token.isEmpty, oldToken != incoming.token {
+            return false
+        }
+        var updated = existing
+        let prefix = SpiderNaming.downloadDirnamePrefix(gid: existing.gid)
+        let oldTitle = existing.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let wasBareRecord = (existing.thumb?.isEmpty ?? true)
+            && existing.category == EhCategory.unknown.rawValue
+            && (existing.uploader?.isEmpty ?? true)
+            && (existing.posted?.isEmpty ?? true)
+        if let newTitle = incoming.title?.trimmingCharacters(in: .whitespacesAndNewlines), !newTitle.isEmpty,
+           oldTitle.isEmpty || oldTitle == String(existing.gid) || oldTitle.hasPrefix(prefix) || wasBareRecord {
+            updated.title = newTitle
+        }
+        if (existing.titleJpn?.isEmpty ?? true), let newJpn = incoming.titleJpn, !newJpn.isEmpty {
+            updated.titleJpn = newJpn
+        }
+        if (existing.token?.isEmpty ?? true), !incoming.token.isEmpty {
+            updated.token = incoming.token
+        }
+        if (existing.thumb?.isEmpty ?? true), let newThumb = incoming.thumb, !newThumb.isEmpty {
+            updated.thumb = newThumb
+        }
+        if existing.category == EhCategory.unknown.rawValue, incoming.category != .unknown {
+            updated.category = incoming.category.rawValue
+        }
+        if (existing.posted?.isEmpty ?? true), let newPosted = incoming.posted, !newPosted.isEmpty {
+            updated.posted = newPosted
+        }
+        if (existing.uploader?.isEmpty ?? true), let newUploader = incoming.uploader, !newUploader.isEmpty {
+            updated.uploader = newUploader
+        }
+        if existing.rating <= 0, incoming.rating > 0 {
+            updated.rating = incoming.rating
+        }
+        if (existing.simpleLanguage?.isEmpty ?? true), let newLang = incoming.simpleLanguage, !newLang.isEmpty {
+            updated.simpleLanguage = newLang
+        }
+        guard updated != existing else { return false }
+        storeInfo(updated)
+        listRevision &+= 1
+        try? database.putDownloadInfo(updated)
+        return true
+    }
+
     // MARK: - 停止
 
     /// 对应 `stopDownloadInternal`（不调 ensureDownload）
@@ -616,9 +730,10 @@ public final class DownloadManager {
 
     /// 对应 `stopCurrentDownloadInternal`
     @discardableResult
-    private func stopCurrentDownloadInternal(newState: Int = DownloadInfo.stateNone) -> DownloadInfo? {
+    private func stopCurrentDownloadInternal(newState: Int = DownloadInfo.stateNone,
+                                             waitForStop: Bool = false) -> DownloadInfo? {
         let gid = currentGid
-        releaseCurrentLoader()
+        releaseCurrentLoader(waitForStop: waitForStop)
         currentGid = nil
         stopSpeedReminder()
         guard let gid else { return nil }
@@ -667,7 +782,9 @@ public final class DownloadManager {
 
     public func deleteRangeDownload(_ gids: [Int64], deleteFiles: Bool = false, archiveDirectories: [URL] = []) {
         let set = Set(gids)
-        if let c = currentGid, set.contains(c) { stopCurrentDownloadInternal() }
+        guard !set.isEmpty else { return }
+        deletedGids.withLock { $0.formUnion(set) }
+        if let c = currentGid, set.contains(c) { stopCurrentDownloadInternal(waitForStop: true) }
         waitList.removeAll { set.contains($0) }
 
         // 删除前只建一次索引。读取时按名称猜测的目录不能直接用于删除。
@@ -675,23 +792,33 @@ public final class DownloadManager {
         let index = deleteFiles && rows.contains(where: { !Self.isLocalArchive($0) })
             ? location.root.flatMap { try? DownloadDirectoryIndex(root: $0, database: database) } : nil
         var archives = Set<URL>()
+        var postStopTargets: [(gid: Int64, token: String?, expectedDirname: String?, deleteDir: Bool)] = []
         for info in rows {
             let gid = info.gid
             yieldedPages[gid] = nil
-            try? database.removeDownloadInfo(gid: gid)
+            let mappedDirname = index?.mappedDirname(for: gid) ?? (try? database.downloadDirname(gid: gid))
+            // 无论是否同时删磁盘文件，都在单事务内同步删除 DOWNLOADS 与 DOWNLOAD_DIRNAME，避免残留孤儿映射
+            try? database.removeDownload(gid: gid)
             removeInfo(gid)
             if deleteFiles || Self.isLocalArchive(info) { spiderInfoCache?.remove(gid: gid) }
+            if !Self.isLocalArchive(info) {
+                postStopTargets.append((gid: gid, token: info.token, expectedDirname: mappedDirname, deleteDir: deleteFiles))
+            }
             guard deleteFiles else { continue }
             if Self.isLocalArchive(info) {
                 // 只删除明确记录的压缩包。按同名文件回退仅用于读取。
                 if let file = Self.resolvedArchiveURL(for: info, archiveDirectory: nil) {
                     archives.insert(file.standardizedFileURL)
                 }
-            } else if let dir = try? index?.directory(for: gid),
-                      (try? Self.checkedDirectory(dir, gid: gid, token: info.token)) != nil {
-                try? FileManager.default.removeItem(at: dir)
+            } else if let dir = try? index?.directory(for: gid) {
+                let verified = (try? Self.checkedDirectory(dir, gid: gid, token: info.token)) != nil
+                let removableUnfinished = !verified
+                    && (index?.isExplicitlyMapped(dir.lastPathComponent, for: gid) ?? false)
+                    && Self.isRemovableUnfinishedDirectory(dir)
+                if verified || removableUnfinished {
+                    try? FileManager.default.removeItem(at: dir)
+                }
             }
-            try? database.removeDownloadDirname(gid: gid)
         }
         order.removeAll { set.contains($0) }
 
@@ -706,6 +833,37 @@ public final class DownloadManager {
                 try? FileManager.default.removeItem(at: file)
             }
         }
+
+        // 在活跃下载/阅读器彻底退出后，二次清扫竞态期间可能写出的 DOWNLOAD_DIRNAME 与残片目录
+        let registry = registry
+        let db = database
+        let root = location.root
+        let cache = spiderInfoCache
+        let targets = postStopTargets
+        enqueueRegistryOp {
+            for gid in set {
+                guard (try? db.containDownloadInfo(gid: gid)) == false else { continue }
+                await registry.invalidateDownload(gid: gid)
+            }
+            guard !targets.isEmpty else { return }
+            let postIndex: DownloadDirectoryIndex? = root.flatMap { try? DownloadDirectoryIndex(root: $0, database: db) }
+            for target in targets {
+                guard (try? db.containDownloadInfo(gid: target.gid)) == false else { continue }
+                if target.deleteDir, let dir = try? postIndex?.directory(for: target.gid) {
+                    let verified = (try? Self.checkedDirectory(dir, gid: target.gid, token: target.token)) != nil
+                    let mappedOrExpected = (postIndex?.isExplicitlyMapped(dir.lastPathComponent, for: target.gid) ?? false)
+                        || (target.expectedDirname != nil && dir.lastPathComponent == target.expectedDirname)
+                    if verified || (mappedOrExpected && Self.isRemovableUnfinishedDirectory(dir)) {
+                        try? FileManager.default.removeItem(at: dir)
+                    }
+                }
+                if target.deleteDir {
+                    cache?.remove(gid: target.gid)
+                }
+                try? db.removeDownloadDirname(gid: target.gid)
+            }
+        }
+
         ensureDownload()
     }
 

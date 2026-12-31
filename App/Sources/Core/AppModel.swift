@@ -59,6 +59,8 @@ final class AppModel {
     @ObservationIgnored var webSignOutTask: Task<Void, Never>?
     /// 登录后拉取昵称与头像的任务（退出或换号时取消，防止旧隐藏 WebView 覆盖新号 Cookie）
     @ObservationIgnored private var profileFetchTask: Task<Void, Never>?
+    /// 正在通过 gdata 自愈元数据的画廊 gid（去重，避免开始与完成事件重复请求）
+    @ObservationIgnored private var metadataRepairInFlight: Set<Int64> = []
 
     /// 跨页面同步的画廊状态补丁（详情页/收藏页/长按菜单改收藏或评分后，浏览与历史列表实时刷新）
     struct GalleryPatch: Equatable {
@@ -400,41 +402,94 @@ final class AppModel {
         }
     }
 
-    /// 全量补齐缺失 Tag（经 gdata，零图片配额）并为所有已有画廊目录重新落盘最新 `ComicInfo.xml` 与 `eh-metadata.json`
+    /// 对指定下载项执行一次性元数据自愈（通过 gdata 补齐缺失的标题/封面/分类/评分/标签，不消耗图片配额）。
+    func repairDownloadMetadata(
+        for gids: [Int64],
+        batchDelay: Duration = .milliseconds(300),
+        retryBaseDelay: Duration = .milliseconds(500)
+    ) async {
+        guard startupError == nil, !isMigratingDownloads else { return }
+        let targets: [GalleryInfo] = gids.compactMap { gid in
+            guard !metadataRepairInFlight.contains(gid),
+                  let info = downloads.downloadInfo(gid),
+                  !DownloadDisplay.isLocal(info),
+                  let token = info.token, !token.isEmpty,
+                  DownloadManager.hasIncompleteMetadata(info) else { return nil }
+            return GalleryInfo(gid: gid, token: token)
+        }
+        guard !targets.isEmpty else { return }
+        let targetGids = targets.map(\.gid)
+        metadataRepairInFlight.formUnion(targetGids)
+        defer { metadataRepairInFlight.subtract(targetGids) }
+
+        let filled = await api.fillGalleryListByApiBestEffort(
+            targets, referer: site.referer, batchDelay: batchDelay, retryBaseDelay: retryBaseDelay
+        )
+        let populated = filled.filter { DownloadManager.hasPopulatedMetadata($0) }
+        guard !populated.isEmpty else { return }
+
+        var repairedGids: [Int64] = []
+        var tagRows: [GalleryTags] = []
+        for gi in populated {
+            if downloads.repairMetadataIfNeeded(from: gi) {
+                repairedGids.append(gi.gid)
+            }
+            if let tags = gi.simpleTags, !tags.isEmpty {
+                tagRows.append(GalleryTags(gid: gi.gid, namespacedTags: tags))
+            }
+        }
+        if !tagRows.isEmpty {
+            let db = database
+            await Task.detached(priority: .utility) {
+                for row in tagRows { try? db.saveGalleryTags(row) }
+            }.value
+            downloadTags.refresh(self)
+        }
+        if !repairedGids.isEmpty {
+            syncDownloadThumbnails(for: repairedGids)
+            syncSidecarMetadata(for: repairedGids)
+        }
+    }
+
+    /// 全量补齐缺失 Tag 与残缺基础元数据（经 gdata，零图片配额）并为所有已有画廊目录重新落盘最新 `ComicInfo.xml` 与 `eh-metadata.json`
     func backfillAllDownloadMetadata(
-        onProgress: @escaping @MainActor @Sendable (Int, Int) -> Void = { _, _ in }
+        onProgress: @escaping @MainActor @Sendable (Int, Int) -> Void = { _, _ in },
+        gdataBatchDelay: Duration = .milliseconds(300),
+        gdataRetryBaseDelay: Duration = .milliseconds(500)
     ) async -> (written: Int, failed: Int) {
         guard !isMigratingDownloads else { return (0, 0) }
         beginStorageOperation()
         defer { endStorageOperation() }
-        let allInfos = downloads.allInfoList
-        // 1. 通过 gdata 补齐尚未缓存标签的非本地画廊（不消耗图片配额）
-        let ehInfos = allInfos.filter { !DownloadDisplay.isLocal($0) && !($0.token ?? "").isEmpty }
+        let initialInfos = downloads.allInfoList
+        // 1. 通过 gdata 补齐尚未缓存标签或基础元数据残缺的非本地画廊（不消耗图片配额）
+        let ehInfos = initialInfos.filter { !DownloadDisplay.isLocal($0) && !($0.token ?? "").isEmpty }
         let cachedGids = Set(((try? database.galleryTags(gids: ehInfos.map(\.gid))) ?? []).map(\.gid))
-        let missingTagInfos = ehInfos.filter { !cachedGids.contains($0.gid) }
-        if !missingTagInfos.isEmpty {
-            let targets = missingTagInfos.map { GalleryInfo(gid: $0.gid, token: $0.token ?? "") }
-            var start = 0
-            while start < targets.count {
-                let end = min(start + EhAPI.maxGdataRequestSize, targets.count)
-                let filled = await api.fillGalleryListByApiBestEffort(Array(targets[start..<end]), referer: site.referer)
-                let rows = filled.compactMap { gi -> GalleryTags? in
-                    guard let tags = gi.simpleTags, !tags.isEmpty else { return nil }
-                    return GalleryTags(gid: gi.gid, namespacedTags: tags)
-                }
-                if !rows.isEmpty {
-                    let db = database
-                    await Task.detached(priority: .utility) {
-                        for row in rows { try? db.saveGalleryTags(row) }
-                    }.value
-                }
-                start = end
-                if start < targets.count { try? await Task.sleep(for: .milliseconds(400)) }
+        let needGdataInfos = ehInfos.filter { !cachedGids.contains($0.gid) || DownloadManager.hasIncompleteMetadata($0) }
+        if !needGdataInfos.isEmpty {
+            let targets = needGdataInfos.map { GalleryInfo(gid: $0.gid, token: $0.token ?? "") }
+            let filled = await api.fillGalleryListByApiBestEffort(
+                targets, referer: site.referer,
+                batchDelay: gdataBatchDelay, retryBaseDelay: gdataRetryBaseDelay
+            )
+            let populated = filled.filter { DownloadManager.hasPopulatedMetadata($0) }
+            for gi in populated {
+                _ = downloads.repairMetadataIfNeeded(from: gi)
+            }
+            let rows = populated.compactMap { gi -> GalleryTags? in
+                guard let tags = gi.simpleTags, !tags.isEmpty else { return nil }
+                return GalleryTags(gid: gi.gid, namespacedTags: tags)
+            }
+            if !rows.isEmpty {
+                let db = database
+                await Task.detached(priority: .utility) {
+                    for row in rows { try? db.saveGalleryTags(row) }
+                }.value
             }
             downloadTags.refresh(self)
         }
 
-        // 2. 为所有存在本地目录的画廊写入最新 ComicInfo.xml + eh-metadata.json（含中文标签）
+        // 2. 使用最新修复后的下载记录，为所有存在本地目录的画廊写入最新 ComicInfo.xml + eh-metadata.json（含中文标签）
+        let allInfos = downloads.allInfoList
         let targets: [(DownloadInfo, URL)] = allInfos.compactMap { info in
             guard !DownloadManager.isLocalArchive(info),
                   let dir = downloads.downloadDirectory(for: info.gid) else { return nil }

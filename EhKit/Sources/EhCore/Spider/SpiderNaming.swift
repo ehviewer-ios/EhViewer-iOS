@@ -110,6 +110,21 @@ public enum SpiderNaming {
     /// 下载目录名前缀 "gid-"。用于在下载根目录中查找已有目录（`StartWithFilenameFilter`）
     public static func downloadDirnamePrefix(gid: Int64) -> String { "\(gid)-" }
 
+    /// 由目录名还原可读标题：先转 Unicode NFC（消除 APFS/HFS+ NFD 拆字），再去掉开头 "gid-" 前缀；结果为空时回退 gid。
+    public static func cleanTitleFromDirname(_ dirname: String, gid: Int64) -> String {
+        let normalized = dirname.precomposedStringWithCanonicalMapping
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = downloadDirnamePrefix(gid: gid)
+        let stripped: String
+        if normalized.hasPrefix(prefix) {
+            stripped = String(normalized.dropFirst(prefix.count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            stripped = normalized
+        }
+        return stripped.isEmpty ? String(gid) : stripped
+    }
+
     /// 新建下载目录名：`sanitize("{gid}-{suitableTitle}")`。对应 `getGalleryDownloadDir` 中的创建分支
     public static func downloadDirname(gid: Int64, title: String?) -> String {
         sanitizeFilename("\(gid)-\(title ?? "null")")

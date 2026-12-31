@@ -529,6 +529,7 @@ public actor GalleryLoader: ReaderPageSource {
             retry()
         }
         if intoDownloadMode {
+            den.revalidateDownloadDir()
             den.prepareDownloadStorage()
             if spiderInfo != nil, den.downloadDir != nil { writeSpiderInfoToLocal() }
         }
@@ -558,6 +559,22 @@ public actor GalleryLoader: ReaderPageSource {
         for t in workerTasks.values { t.cancel() }
         workerTasks.removeAll()
         broadcaster.finish()
+    }
+
+    /// 标记下载目录失效，防止被删除的画廊继续写入下载目录或 `.ehviewer`
+    public func invalidateDownloadStorage() {
+        den.invalidateDownloadDir()
+    }
+
+    /// 停止并等待已启动的 Queen 与 worker 全部退出（用于删除活跃下载前消除写盘竞态）
+    public func stopAndWait() async {
+        den.invalidateDownloadDir()
+        let main = mainTask
+        let workers = Array(workerTasks.values)
+        stop()
+        mainTask = nil
+        await main?.value
+        for w in workers { await w.value }
     }
 
     // MARK: - 请求
@@ -768,8 +785,8 @@ public actor GalleryLoader: ReaderPageSource {
 
     /// 对应 `writeSpiderInfoToLocal`：写入已存在的下载目录（不创建）与缓存
     private func writeSpiderInfoToLocal() {
-        guard let info = spiderInfo else { return }
-        if let dir = den.downloadDir {
+        guard !isStopped, let info = spiderInfo else { return }
+        if !den.isDownloadDirInvalidated, let dir = den.downloadDir {
             try? info.write(to: dir.appendingPathComponent(SpiderNaming.spiderInfoFilename))
         }
         env.spiderInfoCache?.write(info)

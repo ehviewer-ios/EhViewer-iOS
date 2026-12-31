@@ -109,6 +109,14 @@ public final class EhDatabase: @unchecked Sendable {
         _ = try dbQueue.write { db in try DownloadInfo.deleteOne(db, key: gid) }
     }
 
+    /// 事务化删除下载项及其目录映射，防止仅删主表后留下孤儿 `DOWNLOAD_DIRNAME`。
+    public func removeDownload(gid: Int64) throws {
+        try dbQueue.write { db in
+            _ = try DownloadInfo.deleteOne(db, key: gid)
+            _ = try DownloadDirname.deleteOne(db, key: gid)
+        }
+    }
+
     // MARK: - Download dirname（DOWNLOAD_DIRNAME）
 
     /// 保护仍由下载项引用的目录，包含目录名与 gid 前缀不一致的旧记录。
@@ -118,6 +126,39 @@ public final class EhDatabase: @unchecked Sendable {
                 SELECT d.DIRNAME FROM DOWNLOAD_DIRNAME d JOIN DOWNLOADS i ON i.GID = d.GID
                 WHERE d.DIRNAME IS NOT NULL
                 """))
+        }
+    }
+
+    /// 查询不在 `DOWNLOADS` 表中的孤儿目录映射（排除 `excluding` 中的活跃/受保护 gid）。
+    public func orphanDownloadDirnames(excluding: Set<Int64> = []) throws -> [DownloadDirname] {
+        let rows = try dbQueue.read { db in
+            try DownloadDirname.fetchAll(db, sql: """
+                SELECT d.* FROM DOWNLOAD_DIRNAME d
+                LEFT JOIN DOWNLOADS i ON i.GID = d.GID
+                WHERE i.GID IS NULL
+                """)
+        }
+        return excluding.isEmpty ? rows : rows.filter { !excluding.contains($0.gid) }
+    }
+
+    /// 清理不在 `DOWNLOADS` 表中的孤儿目录映射，返回删除行数。
+    @discardableResult
+    public func removeOrphanDownloadDirnames(excluding: Set<Int64> = []) throws -> Int {
+        try dbQueue.write { db in
+            let orphans = try DownloadDirname.fetchAll(db, sql: """
+                SELECT d.* FROM DOWNLOAD_DIRNAME d
+                LEFT JOIN DOWNLOADS i ON i.GID = d.GID
+                WHERE i.GID IS NULL
+                """)
+            let targets = excluding.isEmpty ? orphans : orphans.filter { !excluding.contains($0.gid) }
+            guard !targets.isEmpty else { return 0 }
+            var removed = 0
+            for start in stride(from: 0, to: targets.count, by: 900) {
+                let end = min(start + 900, targets.count)
+                let gids = targets[start..<end].map(\.gid)
+                removed += try DownloadDirname.deleteAll(db, keys: gids)
+            }
+            return removed
         }
     }
 
@@ -285,6 +326,42 @@ public final class EhDatabase: @unchecked Sendable {
 
     public func removeBookmark(gid: Int64) throws {
         _ = try dbQueue.write { db in try BookmarkInfo.deleteOne(db, key: gid) }
+    }
+
+    /// 批量从本地 `HISTORY` / `LOCAL_FAVORITES` / `BOOKMARKS` 查询画廊基础元数据（用于离线恢复兜底）。
+    /// 优先级：HISTORY > LOCAL_FAVORITES > BOOKMARKS；主来源缺失的字段由次来源补齐。
+    public func fallbackGalleryInfos(gids: [Int64]) throws -> [Int64: GalleryInfo] {
+        guard !gids.isEmpty else { return [:] }
+        let unique = Array(Set(gids))
+        return try dbQueue.read { db in
+            var result: [Int64: GalleryInfo] = [:]
+            func merge(_ incoming: GalleryInfo) {
+                guard incoming.gid > 0 else { return }
+                if var existing = result[incoming.gid] {
+                    if existing.token.isEmpty, !incoming.token.isEmpty { existing.token = incoming.token }
+                    if existing.title?.isEmpty ?? true, let t = incoming.title, !t.isEmpty { existing.title = t }
+                    if existing.titleJpn?.isEmpty ?? true, let tj = incoming.titleJpn, !tj.isEmpty { existing.titleJpn = tj }
+                    if existing.thumb?.isEmpty ?? true, let th = incoming.thumb, !th.isEmpty { existing.thumb = th }
+                    if existing.category == .unknown, incoming.category != .unknown { existing.category = incoming.category }
+                    if existing.posted?.isEmpty ?? true, let p = incoming.posted, !p.isEmpty { existing.posted = p }
+                    if existing.uploader?.isEmpty ?? true, let u = incoming.uploader, !u.isEmpty { existing.uploader = u }
+                    if existing.rating <= 0, incoming.rating > 0 { existing.rating = incoming.rating }
+                    if existing.simpleLanguage?.isEmpty ?? true, let l = incoming.simpleLanguage, !l.isEmpty {
+                        existing.simpleLanguage = l
+                    }
+                    result[incoming.gid] = existing
+                } else {
+                    result[incoming.gid] = incoming
+                }
+            }
+            for start in stride(from: 0, to: unique.count, by: 900) {
+                let keys = Array(unique[start..<min(start + 900, unique.count)])
+                for row in try HistoryInfo.fetchAll(db, keys: keys) { merge(row.galleryInfo) }
+                for row in try LocalFavoriteInfo.fetchAll(db, keys: keys) { merge(row.galleryInfo) }
+                for row in try BookmarkInfo.fetchAll(db, keys: keys) { merge(row.galleryInfo) }
+            }
+            return result
+        }
     }
 
     // MARK: - Black list（Black_List）

@@ -2,6 +2,7 @@ import SwiftUI
 import EhCore
 import EhStorage
 import EhNetwork
+import EhSpider
 
 /// 下载画廊的标签，用于下载列表的标签搜索与建议。
 /// 标签存于 `Gallery_Tags`（与 Android 相同）：打开详情页时写入完整标签（对应 `GalleryDetailTagsSyncTask`），
@@ -59,9 +60,11 @@ final class DownloadTagIndex {
                 changed = true
             }
             if changed { candidates = nil; revision &+= 1 }
-            let missing = infos.values.filter {
-                !DownloadDisplay.isLocal($0) && !($0.token ?? "").isEmpty && self.tagsByGid[$0.gid] == nil
-                    && !self.attempted.contains($0.gid) && model.downloads.containDownloadInfo($0.gid)
+            let missing = infos.values.filter { info in
+                guard !DownloadDisplay.isLocal(info), !(info.token ?? "").isEmpty,
+                      !self.attempted.contains(info.gid),
+                      model.downloads.containDownloadInfo(info.gid) else { return false }
+                return self.tagsByGid[info.gid] == nil || DownloadManager.hasIncompleteMetadata(info)
             }
             backfill(missing, model: model)
         }
@@ -104,15 +107,24 @@ final class DownloadTagIndex {
             while start < targets.count, !Task.isCancelled {
                 let end = min(start + EhAPI.maxGdataRequestSize, targets.count)
                 let filled = await api.fillGalleryListByApiBestEffort(Array(targets[start..<end]), referer: referer)
-                let rows = filled.compactMap { gi -> GalleryTags? in
+                let populated = filled.filter { DownloadManager.hasPopulatedMetadata($0) }
+                let rows = populated.compactMap { gi -> GalleryTags? in
                     guard let tags = gi.simpleTags, !tags.isEmpty else { return nil }
                     return GalleryTags(gid: gi.gid, namespacedTags: tags)
                 }
                 await Task.detached(priority: .utility) { for row in rows { try? db.saveGalleryTags(row) } }.value
                 guard !Task.isCancelled, let self, let model else { break }
+                var repairedGids: [Int64] = []
+                for gi in populated where model.downloads.containDownloadInfo(gi.gid) {
+                    if model.downloads.repairMetadataIfNeeded(from: gi) {
+                        repairedGids.append(gi.gid)
+                    }
+                }
                 let activeRows = rows.filter { model.downloads.containDownloadInfo($0.gid) }
                 self.apply(activeRows)
-                if !activeRows.isEmpty { self.onTagsSaved?(activeRows.map(\.gid)) }
+                let sidecarGids = Array(Set(activeRows.map(\.gid) + repairedGids))
+                if !sidecarGids.isEmpty { self.onTagsSaved?(sidecarGids) }
+                if !repairedGids.isEmpty { model.syncDownloadThumbnails(for: repairedGids) }
                 start = end
                 if start < targets.count { try? await Task.sleep(for: .milliseconds(500)) }
             }

@@ -37,4 +37,25 @@ import Testing
         var list: [GalleryInfo] = []
         #expect(throws: EhError.self) { try GalleryApiParser.parse("{}", galleryInfoList: &list) }
     }
+
+    @Test func skipsMalformedOrErrorEntriesWithoutAbortingBatch() throws {
+        let body = #"""
+        {"gmetadata":[
+          "not-an-object",
+          {"error":"Key missing"},
+          {"gid":10,"error":"Removed"},
+          {"gid":11,"token":"aaaaaaaaaa","title":"Valid Item","title_jpn":"有効","category":"Manga",
+           "thumb":"https://ehgt.org/t/11.jpg","uploader":"alice","posted":"1700000000",
+           "filecount":"12","rating":"4.52","tags":["language:chinese","artist:bob"]}
+        ]}
+        """#
+        var list = [GalleryInfo(gid: 10, token: "0000000000"), GalleryInfo(gid: 11, token: "aaaaaaaaaa")]
+        try GalleryApiParser.parse(body, galleryInfoList: &list)
+        #expect(list[0].title == nil)
+        #expect(list[1].title == "Valid Item")
+        #expect(list[1].titleJpn == "有効")
+        #expect(list[1].category == .manga)
+        #expect(list[1].pages == 12)
+        #expect(list[1].simpleLanguage == "ZH")
+    }
 }

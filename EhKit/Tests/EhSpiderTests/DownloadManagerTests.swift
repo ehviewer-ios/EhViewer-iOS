@@ -393,4 +393,126 @@ final class TestClock: @unchecked Sendable {
         #expect(!m.hasStartableDownloads)
         #expect(!m.hasDownloadedGallery(62))
     }
+
+    @Test func deleteWhileActivelyDownloadingLeavesNoOrphanDirectoryOrMapping() async throws {
+        let a = FakeProvider(gid: 71, pages: 6)
+        let gate = AsyncGate()
+        let page1Entered = LockedBox(false)
+        a.imageHook = { index, _, _ in
+            if index >= 1 {
+                page1Entered.withLock { $0 = true }
+                await gate.wait()
+            }
+        }
+        let f = try Fixture([a])
+        defer { f.dirs.cleanup() }
+        let m = f.manager
+        m.startDownload(galleryInfo(71), label: nil)
+
+        // 等到至少 1 页落盘且后续 worker 正在下载中
+        #expect(await eventually {
+            (m.downloadInfo(71)?.finished ?? 0) >= 1 && page1Entered.withLock { $0 }
+        })
+        #expect(try f.db.downloadDirname(gid: 71) != nil)
+
+        // 在活跃下载期间立即删除（含文件）
+        m.deleteDownload(71, deleteFiles: true)
+        await gate.release()
+        await m.waitForPendingCleanup()
+        try await Task.sleep(for: .milliseconds(150))
+
+        #expect(m.downloadInfo(71) == nil)
+        #expect(try f.db.downloadInfo(gid: 71) == nil)
+        #expect(try f.db.downloadDirname(gid: 71) == nil)
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: f.dirs.download.path)
+        #expect(remaining.isEmpty)
+    }
+
+    @Test func deleteWithoutFilesRemovesDownloadDirnameAndKeepsDiskFiles() async throws {
+        let f = try Fixture([FakeProvider(gid: 72, pages: 2)])
+        defer { f.dirs.cleanup() }
+        let m = f.manager
+        m.startDownload(galleryInfo(72), label: nil)
+        #expect(await eventually { m.downloadState(72) == DownloadInfo.stateFinish })
+        let dir = try #require(m.downloadDirectory(for: 72))
+        #expect(try f.db.downloadDirname(gid: 72) == dir.lastPathComponent)
+
+        m.deleteDownload(72, deleteFiles: false)
+        await m.waitForPendingCleanup()
+
+        #expect(try f.db.downloadInfo(gid: 72) == nil)
+        #expect(try f.db.downloadDirname(gid: 72) == nil)
+        #expect(FileManager.default.fileExists(atPath: dir.path))
+    }
+
+    @Test func deleteRemovesMappedUnfinishedDirectoryButPreservesUnknownFiles() async throws {
+        let f = try Fixture([])
+        defer { f.dirs.cleanup() }
+        let m = f.manager
+        let fm = FileManager.default
+
+        let safeDir = f.dirs.download.appendingPathComponent("73-Aborted", isDirectory: true)
+        try fm.createDirectory(at: safeDir, withIntermediateDirectories: true)
+        try FakeProvider.imageData(0).write(to: safeDir.appendingPathComponent("00000001.jpg"))
+        try Data([1]).write(to: safeDir.appendingPathComponent(".tmp-part"))
+        try f.db.saveDownload(DownloadInfo(gid: 73, token: "0123456789", title: "Aborted"), dirname: safeDir.lastPathComponent)
+
+        let unsafeDir = f.dirs.download.appendingPathComponent("74-HasUserFile", isDirectory: true)
+        try fm.createDirectory(at: unsafeDir, withIntermediateDirectories: true)
+        try Data("user".utf8).write(to: unsafeDir.appendingPathComponent("memo.txt"))
+        try f.db.saveDownload(DownloadInfo(gid: 74, token: "0123456789", title: "HasUserFile"), dirname: unsafeDir.lastPathComponent)
+
+        m.reloadFromDatabase()
+        m.deleteRangeDownload([73, 74], deleteFiles: true)
+        await m.waitForPendingCleanup()
+
+        #expect(!fm.fileExists(atPath: safeDir.path))
+        #expect(fm.fileExists(atPath: unsafeDir.path))
+        #expect(try f.db.downloadDirname(gid: 73) == nil)
+        #expect(try f.db.downloadDirname(gid: 74) == nil)
+    }
+
+    @Test func repairMetadataIfNeededHealsBareRecordPreservingStateTimeAndLabel() throws {
+        let f = try Fixture([])
+        defer { f.dirs.cleanup() }
+        let m = f.manager
+        let bare = DownloadInfo(
+            gid: 88, token: "abcdef0123", title: "88-raw-dirname",
+            thumb: nil, category: EhCategory.unknown.rawValue,
+            posted: nil, uploader: nil, rating: 0, simpleLanguage: nil,
+            state: DownloadInfo.stateFinish, legacy: 0, time: 1_700_000_055_555, label: "KeepLabel"
+        )
+        m.addDownload([bare])
+        #expect(DownloadManager.hasIncompleteMetadata(bare))
+
+        let rich = GalleryInfo(
+            gid: 88, token: "abcdef0123", title: "Proper Title", titleJpn: "正式タイトル",
+            thumb: "https://ehgt.org/t/88.jpg", category: .doujinshi,
+            posted: "2026-12-01 08:00", uploader: "alice", rating: 4.67, simpleLanguage: "ZH"
+        )
+        #expect(m.repairMetadataIfNeeded(from: rich))
+        let healed = try #require(m.downloadInfo(88))
+        #expect(!DownloadManager.hasIncompleteMetadata(healed))
+        #expect(healed.title == "Proper Title")
+        #expect(healed.titleJpn == "正式タイトル")
+        #expect(healed.thumb == "https://ehgt.org/t/88.jpg")
+        #expect(healed.category == EhCategory.doujinshi.rawValue)
+        #expect(healed.posted == "2026-12-01 08:00")
+        #expect(healed.uploader == "alice")
+        #expect(abs(healed.rating - 4.67) < 0.001)
+        #expect(healed.simpleLanguage == "ZH")
+        // 严格保留原有 state / legacy / time / label
+        #expect(healed.state == DownloadInfo.stateFinish)
+        #expect(healed.legacy == 0)
+        #expect(healed.time == 1_700_000_055_555)
+        #expect(healed.label == "KeepLabel")
+        // 持久化到数据库
+        let persisted = try #require(try f.db.downloadInfo(gid: 88))
+        #expect(persisted.title == "Proper Title" && persisted.thumb == "https://ehgt.org/t/88.jpg")
+        // 幂等：再次调用返回 false；不匹配 token 返回 false
+        #expect(!m.repairMetadataIfNeeded(from: rich))
+        var wrongToken = rich
+        wrongToken.token = "9999999999"
+        #expect(!m.repairMetadataIfNeeded(from: wrongToken))
+    }
 }

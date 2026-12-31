@@ -34,6 +34,23 @@ private struct LoginPageTransport: HTTPTransport {
     }
 }
 
+private final class ScriptedTransport: HTTPTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private let handler: (EhHTTPRequest) throws -> EhHTTPResponse
+
+    init(_ handler: @escaping (EhHTTPRequest) throws -> EhHTTPResponse) {
+        self.handler = handler
+    }
+
+    func send(_ request: EhHTTPRequest) async throws -> EhHTTPResponse {
+        try lock.withLock { try handler(request) }
+    }
+
+    func download(_ request: EhHTTPRequest, to fileURL: URL, progress: EhDownloadProgress?) async throws -> EhHTTPResponse {
+        throw URLError(.notConnectedToInternet)
+    }
+}
+
 @MainActor @Suite(.serialized) struct AppIntegrationTests {
     private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     private let suite = UUID().uuidString
@@ -604,5 +621,274 @@ private struct LoginPageTransport: HTTPTransport {
         try await Task.sleep(for: .milliseconds(30))
         #expect(!called)
         #expect(decoder.cached(imgURL, policy: policy) == nil)
+    }
+
+    @Test("恢复下载项：50 条双批次重试合并、本地历史兜底、NFD 清洗、时间戳保留与未选残片清理")
+    func recoveryMultiBatchRetryFallbackAndCleanup() async throws {
+        defer { cleanup() }
+        var batch1Attempts = 0
+        let transport = ScriptedTransport { req in
+            let body = req.body.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            guard req.url.path == "/api.php" else {
+                throw URLError(.notConnectedToInternet)
+            }
+            if body.contains("[1002,\"") {
+                batch1Attempts += 1
+                if batch1Attempts == 1 {
+                    return EhHTTPResponse(status: 503, headers: ["Content-Type": "text/html"],
+                                          body: Data("<html>busy</html>".utf8), url: req.url)
+                }
+            }
+            var entries: [String] = []
+            for gid: Int64 in 1001...1050 {
+                let token = String(format: "%010d", gid)
+                guard body.contains("[\(gid),\"\(token)\"]") else { continue }
+                if gid == 1005 || gid == 1006 {
+                    entries.append("{\"gid\":\(gid),\"error\":\"Removed\"}")
+                } else {
+                    entries.append("""
+                    {"gid":\(gid),"token":"\(token)","title":"Remote Title \(gid)","title_jpn":"日本語 \(gid)","category":"Manga","thumb":"https://ehgt.org/t/\(gid).jpg","uploader":"up\(gid)","posted":"1700000000","filecount":"1","rating":"4.52","tags":["language:chinese","artist:demo"]}
+                    """)
+                }
+            }
+            let payload = "{\"gmetadata\":[\(entries.joined(separator: ","))]}"
+            return EhHTTPResponse(status: 200, headers: ["Content-Type": "application/json"],
+                                  body: Data(payload.utf8), url: req.url)
+        }
+
+        let app = try fixture(transport: transport)
+        let downloadRoot = try #require(app.activeDownloadDir)
+        let fm = FileManager.default
+        let png = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).pngData { ctx in
+            UIColor.blue.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+        }
+
+        // 预置 gid 1005 的 HISTORY 记录，验证 gdata 单条失败时走本地历史兜底
+        let hist1005 = GalleryInfo(
+            gid: 1005, token: String(format: "%010d", 1005), title: "History Fallback 1005",
+            titleJpn: "履歴タイトル", thumb: "https://ehgt.org/h/1005.jpg",
+            category: .artistCG, posted: "2026-12-20 10:00", uploader: "histUser",
+            rating: 4.5, simpleLanguage: "ZH"
+        )
+        try app.database.putHistoryInfo([HistoryInfo(hist1005, time: 1_760_000_000_000)])
+
+        // 创建 50 个完整未入库目录
+        for gid: Int64 in 1001...1050 {
+            let token = String(format: "%010d", gid)
+            let dirname = gid == 1006 ? "1006-か\u{3099}タ\u{3099}ンシ\u{3099}ョン" : "\(gid)-Folder-\(gid)"
+            let dir = downloadRoot.appendingPathComponent(dirname, isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try png.write(to: dir.appendingPathComponent("00000001.png"))
+            try SpiderInfo(gid: gid, token: token, pages: 1).write(to: dir.appendingPathComponent(".ehviewer"))
+
+            if gid == 1001 {
+                // 带完整 eh-metadata.json 与本地 .thumb：离线零请求保留原始时间与标签
+                let sidecar = GallerySidecarMetadata(
+                    gid: 1001, token: token, title: "Sidecar Title 1001", titleJpn: "伴生タイトル",
+                    category: EhCategory.doujinshi.rawValue, posted: "2026-11-11 11:11",
+                    uploader: "sidecarUser", rating: 4.8, pages: 1, simpleLanguage: "ZH",
+                    downloadLabel: "ArchiveLabel", downloadTime: 1_700_000_000_000,
+                    tags: ["language": ["chinese"], "artist": ["sidecar"]]
+                )
+                try sidecar.encodeJSON().write(to: dir.appendingPathComponent(GallerySidecarMetadata.filename))
+                try png.write(to: dir.appendingPathComponent(DownloadManager.thumbFilename))
+            } else if gid == 1002 {
+                // 指定较早的目录创建时间，验证恢复不强行置顶到当前毫秒
+                let past = Date(timeIntervalSince1970: 1_750_000_000)
+                try fm.setAttributes([.creationDate: past, .modificationDate: past], ofItemAtPath: dir.path)
+            }
+        }
+
+        // 创建 2 个缺页残留目录 + 孤儿 DOWNLOAD_DIRNAME 映射
+        for gid: Int64 in 2001...2002 {
+            let token = String(format: "%010d", gid)
+            let dir = downloadRoot.appendingPathComponent("\(gid)-Partial", isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try png.write(to: dir.appendingPathComponent("00000001.png"))
+            try SpiderInfo(gid: gid, token: token, pages: 5).write(to: dir.appendingPathComponent(".ehviewer"))
+            try app.database.putDownloadDirname(gid: gid, dirname: dir.lastPathComponent)
+        }
+
+        let scan = try await app.scanDownloadRecovery()
+        #expect(scan.completeItems.count == 50)
+        #expect(scan.incompleteItems.count == 2)
+
+        // 只恢复完整目录（模拟默认勾选完整目录、不选缺页残片）
+        let restored = try await app.restoreUncataloguedDownloads(
+            scan.completeItems, gdataBatchDelay: .zero, gdataRetryBaseDelay: .zero
+        )
+        #expect(restored.count == 50)
+        #expect(batch1Attempts == 2)
+
+        // 校验 1001（伴生元数据 + 原始时间戳与标签）
+        let info1001 = try #require(app.downloads.downloadInfo(1001))
+        #expect(info1001.title == "Sidecar Title 1001")
+        #expect(info1001.label == "ArchiveLabel")
+        #expect(info1001.time == 1_700_000_000_000)
+
+        // 校验 1002（Batch 1 重试成功 + 保留目录时间）
+        let info1002 = try #require(app.downloads.downloadInfo(1002))
+        #expect(info1002.title == "Remote Title 1002")
+        #expect(info1002.thumb == "https://ehgt.org/t/1002.jpg")
+        #expect(info1002.category == EhCategory.manga.rawValue)
+        #expect(info1002.time == 1_750_000_000_000)
+
+        // 校验 1005（gdata 返回 error 时自动走 HISTORY 本地兜底）
+        let info1005 = try #require(app.downloads.downloadInfo(1005))
+        #expect(info1005.title == "History Fallback 1005")
+        #expect(info1005.thumb == "https://ehgt.org/h/1005.jpg")
+        #expect(info1005.category == EhCategory.artistCG.rawValue)
+        #expect(info1005.uploader == "histUser")
+        #expect(abs(info1005.rating - 4.5) < 0.001)
+
+        // 校验 1006（无 gdata 与历史时去 GID- 前缀且转 NFC）
+        let info1006 = try #require(app.downloads.downloadInfo(1006))
+        #expect(info1006.title == "がダンジョン")
+        #expect(info1006.title == info1006.title?.precomposedStringWithCanonicalMapping)
+
+        // 校验 Batch 1 与 Batch 2 其余 46 条全部补全
+        for gid: Int64 in 1003...1050 where gid != 1005 && gid != 1006 {
+            let item = try #require(app.downloads.downloadInfo(gid))
+            #expect(item.title == "Remote Title \(gid)")
+            #expect(item.thumb == "https://ehgt.org/t/\(gid).jpg")
+            #expect(item.category == EhCategory.manga.rawValue)
+            #expect(abs(item.rating - 4.52) < 0.001)
+        }
+
+        // 清理未选的 2 个缺页残片目录并同步清除 DOWNLOAD_DIRNAME
+        let cleaned = try await app.cleanUncataloguedDownloads(scan.incompleteItems)
+        #expect(cleaned == 2)
+        for gid: Int64 in 2001...2002 {
+            #expect(app.downloads.downloadInfo(gid) == nil)
+            #expect(try app.database.downloadDirname(gid: gid) == nil)
+            #expect(!fm.fileExists(atPath: downloadRoot.appendingPathComponent("\(gid)-Partial").path))
+        }
+    }
+
+    @Test("残缺下载记录在加载详情页与执行元数据补齐时自动自愈，并保留原时间与标签")
+    func bareDownloadSelfHealsOnDetailLoadAndMetadataRepair() async throws {
+        defer { cleanup() }
+        let detailHTML = #"""
+        <html><body>
+        <script>
+        var gid = 7001;
+        var token = "1111111111";
+        var apiuid = 12345;
+        var apikey = "abcdef1234567890";
+        </script>
+        <div class="gm">
+          <div id="gd1"><div style="width:250px; height:356px; background:transparent url(https://ehgt.org/t/7001_250.jpg) 0 0 no-repeat"></div></div>
+          <h1 id="gn">Healed From Detail</h1>
+          <h1 id="gj">詳細から修復</h1>
+          <div id="gdc"><div class="cs">Doujinshi</div></div>
+          <div id="gdn"><a href="#">detailUploader</a></div>
+          <div id="gdd"><table><tbody>
+            <tr><td class="gdt1">Posted:</td><td class="gdt2">2026-12-25 12:34</td></tr>
+            <tr><td class="gdt1">Length:</td><td class="gdt2">10 pages</td></tr>
+          </tbody></table></div>
+          <span id="rating_count">42</span>
+          <span id="rating_label">Average: 4.65</span>
+          <div id="gdf">Add to Favorites</div>
+        </div>
+        <div id="taglist"><table><tbody><tr><td class="tc">language:</td><td><div><a id="ta_language:chinese">chinese</a></div></td></tr></tbody></table></div>
+        <table class="ptt"><tbody><tr><td class="ptds"><a href="#">1</a></td><td class="ptdd">&gt;</td></tr></tbody></table>
+        </body></html>
+        """#
+        let gdataJSON = #"""
+        {"gmetadata":[
+          {"gid":7002,"token":"2222222222","title":"Healed From Gdata","title_jpn":"API修復","category":"Game CG",
+           "thumb":"https://ehgt.org/t/7002.jpg","uploader":"apiUploader","posted":"1700000000",
+           "filecount":"15","rating":"4.33","tags":["language:english","artist:api"]},
+          {"gid":7003,"token":"3333333333","title":"Healed From Backfill","title_jpn":"一括修復","category":"Non-H",
+           "thumb":"https://ehgt.org/t/7003.jpg","uploader":"backfillUser","posted":"1700000000",
+           "filecount":"1","rating":"4.80","tags":["language:chinese","artist:backfill"]}
+        ]}
+        """#
+        let transport = ScriptedTransport { req in
+            if req.url.path == "/api.php" {
+                return EhHTTPResponse(status: 200, headers: ["Content-Type": "application/json"],
+                                      body: Data(gdataJSON.utf8), url: req.url)
+            }
+            if req.url.path.contains("/g/7001/1111111111") {
+                return EhHTTPResponse(status: 200, headers: ["Content-Type": "text/html"],
+                                      body: Data(detailHTML.utf8), url: req.url)
+            }
+            throw URLError(.notConnectedToInternet)
+        }
+
+        let app = try fixture(transport: transport)
+        let bare1 = DownloadInfo(
+            gid: 7001, token: "1111111111", title: "7001-raw",
+            thumb: nil, category: EhCategory.unknown.rawValue,
+            posted: nil, uploader: nil, rating: 0,
+            state: DownloadInfo.stateFinish, legacy: 0, time: 1_700_000_055_555, label: "DetailLabel"
+        )
+        let bare2 = DownloadInfo(
+            gid: 7002, token: "2222222222", title: "7002-raw",
+            thumb: nil, category: EhCategory.unknown.rawValue,
+            posted: nil, uploader: nil, rating: 0,
+            state: DownloadInfo.stateNone, legacy: 3, time: 1_700_000_066_666, label: "ApiLabel"
+        )
+        let bare3 = DownloadInfo(
+            gid: 7003, token: "3333333333", title: "7003-raw",
+            thumb: nil, category: EhCategory.unknown.rawValue,
+            posted: nil, uploader: nil, rating: 0,
+            state: DownloadInfo.stateFinish, legacy: 0, time: 1_700_000_077_777, label: "BackfillLabel"
+        )
+        let dir7003 = try #require(app.activeDownloadDir).appendingPathComponent("7003-raw", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir7003, withIntermediateDirectories: true)
+        try SpiderInfo(gid: 7003, token: "3333333333", pages: 1).write(to: dir7003.appendingPathComponent(".ehviewer"))
+        app.downloads.addDownload([bare1, bare2])
+        try app.downloads.registerDirectory(bare3, dirname: dir7003.lastPathComponent)
+        // 预先写入 Gallery_Tags，验证即便已有标签缓存，backfillAllDownloadMetadata 仍会修复残缺基础元数据
+        try app.database.saveGalleryTags(GalleryTags(gid: 7003, namespacedTags: ["language:chinese"]))
+        #expect(DownloadManager.hasIncompleteMetadata(bare1))
+        #expect(DownloadManager.hasIncompleteMetadata(bare2))
+        #expect(DownloadManager.hasIncompleteMetadata(bare3))
+
+        // 1. 打开详情页加载后自动回写修复 DOWNLOADS
+        let detailModel = GalleryDetailModel(gid: 7001, token: "1111111111")
+        await detailModel.load(app)
+        #expect(detailModel.error == nil)
+        let healed1 = try #require(app.downloads.downloadInfo(7001))
+        #expect(!DownloadManager.hasIncompleteMetadata(healed1))
+        #expect(healed1.title == "Healed From Detail")
+        #expect(healed1.titleJpn == "詳細から修復")
+        #expect(healed1.thumb == "https://ehgt.org/t/7001_250.jpg")
+        #expect(healed1.category == EhCategory.doujinshi.rawValue)
+        #expect(healed1.uploader == "detailUploader")
+        #expect(healed1.posted == "2026-12-25 12:34")
+        #expect(abs(healed1.rating - 4.65) < 0.001)
+        #expect(healed1.time == 1_700_000_055_555)
+        #expect(healed1.label == "DetailLabel")
+        #expect(healed1.state == DownloadInfo.stateFinish)
+
+        // 2. 下载开始/完成后触发的 gdata 自愈同样修复 DOWNLOADS 并保存标签
+        await app.repairDownloadMetadata(for: [7002], batchDelay: .zero, retryBaseDelay: .zero)
+        let healed2 = try #require(app.downloads.downloadInfo(7002))
+        #expect(!DownloadManager.hasIncompleteMetadata(healed2))
+        #expect(healed2.title == "Healed From Gdata")
+        #expect(healed2.titleJpn == "API修復")
+        #expect(healed2.thumb == "https://ehgt.org/t/7002.jpg")
+        #expect(healed2.category == EhCategory.gameCG.rawValue)
+        #expect(healed2.uploader == "apiUploader")
+        #expect(abs(healed2.rating - 4.33) < 0.001)
+        #expect(healed2.time == 1_700_000_066_666)
+        #expect(healed2.label == "ApiLabel")
+        #expect(healed2.state == DownloadInfo.stateNone)
+        #expect(try app.database.queryGalleryTags(gid: 7002)?.namespacedTags.contains("artist:api") == true)
+
+        // 3. 「更新画廊元数据」也能修复已有标签但基础信息残缺的记录并落盘最新 eh-metadata.json
+        let result = await app.backfillAllDownloadMetadata(gdataBatchDelay: .zero, gdataRetryBaseDelay: .zero)
+        #expect(result.written == 1 && result.failed == 0)
+        let healed3 = try #require(app.downloads.downloadInfo(7003))
+        #expect(healed3.title == "Healed From Backfill")
+        #expect(healed3.category == EhCategory.nonH.rawValue)
+        #expect(healed3.time == 1_700_000_077_777)
+        #expect(healed3.label == "BackfillLabel")
+        let writtenSidecar = GalleryMetadataWriter.read(in: dir7003).sidecar
+        #expect(writtenSidecar?.title == "Healed From Backfill")
+        #expect(writtenSidecar?.downloadLabel == "BackfillLabel")
     }
 }

@@ -866,6 +866,44 @@ import Testing
         #expect(remaining.isEmpty)
         await loader.stop()
     }
+
+    @Test func onlineReadingWithSyncEnabledIsolatesUntrackedGalleryFromDownloadDir() async throws {
+        let dirs = TestDirs()
+        defer { dirs.cleanup() }
+        let db = try EhDatabase.inMemory()
+        let provider = FakeProvider(gid: 701, pages: 6, perPage: 6)
+        let settings = LoaderSettings(workerCount: 2, preloadCount: 5, syncDownloadWhileReading: true)
+        let registry = GalleryLoaderRegistry(environment: dirs.environment(provider, database: db, settings: settings))
+        let info = galleryInfo(701, title: "Online Only")
+
+        // 未加入 DOWNLOADS 时，即便开启 syncDownloadWhileReading，也不得在 download/ 建目录或写 DOWNLOAD_DIRNAME
+        let reader = await registry.obtain(info, mode: .read)
+        let events = reader.events
+        await reader.request(0)
+        _ = await collect(events) { _, all in loadedCount(all) >= 6 }
+        await reader.close()
+
+        #expect(try db.downloadDirname(gid: 701) == nil)
+        let downloadEntries = try FileManager.default.contentsOfDirectory(atPath: dirs.download.path)
+        #expect(downloadEntries.isEmpty)
+
+        // 加入 DOWNLOADS 后，在线阅读才允许同步写入下载目录
+        try db.putDownloadInfo(DownloadInfo(info, state: DownloadInfo.stateNone))
+        let provider2 = FakeProvider(gid: 702, pages: 2, perPage: 2)
+        let info2 = galleryInfo(702, title: "Tracked Download")
+        try db.putDownloadInfo(DownloadInfo(info2, state: DownloadInfo.stateNone))
+        let registry2 = GalleryLoaderRegistry(environment: dirs.environment(provider2, database: db, settings: settings))
+        let trackedReader = await registry2.obtain(info2, mode: .read)
+        let ev2 = trackedReader.events
+        await trackedReader.request(0)
+        _ = await collect(ev2) { _, all in loadedCount(all) >= 2 }
+        await trackedReader.close()
+
+        let dirname = try #require(try db.downloadDirname(gid: 702))
+        let dir = dirs.download.appendingPathComponent(dirname)
+        #expect(SpiderNaming.findImageFile(in: dir, index: 0) != nil)
+        #expect(SpiderNaming.findImageFile(in: dir, index: 1) != nil)
+    }
 }
 
 @Suite struct ImageDiskCacheTests {

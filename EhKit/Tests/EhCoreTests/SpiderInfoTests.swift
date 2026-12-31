@@ -300,6 +300,19 @@ private let validHeader = "VERSION2\n00000000\n123456\nabcdef01\n1\n2\n20\n3\n"
         #expect(SpiderNaming.pickExistingDirname(gid: 9, candidates: ["12-a"]) == nil)
     }
 
+    @Test func cleanTitleFromDirname() {
+        #expect(SpiderNaming.cleanTitleFromDirname("2458068-[Artist] Title", gid: 2458068) == "[Artist] Title")
+        // APFS/HFS+ NFD 拆字（が = か + U+3099，ダ = タ + U+3099）应归一化为 NFC
+        let nfd = "12345-か\u{3099}タ\u{3099}ンシ\u{3099}ョン"
+        let cleaned = SpiderNaming.cleanTitleFromDirname(nfd, gid: 12345)
+        #expect(cleaned == "がダンジョン")
+        #expect(cleaned == cleaned.precomposedStringWithCanonicalMapping)
+        // 无前缀保留，空标题回退 gid
+        #expect(SpiderNaming.cleanTitleFromDirname("Plain Title", gid: 99) == "Plain Title")
+        #expect(SpiderNaming.cleanTitleFromDirname("99-   ", gid: 99) == "99")
+        #expect(SpiderNaming.cleanTitleFromDirname("", gid: 99) == "99")
+    }
+
     @Test func imageFilenames() {
         #expect(SpiderNaming.imageFilename(index: 0, extension: ".jpg") == "00000001.jpg")
         #expect(SpiderNaming.imageFilename(index: 122, extension: ".png") == "00000123.png")

@@ -6,8 +6,10 @@ import EhSpider
 struct DownloadSettingsView: View {
     @Environment(AppModel.self) private var model
     @State private var downloadReport: DownloadReport?
+    @State private var recoveryScan: DownloadRecoveryScan?
     @State private var showRedundancy = false
     @State private var redundant: [RedundantDownload] = []
+    @State private var orphanDirnameCount = 0
     @State private var confirmInvalid = false
     @State private var maintenanceRunning: String?
     @State private var isMigratingStorage = false
@@ -76,6 +78,7 @@ struct DownloadSettingsView: View {
         .task { labels = (try? model.database.allDownloadLabels().compactMap(\.label)) ?? [] }
         .onChange(of: model.router.dismissSheetsTick) { _, _ in
             downloadReport = nil
+            recoveryScan = nil
             showRedundancy = false
         }
     }
@@ -227,23 +230,39 @@ struct DownloadSettingsView: View {
             }
             .disabled(maintenanceRunning != nil || isMigratingStorage || model.downloads.order.isEmpty)
             Button("恢复下载项") {
-                maintenanceRunning = "恢复下载项"
+                maintenanceRunning = "扫描下载目录"
                 Task {
                     defer { maintenanceRunning = nil }
-                    do { downloadReport = DownloadReport(checks: try await model.restoreDownloadItems()) }
-                    catch { model.toast.error(error) }
+                    do {
+                        let scan = try await model.scanDownloadRecovery()
+                        if scan.uncatalogued.isEmpty {
+                            downloadReport = DownloadReport(checks: scan.checks)
+                        } else {
+                            recoveryScan = scan
+                        }
+                    } catch { model.toast.error(error) }
                 }
             }
-                .sheet(item: $downloadReport) { report in DownloadReportView(report: report) }
-                .disabled(maintenanceRunning != nil || isMigratingStorage)
+            .sheet(item: $recoveryScan) { scan in
+                DownloadRecoveryConfirmSheet(scan: scan) { report in
+                    recoveryScan = nil
+                    if let report { downloadReport = report }
+                }
+            }
+            .sheet(item: $downloadReport) { report in DownloadReportView(report: report) }
+            .disabled(maintenanceRunning != nil || isMigratingStorage)
             Button("清理冗余文件") {
                 maintenanceRunning = "扫描冗余文件"
                 Task {
                     defer { maintenanceRunning = nil }
                     do {
                         redundant = try await model.redundantDownloads()
-                        if redundant.isEmpty { model.toast.show("没有可安全清理的画廊目录", systemImage: "folder") }
-                        else { showRedundancy = true }
+                        orphanDirnameCount = try await model.orphanDownloadDirnameCount()
+                        if redundant.isEmpty, orphanDirnameCount == 0 {
+                            model.toast.show("没有可安全清理的画廊目录或残留映射", systemImage: "folder")
+                        } else {
+                            showRedundancy = true
+                        }
                     } catch { model.toast.error(error) }
                 }
             }
@@ -251,26 +270,44 @@ struct DownloadSettingsView: View {
             .sheet(isPresented: $showRedundancy) {
                 NavigationStack {
                     List {
-                        Section {
-                            ForEach(redundant) { item in
-                                VStack(alignment: .leading) {
-                                    Text(item.id.lastPathComponent)
-                                    Text(SettingsFormat.bytes(item.bytes)).font(.footnote).foregroundStyle(.secondary)
+                        if !redundant.isEmpty {
+                            Section {
+                                ForEach(redundant) { item in
+                                    VStack(alignment: .leading) {
+                                        Text(item.id.lastPathComponent)
+                                        Text(SettingsFormat.bytes(item.bytes)).font(.footnote).foregroundStyle(.secondary)
+                                    }
                                 }
+                            } header: {
+                                Text("共 \(redundant.count) 个目录，\(SettingsFormat.bytes(redundant.reduce(0) { $0 + $1.bytes }))")
+                            } footer: {
+                                Text("这些画廊未在下载列表中。若要保留，请取消并使用“恢复下载项”。删除后无法撤销。")
                             }
-                        } header: {
-                            Text("共 \(redundant.count) 个目录，\(SettingsFormat.bytes(redundant.reduce(0) { $0 + $1.bytes }))")
-                        } footer: {
-                            Text("这些画廊未在下载列表中。若要保留，请取消并使用“恢复下载项”。删除后无法撤销。")
                         }
-                        Button("删除以上目录", role: .destructive) {
+                        if orphanDirnameCount > 0 {
+                            Section {
+                                LabeledContent("残留目录映射") {
+                                    Text("\(orphanDirnameCount) 条")
+                                        .foregroundStyle(.secondary)
+                                }
+                            } footer: {
+                                Text("仅清理数据库中不再对应下载列表的目录映射记录，不删除磁盘文件。")
+                            }
+                        }
+                        Button(redundant.isEmpty ? "清理残留映射" : "确认清理", role: .destructive) {
                             showRedundancy = false
                             maintenanceRunning = "清理冗余文件"
+                            let approved = redundant
                             Task {
                                 defer { maintenanceRunning = nil }
                                 do {
-                                    let n = try await model.cleanRedundantDownloads(redundant)
-                                    model.toast.show("已清理 \(n) 个目录", systemImage: "checkmark.circle")
+                                    let r = try await model.cleanRedundantDownloads(approved, cleanOrphanDirnames: true)
+                                    let parts = [
+                                        r.directories > 0 ? "\(r.directories) 个目录" : nil,
+                                        r.mappings > 0 ? "\(r.mappings) 条残留映射" : nil,
+                                    ].compactMap { $0 }
+                                    let msg = parts.isEmpty ? "没有可清理的项目" : "已清理 \(parts.joined(separator: "、"))"
+                                    model.toast.show(msg, systemImage: "checkmark.circle")
                                 } catch { model.toast.error(error) }
                             }
                         }
@@ -302,7 +339,7 @@ struct DownloadSettingsView: View {
         } header: {
             Text("维护")
         } footer: {
-            Text("更新画廊元数据：为已有下载补齐标签（不消耗图片额度）并写入 ComicInfo.xml 与 eh-metadata.json（含中文标签）。\n恢复下载项：找回未登记的画廊，检查缺页、文件冲突和失败原因。可手动关联原文件。\n清理冗余文件：核对未入库的画廊目录，确认后删除。含未知文件的目录会保留。\n清理无效下载：删除空的下载文件夹，删除确认缺页的画廊图片并重置为未下载。含重复页的目录会保留。")
+            Text("更新画廊元数据：为已有下载补齐缺失信息与标签（不消耗图片额度）并写入 ComicInfo.xml 与 eh-metadata.json（含中文标签）。\n恢复下载项：先检查已有记录的文件状态，再分类展示未入库的完整目录与缺页残片供勾选恢复或清理。\n清理冗余文件：核对未入库的画廊目录与数据库残留目录映射，确认后清理。含未知文件的目录会保留。\n清理无效下载：删除空的下载文件夹，删除确认缺页的画廊图片并重置为未下载。含重复页的目录会保留。")
         }
     }
 
@@ -325,6 +362,203 @@ struct DownloadSettingsView: View {
             let msg = await op()
             maintenanceRunning = nil
             model.toast.show(msg, systemImage: "checkmark.circle")
+        }
+    }
+}
+
+/// 「恢复下载项」发现未入库目录时的分类确认页：默认选中完整目录，不选中缺页残片，支持勾选恢复或清理未选目录。
+private struct DownloadRecoveryConfirmSheet: View {
+    @Environment(AppModel.self) private var model
+    let scan: DownloadRecoveryScan
+    let onFinish: (DownloadReport?) -> Void
+
+    @State private var items: [UncataloguedDownload]
+    @State private var selectedGids: Set<Int64>
+    @State private var busyMessage: String?
+    @State private var confirmCleanUnselected = false
+    @State private var cleanedCount = 0
+
+    init(scan: DownloadRecoveryScan, onFinish: @escaping (DownloadReport?) -> Void) {
+        self.scan = scan
+        self.onFinish = onFinish
+        _items = State(initialValue: scan.uncatalogued)
+        _selectedGids = State(initialValue: Set(scan.completeItems.map(\.gid)))
+    }
+
+    private var completeItems: [UncataloguedDownload] { items.filter(\.isComplete) }
+    private var incompleteItems: [UncataloguedDownload] { items.filter { !$0.isComplete } }
+    private var selectedItems: [UncataloguedDownload] { items.filter { selectedGids.contains($0.gid) } }
+    private var unselectedItems: [UncataloguedDownload] { items.filter { !selectedGids.contains($0.gid) } }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let busyMessage {
+                    Section {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text(busyMessage).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                if !completeItems.isEmpty {
+                    Section {
+                        ForEach(completeItems) { row($0) }
+                    } header: {
+                        sectionHeader("完整画廊目录（\(completeItems.count)）", group: completeItems)
+                    } footer: {
+                        Text("页面完整但不在下载列表中，已默认选中恢复。")
+                    }
+                }
+                if !incompleteItems.isEmpty {
+                    Section {
+                        ForEach(incompleteItems) { row($0) }
+                    } header: {
+                        sectionHeader("缺页目录 / 疑似残留（\(incompleteItems.count)）", group: incompleteItems)
+                    } footer: {
+                        Text("页面不完整且未在下载列表中，默认不恢复。可按需勾选恢复，或点击下方按钮直接清理未选目录。")
+                    }
+                }
+                if !unselectedItems.isEmpty {
+                    Section {
+                        Button("清理未选残留目录（\(unselectedItems.count)）", role: .destructive) {
+                            confirmCleanUnselected = true
+                        }
+                        .disabled(busyMessage != nil)
+                    } footer: {
+                        let bytes = unselectedItems.reduce(0) { $0 + $1.bytes }
+                        Text("未选目录共占 \(SettingsFormat.bytes(bytes))。仅删除无未知文件的画廊目录与孤儿映射。")
+                    }
+                }
+            }
+            .navigationTitle("发现未入库目录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { onFinish(nil) }
+                        .disabled(busyMessage != nil)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if selectedItems.isEmpty {
+                        Button("查看检查结果") { finishWithChecks(scan.checks) }
+                            .disabled(busyMessage != nil)
+                    } else {
+                        Button("恢复已选（\(selectedItems.count)）") { restoreSelected() }
+                            .disabled(busyMessage != nil)
+                    }
+                }
+            }
+            .confirmationDialog("清理 \(unselectedItems.count) 个未选残留目录？",
+                                isPresented: $confirmCleanUnselected,
+                                titleVisibility: .visible) {
+                Button("删除 \(unselectedItems.count) 个目录", role: .destructive) {
+                    cleanUnselected()
+                }
+            } message: {
+                let bytes = unselectedItems.reduce(0) { $0 + $1.bytes }
+                Text("将删除磁盘上的 \(unselectedItems.count) 个未选画廊目录（共 \(SettingsFormat.bytes(bytes))）及对应残留映射，不影响已入库下载与含未知文件的目录。删除后无法撤销。")
+            }
+        }
+        .interactiveDismissDisabled(busyMessage != nil)
+    }
+
+    private func sectionHeader(_ title: String, group: [UncataloguedDownload]) -> some View {
+        let groupGids = Set(group.map(\.gid))
+        let allSelected = !groupGids.isEmpty && groupGids.isSubset(of: selectedGids)
+        return HStack {
+            Text(title)
+            Spacer()
+            Button(allSelected ? "取消全选" : "全选") {
+                if allSelected { selectedGids.subtract(groupGids) }
+                else { selectedGids.formUnion(groupGids) }
+            }
+            .font(.footnote)
+            .textCase(nil)
+            .disabled(busyMessage != nil)
+        }
+    }
+
+    private func row(_ item: UncataloguedDownload) -> some View {
+        let selected = selectedGids.contains(item.gid)
+        return Button {
+            if selected { selectedGids.remove(item.gid) }
+            else { selectedGids.insert(item.gid) }
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                    .font(.title3)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.displayTitle)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Text(subtitle(for: item))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(busyMessage != nil)
+    }
+
+    private func subtitle(for item: UncataloguedDownload) -> String {
+        let pageText = item.pages > 0
+            ? (item.isComplete ? "\(item.pages) 页" : "已有 \(item.finished) / \(item.pages) 页")
+            : "已有 \(item.finished) 页"
+        return "\(pageText) · \(SettingsFormat.bytes(item.bytes))"
+    }
+
+    private func finishWithChecks(_ checks: [DownloadCheck]) {
+        let summary = cleanedCount > 0 ? "已清理 \(cleanedCount) 个未选残留目录" : ""
+        onFinish(DownloadReport(summary: summary, checks: checks))
+    }
+
+    private func restoreSelected() {
+        let targets = selectedItems
+        guard !targets.isEmpty else {
+            finishWithChecks(scan.checks)
+            return
+        }
+        busyMessage = "正在恢复 \(targets.count) 个画廊…"
+        Task {
+            defer { busyMessage = nil }
+            do {
+                let restored = try await model.restoreUncataloguedDownloads(targets)
+                finishWithChecks(scan.checks + restored)
+            } catch {
+                model.toast.error(error)
+            }
+        }
+    }
+
+    private func cleanUnselected() {
+        let targets = unselectedItems
+        guard !targets.isEmpty else { return }
+        busyMessage = "正在清理 \(targets.count) 个残留目录…"
+        Task {
+            defer { busyMessage = nil }
+            do {
+                let removed = try await model.cleanUncataloguedDownloads(targets)
+                cleanedCount += removed
+                let removedGids = Set(targets.filter { !FileManager.default.fileExists(atPath: $0.dirURL.path) }.map(\.gid))
+                items.removeAll { removedGids.contains($0.gid) }
+                selectedGids.subtract(removedGids)
+                Haptics.success()
+                let skipped = targets.count - removed
+                let message = skipped > 0
+                    ? "已清理 \(removed) 个残留目录，另有 \(skipped) 个因含未知文件已保留"
+                    : "已清理 \(removed) 个残留目录"
+                model.toast.show(message, systemImage: "checkmark.circle")
+                if items.isEmpty {
+                    finishWithChecks(scan.checks)
+                }
+            } catch {
+                model.toast.error(error)
+            }
         }
     }
 }

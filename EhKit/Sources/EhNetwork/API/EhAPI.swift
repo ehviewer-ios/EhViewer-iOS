@@ -203,22 +203,61 @@ public final class EhAPI: Sendable {
         return list
     }
 
-    /// 同上，但某一批失败只跳过该批（已补全的保留）。对应 `fillGalleryListByApiBestEffort`（恢复下载用）
-    public func fillGalleryListByApiBestEffort(_ galleryInfoList: [GalleryInfo], referer: String) async -> [GalleryInfo] {
+    /// 同上，但某一批失败时按指数退避重试，仍失败则跳过该批（保留其余已补全批次）。
+    /// 对应 `fillGalleryListByApiBestEffort`（恢复下载 / 元数据补齐用）
+    public func fillGalleryListByApiBestEffort(
+        _ galleryInfoList: [GalleryInfo],
+        referer: String,
+        maxAttempts: Int = 3,
+        batchDelay: Duration = .milliseconds(300),
+        retryBaseDelay: Duration = .milliseconds(500)
+    ) async -> [GalleryInfo] {
         var list = galleryInfoList
+        let attempts = max(1, maxAttempts)
         var start = 0
-        while start < list.count {
+        var aborted = false
+        while start < list.count, !aborted, !Task.isCancelled {
             let end = min(start + Self.maxGdataRequestSize, list.count)
-            var batch = Array(list[start..<end])
-            do {
-                try await doFillGalleryListByApi(&batch, referer: referer)
-                list.replaceSubrange(start..<end, with: batch)
-            } catch {
-                if error is CancellationError || (error as? EhError) == .cancelled { break }
+            for attempt in 0..<attempts {
+                var batch = Array(list[start..<end])
+                do {
+                    try await doFillGalleryListByApi(&batch, referer: referer)
+                    list.replaceSubrange(start..<end, with: batch)
+                    break
+                } catch {
+                    if Self.isNonRetryableBestEffortError(error) {
+                        aborted = true
+                        break
+                    }
+                    if attempt + 1 < attempts {
+                        let delay = retryBaseDelay * (1 << attempt)
+                        if delay > .zero {
+                            try? await Task.sleep(for: delay)
+                            if Task.isCancelled {
+                                aborted = true
+                                break
+                            }
+                        }
+                    }
+                }
             }
             start = end
+            if start < list.count, !aborted, batchDelay > .zero {
+                try? await Task.sleep(for: batchDelay)
+            }
         }
         return list
+    }
+
+    private static func isNonRetryableBestEffortError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        guard let ehError = error as? EhError else { return false }
+        switch ehError {
+        case .cancelled, .banned, .notSignedIn, .cloudflareChallenge:
+            return true
+        default:
+            return false
+        }
     }
 
     private func doFillGalleryListByApi(_ batch: inout [GalleryInfo], referer: String) async throws {

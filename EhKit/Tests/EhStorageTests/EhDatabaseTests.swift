@@ -322,4 +322,65 @@ func tempDir() throws -> URL {
         try db.putHistoryInfo([HistoryInfo(sampleInfo(1), time: 10), HistoryInfo(sampleInfo(2), time: 20)])
         #expect(try db.allHistory().count == 2)
     }
+
+    @Test func atomicRemoveDownloadAndOrphanDirnameCleanup() throws {
+        let db = try makeDB()
+        try db.saveDownload(DownloadInfo(sampleInfo(1), time: 10), dirname: "1-Active")
+        try db.saveDownload(DownloadInfo(sampleInfo(2), time: 20), dirname: "2-Removed")
+        try db.putDownloadDirname(gid: 3, dirname: "3-Orphan")
+        try db.putDownloadDirname(gid: 4, dirname: "4-Protected")
+
+        // removeDownload 原子清除 DOWNLOADS 与 DOWNLOAD_DIRNAME
+        try db.removeDownload(gid: 2)
+        #expect(try !db.containDownloadInfo(gid: 2))
+        #expect(try db.downloadDirname(gid: 2) == nil)
+
+        // orphanDownloadDirnames 仅返回不在 DOWNLOADS 且未被排除的映射
+        let orphans = try db.orphanDownloadDirnames(excluding: [4])
+        #expect(orphans.map(\.gid) == [3])
+
+        let removed = try db.removeOrphanDownloadDirnames(excluding: [4])
+        #expect(removed == 1)
+        #expect(try db.downloadDirname(gid: 1) == "1-Active")
+        #expect(try db.downloadDirname(gid: 3) == nil)
+        #expect(try db.downloadDirname(gid: 4) == "4-Protected")
+    }
+
+    @Test func fallbackGalleryInfosMergesPriorityHistoryOverFavoritesOverBookmarks() throws {
+        let db = try makeDB()
+        var hist = GalleryInfo(gid: 10, token: "aaaaaaaaaa", title: "FromHistory", category: .manga, rating: 4.5)
+        hist.thumb = nil
+        hist.uploader = nil
+        try db.putHistoryInfo([HistoryInfo(hist, time: 100)])
+
+        let fav = GalleryInfo(
+            gid: 10, token: "aaaaaaaaaa", title: "FromFav", titleJpn: "お気に入り",
+            thumb: "https://ehgt.org/fav.jpg", category: .doujinshi, uploader: "favUploader", rating: 3.0
+        )
+        try db.putLocalFavorite(fav)
+
+        let bm = GalleryInfo(
+            gid: 10, token: "aaaaaaaaaa", title: "FromBookmark",
+            posted: "2026-10-01 12:00", uploader: "bmUploader", simpleLanguage: "ZH"
+        )
+        try db.putBookmark(BookmarkInfo(bm, page: 3, time: 50))
+
+        // 仅在 BOOKMARKS 存在的画廊
+        try db.putBookmark(BookmarkInfo(sampleInfo(20), page: 1, time: 50))
+
+        let map = try db.fallbackGalleryInfos(gids: [10, 20, 30])
+        #expect(map.count == 2)
+        let merged10 = try #require(map[10])
+        // HISTORY 主字段优先，缺失字段依次由 LOCAL_FAVORITES、BOOKMARKS 补齐
+        #expect(merged10.title == "FromHistory")
+        #expect(merged10.category == .manga)
+        #expect(merged10.rating == 4.5)
+        #expect(merged10.titleJpn == "お気に入り")
+        #expect(merged10.thumb == "https://ehgt.org/fav.jpg")
+        #expect(merged10.uploader == "favUploader")
+        #expect(merged10.posted == "2026-10-01 12:00")
+        #expect(merged10.simpleLanguage == "ZH")
+        #expect(map[20]?.title == "Title")
+        #expect(map[30] == nil)
+    }
 }

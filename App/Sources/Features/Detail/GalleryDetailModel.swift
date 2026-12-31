@@ -148,7 +148,12 @@ final class GalleryDetailModel {
             error = nil
             appliedCommentRevision = app.commentUpdatesRevision
             writeHistory(d.info, app)
+            let repairedDownload = app.downloads.repairMetadataIfNeeded(from: d.info)
             app.downloadTags.record(gid: d.gid, groups: d.tags, isDownloaded: app.downloads.containDownloadInfo(d.gid))
+            if repairedDownload {
+                app.syncDownloadThumbnails(for: [d.gid])
+                app.syncSidecarMetadata(for: [d.gid])
+            }
             refreshLocalState(app)
         } catch {
             guard gen == generation, session == app.accountSession, site == app.site else { return }

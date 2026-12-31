@@ -132,6 +132,10 @@ public struct DownloadDirectoryIndex: Sendable {
     }
 
     func needsMapping(_ name: String, for gid: Int64) -> Bool { mapped[gid] != name }
+
+    public func isExplicitlyMapped(_ name: String, for gid: Int64) -> Bool { mapped[gid] == name }
+
+    public func mappedDirname(for gid: Int64) -> String? { mapped[gid] }
 }
 
 extension DownloadManager {
@@ -383,7 +387,7 @@ extension DownloadManager {
         return (dest, max(0, si.pages), count)
     }
 
-    nonisolated static func checkedDirectory(_ dir: URL, gid: Int64, token: String?) throws -> SpiderInfo {
+    public nonisolated static func checkedDirectory(_ dir: URL, gid: Int64, token: String?) throws -> SpiderInfo {
         guard let token, !token.isEmpty else { throw DownloadConflict("原记录缺少令牌") }
         let meta = try recoveryMetadata(in: dir)
         let spider = meta.spider
@@ -394,5 +398,34 @@ extension DownloadManager {
         let pages = spider?.pages ?? meta.sidecar?.pages ?? meta.comicInfo?.pageCount ?? 0
         guard pages >= 0, pages <= SpiderInfo.maxPages else { throw DownloadConflict("元数据中的总页数无效") }
         return spider ?? SpiderInfo(gid: gid, token: token, pages: pages)
+    }
+
+    /// 校验尚未写出 `.ehviewer`/伴生元数据的目录是否只包含安全的下载残片（空目录、规范图片页、临时文件、`.thumb`、`.DS_Store`）。
+    /// 仅在目录已明确登记于 `DOWNLOAD_DIRNAME` 时用于安全删除，绝不触碰含符号链接、子目录、元数据文件或未知用户文件的目录。
+    public nonisolated static func isRemovableUnfinishedDirectory(_ dir: URL) -> Bool {
+        let dirKeys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        guard let dirValues = try? dir.resourceValues(forKeys: dirKeys),
+              dirValues.isDirectory == true, dirValues.isSymbolicLink != true else { return false }
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: Array(keys)
+        ) else { return false }
+        let metadataNames: Set<String> = [
+            SpiderNaming.spiderInfoFilename,
+            GallerySidecarMetadata.filename,
+            ComicInfo.filename,
+        ]
+        for file in entries {
+            guard let values = try? file.resourceValues(forKeys: keys),
+                  values.isRegularFile == true, values.isSymbolicLink != true else { return false }
+            let name = file.lastPathComponent
+            if metadataNames.contains(name) { return false }
+            if SpiderNaming.imageIndex(fromFilename: name) != nil { continue }
+            if name == thumbFilename || name == ".DS_Store" || name.hasPrefix(".tmp-") || name.hasSuffix(".tmp") {
+                continue
+            }
+            return false
+        }
+        return true
     }
 }

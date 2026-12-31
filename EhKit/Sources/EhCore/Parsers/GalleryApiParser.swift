@@ -11,15 +11,11 @@ public enum GalleryApiParser {
             throw EhError.parseFailure("Can't parse gmetadata", html: body)
         }
         for item in ja {
-            guard let g = item as? [String: Any] else {
-                throw EhError.parseFailure("Can't parse gmetadata", html: body)
-            }
-            guard let gid = GalleryJSON.long(g, "gid") else {
-                throw EhError.parseFailure("Can't parse gid", html: body)
-            }
-            guard let idx = galleryInfoList.firstIndex(where: { $0.gid == gid }) else { continue }
-            // 被删除或拒绝的画廊带有 "error" 且没有 title，跳过，避免一个坏条目中断整批
+            guard let g = item as? [String: Any] else { continue }
+            // 被删除、权限不足或结构残缺的单条画廊直接跳过，避免单个坏条目中断整批 25 条
             if g["error"] != nil || GalleryJSON.isNull(g, "title") { continue }
+            guard let gid = GalleryJSON.long(g, "gid") else { continue }
+            guard let idx = galleryInfoList.firstIndex(where: { $0.gid == gid }) else { continue }
 
             var gi = galleryInfoList[idx]
             gi.title = ParserUtils.trim(GalleryJSON.string(g, "title"))
